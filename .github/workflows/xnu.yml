@@ -117,6 +117,9 @@ jobs:
           cat > dxb/patches/0225-pandora-iokit-quiet-test.patch <<'PATCH'
           --- a/iokit/Kernel/IOStartIOKit.cpp
           +++ b/iokit/Kernel/IOStartIOKit.cpp
+          @@ -60,1 +60,2 @@
+           #include <sys/conf.h>
+          +#include <pexpert/pexpert.h>
           @@ -188,7 +188,13 @@
            	}
            
