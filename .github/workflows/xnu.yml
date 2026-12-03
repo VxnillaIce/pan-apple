@@ -316,7 +316,8 @@ jobs:
           quiet = list(Path("dxb").rglob("iokit/Kernel/IOStartIOKit.cpp"))
           if not quiet or not all("pandora_nokextd" in p.read_text() for p in quiet):
               raise SystemExit("IOKit daemon-hold experiment missing")
-          kernels = list(Path("dxb/fakeroot/System/Library/Kernels").glob("kernel.*"))
+          kernels = [p for p in Path("dxb/fakeroot/System/Library/Kernels").glob("kernel.*")
+                     if p.is_file() and p.read_bytes()[:4] == bytes.fromhex("cffaedfe")]
           if not kernels:
               raise SystemExit("No built kernels to verify")
           for kernel in kernels:
