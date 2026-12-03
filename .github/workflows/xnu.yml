@@ -117,10 +117,15 @@ jobs:
           cat > dxb/patches/0225-pandora-iokit-quiet-test.patch <<'PATCH'
           --- a/iokit/Kernel/IOStartIOKit.cpp
           +++ b/iokit/Kernel/IOStartIOKit.cpp
-          @@ -60,1 +60,2 @@
+          @@ -47,6 +47,7 @@
+           #include <IOKit/IOInterruptAccountingPrivate.h>
+           #include <IOKit/assert.h>
            #include <sys/conf.h>
           +#include <pexpert/pexpert.h>
-          @@ -188,7 +188,13 @@
+           
+           #include "IOKitKernelInternal.h"
+           
+          @@ -188,7 +189,13 @@
            	}
            
            #if !NO_KEXTD
