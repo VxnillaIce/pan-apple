@@ -41,7 +41,17 @@ jobs:
           git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
           # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
-          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+          for patch in xnu/patches/*.patch xnu/patches/*.sh; do
+            name=${patch##*/}
+            case "$name" in
+              0[0-9][0-9][0-9]-*) ;;
+              *) echo "Unexpected patch name: $name" >&2; exit 1 ;;
+            esac
+            if (( 10#${name:0:4} <= 220 )); then
+              cp "$patch" dxb/patches/
+            fi
+          done
+          test -f dxb/patches/0220-pandora-120hz-probes.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
