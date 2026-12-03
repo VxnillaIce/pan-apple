@@ -53,6 +53,33 @@ jobs:
           done
           test -f dxb/patches/0220-pandora-120hz-probes.patch
           cp xnu/patches/0312-cpus-not-started.patch dxb/patches/0221-cpus-not-started.patch
+          cat > dxb/patches/0222-pandora-bo-allocation-diagnostics.patch <<'PATCH'
+          --- a/bsd/dev/pandora_gpu.c
+          +++ b/bsd/dev/pandora_gpu.c
+          @@ -2260,5 +2260,6 @@
+           	int err = ENOMEM;
+          +	bool slot_found = false;
+           	lck_mtx_lock(&gpu_lock);
+           	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
+           		struct gpu_bo *b = &gpu_bos[i];
+           		if (b->used) {
+          @@ -2267,3 +2268,4 @@
+           		}
+          +		slot_found = true;
+           		uint64_t off = gpu_pool_alloc(bytes, 1ull << align_log2);
+           		if (off != ~0ull) {
+          @@ -2283,5 +2285,10 @@
+           		break;
+           	}
+           	lck_mtx_unlock(&gpu_lock);
+          +	if (err == ENOMEM) {
+          +		printf("PANDORA GPU: BoAlloc failed: %s, client %d, bytes %llu, align_log2 %u, slots %u\n",
+          +		    slot_found ? "pool allocation" : "buffer table full", client,
+          +		    (unsigned long long)bytes, align_log2, GPU_MAX_BOS);
+          +	}
+           	return err;
+           }
+          PATCH
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
