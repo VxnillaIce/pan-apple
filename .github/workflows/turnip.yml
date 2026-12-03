@@ -132,7 +132,6 @@ jobs:
       # leaves the Turnip build above published.
       - name: Metal plugin
         id: metal
-        continue-on-error: true
         timeout-minutes: 30
         run: |
           set -o pipefail
