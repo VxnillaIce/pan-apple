@@ -1,0 +1,42 @@
+name: Pandora UI experiments
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [test/ui-fallback]
+    paths:
+      - tools/pandora-ui/**
+      - .github/workflows/pandora-ui.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.0.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build opt-in iOS 16 wallpaper fallback
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p out/pandora-ui
+          xcrun clang -target arm64-apple-ios16.0 -isysroot "$SDK" \
+            -dynamiclib -fobjc-arc -O2 -Wall -Wextra -Werror \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            -Wl,-install_name,/Library/PandoraUI/StaticWallpaper.dylib \
+            tools/pandora-ui/StaticWallpaper.m -o out/pandora-ui/StaticWallpaper.dylib
+          codesign --force --sign - --timestamp=none \
+            --identifier org.pan-apple.StaticWallpaper out/pandora-ui/StaticWallpaper.dylib
+          codesign --verify --strict out/pandora-ui/StaticWallpaper.dylib
+          otool -l out/pandora-ui/StaticWallpaper.dylib > out/pandora-ui/load-commands.txt
+          codesign -d --verbose=4 out/pandora-ui/StaticWallpaper.dylib 2> out/pandora-ui/signature.txt
+          shasum -a 256 out/pandora-ui/StaticWallpaper.dylib > out/pandora-ui/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pandora-ui
+          path: out/pandora-ui/
+
