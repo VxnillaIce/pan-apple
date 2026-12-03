@@ -52,6 +52,7 @@ jobs:
             fi
           done
           test -f dxb/patches/0220-pandora-120hz-probes.patch
+          cp xnu/patches/0312-cpus-not-started.patch dxb/patches/0221-cpus-not-started.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
