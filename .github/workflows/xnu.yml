@@ -1,6 +1,8 @@
 name: xnu
 
 on:
+  push:
+    branches: [test/display-0220]
   workflow_dispatch:
     inputs:
       macos_version:
@@ -119,6 +121,22 @@ jobs:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: bash build.sh
+
+      - name: Verify GPU buffer capacity
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          sources = list(Path("dxb").rglob("bsd/dev/pandora_gpu.c"))
+          if not sources:
+              raise SystemExit("No assembled Pandora GPU source found")
+          for source in sources:
+              text = source.read_text()
+              values = re.findall(r"^#define\s+GPU_MAX_BOS\s+(\d+)u", text, re.MULTILINE)
+              if values != ["16384"]:
+                  raise SystemExit(f"{source}: unexpected GPU_MAX_BOS {values}")
+              print(f"Verified {source}: GPU_MAX_BOS=16384")
+          PY
 
       - name: Package build tree for local compiles
         if: always()
