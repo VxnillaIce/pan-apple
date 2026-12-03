@@ -58,8 +58,31 @@ static void showWallpaper(UIView *host) {
         [host addSubview:overlay];
         NSLog(@"pandora-ui: static wallpaper attached to %@", NSStringFromClass(host.class));
     }
-    overlay.frame = host.bounds;
-    [host bringSubviewToFront:overlay];
+    if (!CGRectEqualToRect(overlay.frame, host.bounds)) overlay.frame = host.bounds;
+    if (host.subviews.lastObject != overlay) [host bringSubviewToFront:overlay];
+}
+
+static void refreshView(UIView *view, unsigned depth, unsigned *remaining) {
+    if (!view || depth > 40 || !*remaining) return;
+    (*remaining)--;
+    Class legacy = objc_getClass("PBUIWallpaperView");
+    Class poster = objc_getClass("PBUIPosterWallpaperRemoteViewController");
+    if (legacy && [view isKindOfClass:legacy]) showWallpaper(view);
+    UIResponder *owner = view.nextResponder;
+    if (poster && [owner isKindOfClass:poster] && ((UIViewController *)owner).viewIfLoaded == view)
+        showWallpaper(view);
+    for (UIView *child in view.subviews) refreshView(child, depth + 1, remaining);
+}
+
+static void refreshExistingHosts(void) {
+    // Hosts may already have completed their first layout before the constructor's main-queue block.
+    // Limit this bootstrap walk; later layouts are handled by the two class-local hooks.
+    unsigned remaining = 4096;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            refreshView(window, 0, &remaining);
+    }
 }
 
 static void wallpaperLayout(id self, SEL selector) {
@@ -102,6 +125,14 @@ __attribute__((constructor)) static void initialize(void) {
             BOOL poster = hook("PBUIPosterWallpaperRemoteViewController", "viewWillLayoutSubviews",
                 (IMP)posterLayout, &originalPosterLayout);
             NSLog(@"pandora-ui: static fallback legacy=%d poster=%d; no PosterBoard frame required", legacy, poster);
+            refreshExistingHosts();
+            for (NSNumber *delay in @[@1, @3, @8, @15])
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay.longLongValue * NSEC_PER_SEC),
+                    dispatch_get_main_queue(), ^{ refreshExistingHosts(); });
+            [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification
+                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+                    refreshExistingHosts();
+                }];
         });
     }
 }
