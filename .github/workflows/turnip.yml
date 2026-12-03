@@ -144,7 +144,7 @@ jobs:
             git -C "$1" fetch -q --depth 1 "$2" "$3"
             git -C "$1" checkout -q FETCH_HEAD
           }
-          fetch nativemetal https://github.com/UniXNU/NativeMetal.git "$NATIVEMETAL_SHA"
+          fetch nativemetal https://github.com/UniXNU/AdrenoMetal.git "$NATIVEMETAL_SHA"
           fetch metal2vulkan https://github.com/steelbrain/metal2vulkan.git "$M2V_SHA"
           rm -rf unixnu/kits/AdrenoPM4   # a submodule of UniXNU, not in its plain checkout
           fetch unixnu/kits/AdrenoPM4 https://github.com/UniXNU/AdrenoPM4.git "$ADRENOPM4_SHA"
