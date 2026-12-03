@@ -183,6 +183,68 @@ jobs:
            	uint32_t loops, timeoutExtensions;
            	char *   busyEntriesString = NULL;
           PATCH
+          # Backport only Pandora CDC ACM logging, without later unrelated board changes.
+          python3 - <<'USBPY'
+          from pathlib import Path
+          import re
+          for number, prefix in enumerate(("0248", "0249", "0250", "0251", "0253"), 226):
+              source = next(Path("xnu/patches").glob(prefix + "-*"))
+              parts = re.split(r"(?=^diff --git )", source.read_text(), flags=re.M)
+              kept = [part for part in parts if part and not part.startswith((
+                  "diff --git a/bsd/conf/files ", "diff --git a/bsd/dev/sweet_ufs.c "))]
+              Path(f"dxb/patches/{number:04d}-pandora-usb-backport.patch").write_text("".join(kept))
+          USBPY
+          cat > dxb/patches/0231-pandora-usb-integration.patch <<'USBPATCH'
+          diff --git a/bsd/conf/files b/bsd/conf/files
+          --- a/bsd/conf/files
+          +++ b/bsd/conf/files
+          @@ -115,6 +115,14 @@
+           bsd/dev/pandora_adsp.c			standard
+           bsd/dev/pandora_files.c			standard
+           bsd/dev/pandora_gpu.c			standard
+          +bsd/dev/pandora_usb.c			standard
+          +bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c			standard
+          +bsd/dev/qcomusb/kernel/QcomUsbScreenshot.c			standard
+          +bsd/dev/qcomusb/usb/Dwc3.c			standard
+          +bsd/dev/qcomusb/soc/QcomUsbQualify.c			standard
+          +bsd/dev/qcomusb/soc/QcomUsbDmaDomain.c			standard
+          +bsd/dev/qcomusb/soc/QcomUsbBypass.c			standard
+          +bsd/dev/qcomusb/soc/QcomUsbPrepare.c			standard
+           bsd/dev/pandora_cpu.c			standard
+           bsd/dev/pandora_dpu.c			standard
+           bsd/dev/adreno/ArmSmmu4K.c		standard
+          diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+          --- a/bsd/dev/sweet_ufs.c
+          +++ b/bsd/dev/sweet_ufs.c
+          @@ -65,6 +65,8 @@
+           extern void pandora_adsp_init(void);
+           extern void pandora_files_init(void);
+           extern void pandora_gpu_init(void);
+          +extern void pandora_usb_init(void);
+          +extern void pandora_usb_final(void);
+           extern void pandora_cpu_init(void);
+           #endif
+           extern void fuxi_wlan_init(void);
+          @@ -1566,6 +1568,8 @@
+           	pandora_files_init();
+           	/* Adreno 840 bring-up, boot-arg pandora_gpu (bsd/dev/pandora_gpu.c). */
+           	pandora_gpu_init();
+          +	/* Opt-in Pandora USB CDC ACM logging; no device storage writes. */
+          +	pandora_usb_init();
+           	/* CPU performance probe, boot-arg pandora_cpu (bsd/dev/pandora_cpu.c). */
+           	pandora_cpu_init();
+           #endif
+          @@ -1946,6 +1950,9 @@
+           static void
+           pl_psci_reset(void)
+           {
+          +#if defined(PANDORA)
+          +	pandora_usb_final();
+          +#endif
+           	register uint64_t x0 __asm__("x0") = 0x84000009ULL;     /* PSCI SYSTEM_RESET */
+           	__asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+           	for (;;) {
+          USBPATCH
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -237,6 +299,15 @@ jobs:
                   raise SystemExit("GPU mapping capacity patch missing")
               if "token > PANDORA_GPU_TOKENS" not in text:
                   raise SystemExit("GPU unmap bounds guard missing")
+          usb = list(Path("dxb").rglob("bsd/dev/pandora_usb.c"))
+          if not usb or not all("qcom_usb_debug_map()" in p.read_text() and "pandora_usb_final(void)" in p.read_text() for p in usb):
+              raise SystemExit("Pandora USB backport missing")
+          for p in Path("dxb").rglob("bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c"):
+              if "ml_io_map_unmappable" not in p.read_text():
+                  raise SystemExit("USB kernel-map fix missing")
+          quiet = list(Path("dxb").rglob("iokit/Kernel/IOStartIOKit.cpp"))
+          if not quiet or not all("pandora_nokextd" in p.read_text() for p in quiet):
+              raise SystemExit("IOKit daemon-hold experiment missing")
           PY
 
       - name: Package build tree for local compiles
