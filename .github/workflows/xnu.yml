@@ -55,9 +55,11 @@ jobs:
           cat > dxb/patches/0223-pandora-bo-capacity.patch <<'PATCH'
           --- a/bsd/dev/pandora_gpu.c
           +++ b/bsd/dev/pandora_gpu.c
-          @@ -1 +1 @@
+          @@ -2181,3 +2181,3 @@
           -#define GPU_MAX_BOS       4096u
           +#define GPU_MAX_BOS       16384u
+           #define GPU_MAX_CLIENTS   4u
+           #define GPU_MAX_IBS       128u      /* NativeAdrenoAbiMaxBuffers (tools/turnip/abi_128.py, 0194) */
           PATCH
           cp xnu/patches/0312-cpus-not-started.patch dxb/patches/0221-cpus-not-started.patch
           cat > dxb/patches/0222-pandora-bo-allocation-diagnostics.patch <<'PATCH'
