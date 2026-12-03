@@ -91,6 +91,20 @@ jobs:
            	return err;
            }
           PATCH
+          cat > dxb/patches/0224-pandora-token-capacity.patch <<'PATCH'
+          --- a/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
+          +++ b/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
+          @@ -1,3 +1,3 @@
+           #define PANDORA_GPU_PROBE       0xffffffffu
+          -#define PANDORA_GPU_TOKENS      4096u
+          +#define PANDORA_GPU_TOKENS      16384u
+           
+          @@ -1,3 +1,3 @@
+           		if (a.reserved || pandora_gpu_bo_lease(client_, a.handle, 0, &token, &bytes, &leases) ||
+          -		    token != a.token || !leases) {
+          +		    token != a.token || !token || token > PANDORA_GPU_TOKENS || !leases) {
+           			return kIOReturnBadArgument;
+          PATCH
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
