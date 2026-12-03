@@ -52,6 +52,13 @@ jobs:
             fi
           done
           test -f dxb/patches/0220-pandora-120hz-probes.patch
+          cat > dxb/patches/0223-pandora-bo-capacity.patch <<'PATCH'
+          --- a/bsd/dev/pandora_gpu.c
+          +++ b/bsd/dev/pandora_gpu.c
+          @@ -1 +1 @@
+          -#define GPU_MAX_BOS       4096u
+          +#define GPU_MAX_BOS       16384u
+          PATCH
           cp xnu/patches/0312-cpus-not-started.patch dxb/patches/0221-cpus-not-started.patch
           cat > dxb/patches/0222-pandora-bo-allocation-diagnostics.patch <<'PATCH'
           --- a/bsd/dev/pandora_gpu.c
