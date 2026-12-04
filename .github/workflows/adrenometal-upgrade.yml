@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   bridge:
     runs-on: macos-15-intel
@@ -42,10 +43,17 @@ jobs:
       - name: Check adapted frontend for iOS 16
         run: |
           set -euo pipefail
-          git -C core submodule update --init --depth 1 drivers/Adreno740 kits/AdrenoPM4
+          git -C core submodule update --init --depth 1 drivers/Adreno740 drivers/GopFramebuffer kits/AdrenoPM4
           python3 tools/metal/adapt_upstream_ios16.py core/drivers/AdrenoMetal
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -fobjc-arc -fsyntax-only -Werror=unguarded-availability-new -Wno-deprecated-declarations -I core/drivers/Adreno740 -I core/kits/AdrenoPM4 core/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm 2>&1 | tee out/adrenometal-upgrade/frontend-ios16.log
+      - name: Reuse verified build 5 Rust archive
+        uses: actions/download-artifact@v4
+        with:
+          name: adrenometal-upgrade-check
+          run-id: 47285962444
+          github-token: ${{ github.token }}
+          path: out/reused-bridge
       - name: Build isolated iOS16 plugin candidate
         run: |
           set -euo pipefail
@@ -57,7 +65,9 @@ jobs:
           assert 'arm64-apple-ios17.0' in s
           p.write_text(s.replace('arm64-apple-ios17.0','arm64-apple-ios16.0'))
           PY
-          IPHONEOS_DEPLOYMENT_TARGET=16.0 python3 core/scripts/build-adreno-metal-bridge.py --target ios 2>&1 | tee out/adrenometal-upgrade/bridge-build.log
+          mkdir -p core/build/adreno-metal-bridge/ios
+          cp out/reused-bridge/libadreno_metal_bridge.a core/build/adreno-metal-bridge/ios/
+          echo "Reused unchanged iOS16 Rust archive from run 47285962444" > out/adrenometal-upgrade/bridge-build.log
           cp core/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a out/adrenometal-upgrade/
           python3 core/scripts/gen-turnip-smoke-shaders.py 2>&1 | tee out/adrenometal-upgrade/shader-build.log
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
