@@ -1383,3 +1383,40 @@ extern "C" size_t native_bridge_metal_pandora_work(char *out,size_t size) {
 }
 ''')
 print('added the work counts to the report')
+
+# Preserve Metal's caller-specified queue limit; the old bridge discarded COUNT and
+# always selected the runtime's default. Pool-retention diagnosis needs the actual
+# limit requested by CoreAnimation, not an assumed smaller global limit.
+edit('bridge/NativeMetalObjects.h',
+     'NmbQueue *nmb_queue_new(NmbDevice *);',
+     'NmbQueue *nmb_queue_new(NmbDevice *);\nNmbQueue *nmb_queue_new_with_max(NmbDevice *, uint64_t);')
+edit('bridge/NativeMetalObjects.rs',
+     '''#[unsafe(no_mangle)]
+pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue().map_err(e("queue"))?))))
+}
+''',
+     '''#[unsafe(no_mangle)]
+pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue().map_err(e("queue"))?))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_queue_new_with_max(device: *mut NmbDevice, count: u64) -> *mut NmbQueue {
+    guard(std::ptr::null_mut(), || {
+        let count = usize::try_from(count).map_err(e("queue count"))?;
+        let queue = get(device)?.0.new_command_queue_with_max_command_buffer_count(count).map_err(e("queue limit"))?;
+        Ok(boxed(NmbQueue(queue)))
+    })
+}
+''')
+edit('NativeBridgeMetalFrontend.mm',
+     '- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {(void)count;return [(id<MTLDevice>)self newCommandQueue];}',
+     '''- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {
+ NSLog(@"pandora-metal: command queue requested maximum %lu",(unsigned long)count);
+ NmbQueue *handle=nmb_queue_new_with_max(gDevice,(uint64_t)count);
+ if(!handle){NBLOG(@"native-metal: queue limit %lu refused: %@",(unsigned long)count,lastError());return nil;}
+ NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
+}''')
+print('preserved caller-specified command queue limits')
+
