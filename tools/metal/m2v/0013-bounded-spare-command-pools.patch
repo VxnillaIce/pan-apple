@@ -7,13 +7,13 @@ sub, tile store), so after a burst of command buffers in flight backboardd kept 
 2026-12-05); further bursts raised the mark until BoAlloc failed and backboardd crashed (337 s).
 
 The taker of a spare (encoding thread, outside an exit-guard section) now releases the oldest
-spares past SPARE_COMMAND_POOLS (4), and a taken spare that made more than
+spares past SPARE_COMMAND_POOLS (12), and a taken spare that made more than
 SPARE_COMMAND_POOL_BUFFERS (128) command buffers instead of reusing it. Giving back (handler
 thread) still releases nothing, preserving upstream's reason for that rule. Steady-state reuse is
 unchanged.
 ---
 diff --git a/crates/metal2vulkan-runtime/src/spares.rs b/crates/metal2vulkan-runtime/src/spares.rs
-index 8537c36..f8c9943 100644
+index 8537c36..d744ae4 100644
 --- a/crates/metal2vulkan-runtime/src/spares.rs
 +++ b/crates/metal2vulkan-runtime/src/spares.rs
 @@ -6,6 +6,11 @@
@@ -28,7 +28,7 @@ index 8537c36..f8c9943 100644
  //! - **Command pools are kept, never released while the device lives**. Every command pool a
  //!   command buffer gives back is kept, whatever its status, and every command buffer dropped with
  //!   one gives it back too: the runtime calls `vkDestroyCommandPool` on a command buffer's pool
-@@ -44,6 +49,18 @@ use ash::vk;
+@@ -44,6 +49,21 @@ use ash::vk;
  use std::collections::VecDeque;
  use std::sync::Mutex;
  
@@ -38,7 +38,10 @@ index 8537c36..f8c9943 100644
 +/// ~21 idle pools of ~55 command buffers in backboardd (~4600 BOs of 16384) and later filled the
 +/// kernel's BO table. Past this many, the taker releases the oldest, on its own thread (never the
 +/// handler thread that gives pools back, see the module docs).
-+pub(super) const SPARE_COMMAND_POOLS: usize = 4;
++/// 4 bounded backboardd to ~1300 live BOs on device (2026-12-05, run 47393672493) but destroyed and
++/// remade ~100 pools (~12000 BOs) per 30 s of UI use; 12 keeps the worst case of spares near
++/// 12 x 128 x 4 BOs while covering backboardd's burst depth.
++pub(super) const SPARE_COMMAND_POOLS: usize = 12;
 +
 +/// A spare command pool that made more command buffers than this is released by its taker instead of
 +/// reused, so one unusually large command buffer does not pin its command buffers for good.
@@ -47,7 +50,7 @@ index 8537c36..f8c9943 100644
  /// The most spare descriptor pools a device keeps.
  pub(super) const DESCRIPTOR_POOLS: usize = 32;
  
-@@ -85,6 +102,11 @@ impl CommandPool {
+@@ -85,6 +105,11 @@ impl CommandPool {
          Some(buffer)
      }
  
@@ -59,7 +62,7 @@ index 8537c36..f8c9943 100644
      /// `buffer`, of `level`, was just made from the pool, and is handed out.
      pub(super) fn made(&mut self, level: vk::CommandBufferLevel, buffer: vk::CommandBuffer) {
          let at = level_index(level);
-@@ -125,9 +147,24 @@ impl Spares {
+@@ -125,9 +150,24 @@ impl Spares {
          if exit_guard::in_section() {
              return Ok(None);
          }
@@ -85,7 +88,7 @@ index 8537c36..f8c9943 100644
          // SAFETY: the pool is the caller's alone now, and nothing of it is pending: a command
          // buffer that completed gave it back.
          let reset = unsafe {
-@@ -253,6 +290,13 @@ pub(super) fn keep_command_pool(pools: &mut Vec<CommandPool>, pool: CommandPool)
+@@ -253,6 +293,13 @@ pub(super) fn keep_command_pool(pools: &mut Vec<CommandPool>, pool: CommandPool)
      pools.push(pool);
  }
  
