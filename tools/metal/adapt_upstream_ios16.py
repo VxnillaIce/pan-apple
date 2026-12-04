@@ -16,6 +16,17 @@ def edit(name, old, new):
     path.write_text(text.replace(old, new))
 
 edit('NativeBridgeMetalFrontend.mm',
+     'const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;',
+     '''NSUInteger defaultVersion=(NSUInteger)MTLLanguageVersion3_0;
+ if (@available(iOS 17.0, macOS 14.0, *)) defaultVersion=(NSUInteger)MTLLanguageVersion3_1;
+ const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:defaultVersion;''')
+edit('NativeBridgeMetalFrontend.mm',
+     'if(u & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic))',
+     '''MTLTextureUsage writableUsage=MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite;
+  if (@available(iOS 17.0, macOS 14.0, *)) writableUsage |= MTLTextureUsageShaderAtomic;
+  if(u & writableUsage)''')
+
+edit('NativeBridgeMetalFrontend.mm',
      'if(!base || class_getInstanceSize(base)!=536)',
      'if(!base || (class_getInstanceSize(base)!=528 && class_getInstanceSize(base)!=536))')
 
