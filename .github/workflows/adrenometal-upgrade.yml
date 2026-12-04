@@ -39,6 +39,13 @@ jobs:
           set -euo pipefail
           mkdir -p out/adrenometal-upgrade
           python3 core/scripts/build-adreno-metal-bridge.py --target ios --check-only 2>&1 | tee out/adrenometal-upgrade/bridge-check.log
+      - name: Check adapted frontend for iOS 16
+        run: |
+          set -euo pipefail
+          git -C core submodule update --init --depth 1 drivers/Adreno740
+          python3 tools/metal/adapt_upstream_ios16.py core/drivers/AdrenoMetal
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -fobjc-arc -fsyntax-only -Werror=unguarded-availability-new -Wno-deprecated-declarations -I core/drivers/Adreno740 -I core/kits/AdrenoPM4 core/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm 2>&1 | tee out/adrenometal-upgrade/frontend-ios16.log
       - name: Record source revisions
         if: always()
         run: |
