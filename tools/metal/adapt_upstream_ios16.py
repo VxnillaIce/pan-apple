@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Draft iOS16/Pandora adaptation for AdrenoMetal bfb49d4e; not deployment tooling.
+
+Run against a disposable checkout. The matching runtime and plugin still need
+compilation, import/ABI checks, and native scanout validation before packaging.
+"""
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+
+def edit(name, old, new):
+    path = root / name
+    text = path.read_text()
+    assert text.count(old) == 1, (name, old[:80])
+    path.write_text(text.replace(old, new))
+
+edit('NativeBridgeMetalFrontend.mm',
+     'if(!base || class_getInstanceSize(base)!=536)',
+     'if(!base || (class_getInstanceSize(base)!=528 && class_getInstanceSize(base)!=536))')
+
+# Keep iOS16 out of the newer render-server path with other OS QuartzCore
+# addresses and board display setup. Preserve the existing process allowlist.
+anchor = '#if TARGET_OS_OSX\n        // macOS: Turnip opens the accelerator'
+edit('NativeAdrenoMetalPlugin.mm', anchor, '''#if TARGET_OS_IOS && __IPHONE_OS_VERSION_MIN_REQUIRED < 170000
+        {
+            bool listed=false;
+            if (FILE *clients=fopen("/System/Library/Extensions/NativeAdrenoMetal.clients","r")) {
+                char line[256];
+                while (fgets(line,sizeof line,clients)) {
+                    line[strcspn(line,"\\r\\n")]=0;
+                    if (!strcmp(line,getprogname())) listed=true;
+                }
+                fclose(clients);
+            }
+            if (!listed) return nil;
+            setenv("TU_DARWIN_SERVICE","AGXAccelerator",1);
+            setenv("TU_DEBUG","nocb",0);
+            return device=clientDevice(port);
+        }
+#endif
+''' + anchor)
+print('Draft iOS16 ABI/client-path edits applied; compilation and scanout checks pending')
+
