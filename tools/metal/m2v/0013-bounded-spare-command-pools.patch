@@ -1,0 +1,144 @@
+Subject: [PATCH] runtime: spare command pools bounded by their taker (data-a-live)
+
+Spare command pools were kept for the device's life, each with every command buffer it made. On
+Turnip a reset command buffer still holds one buffer object per command stream (cmd, draw, draw
+sub, tile store), so after a burst of command buffers in flight backboardd kept ~21 idle pools of
+~55 command buffers (~4600 of the kernel's 16384 BO slots at 60 s, TU_DEBUG=bos census
+2026-12-05); further bursts raised the mark until BoAlloc failed and backboardd crashed (337 s).
+
+The taker of a spare (encoding thread, outside an exit-guard section) now releases the oldest
+spares past SPARE_COMMAND_POOLS (4), and a taken spare that made more than
+SPARE_COMMAND_POOL_BUFFERS (128) command buffers instead of reusing it. Giving back (handler
+thread) still releases nothing, preserving upstream's reason for that rule. Steady-state reuse is
+unchanged.
+---
+diff --git a/crates/metal2vulkan-runtime/src/spares.rs b/crates/metal2vulkan-runtime/src/spares.rs
+index 8537c36..f8c9943 100644
+--- a/crates/metal2vulkan-runtime/src/spares.rs
++++ b/crates/metal2vulkan-runtime/src/spares.rs
+@@ -6,6 +6,11 @@
+ //! cost 38 to 48 us and a descriptor pool 23 to 26 us on RADV (Radeon 780M), 7 to 8 and 3 on ANV,
+ //! against 0.2 and 0.02, and 1.3 and 0.1, reset (EV PERF-raw1).
+ //!
++//! - **data-a-live: spare command pools are bounded by their taker.** Past [`SPARE_COMMAND_POOLS`]
++//!   spares, or for a spare that made more than [`SPARE_COMMAND_POOL_BUFFERS`] command buffers, the
++//!   thread taking a spare (the encoding thread, outside a section) releases the oldest; the
++//!   handler thread that gives pools back still releases none. The upstream text below describes
++//!   the unbounded policy this replaces for giving back.
+ //! - **Command pools are kept, never released while the device lives**. Every command pool a
+ //!   command buffer gives back is kept, whatever its status, and every command buffer dropped with
+ //!   one gives it back too: the runtime calls `vkDestroyCommandPool` on a command buffer's pool
+@@ -44,6 +49,18 @@ use ash::vk;
+ use std::collections::VecDeque;
+ use std::sync::Mutex;
+ 
++/// The most spare command pools a device keeps past a take (data-a-live / Pandora). A spare pool keeps
++/// every command buffer it made, and on Turnip each keeps one buffer object per command stream (cmd,
++/// draw, draw sub, tile store) even when reset; unbounded, a burst of command buffers in flight left
++/// ~21 idle pools of ~55 command buffers in backboardd (~4600 BOs of 16384) and later filled the
++/// kernel's BO table. Past this many, the taker releases the oldest, on its own thread (never the
++/// handler thread that gives pools back, see the module docs).
++pub(super) const SPARE_COMMAND_POOLS: usize = 4;
++
++/// A spare command pool that made more command buffers than this is released by its taker instead of
++/// reused, so one unusually large command buffer does not pin its command buffers for good.
++pub(super) const SPARE_COMMAND_POOL_BUFFERS: usize = 128;
++
+ /// The most spare descriptor pools a device keeps.
+ pub(super) const DESCRIPTOR_POOLS: usize = 32;
+ 
+@@ -85,6 +102,11 @@ impl CommandPool {
+         Some(buffer)
+     }
+ 
++    /// How many command buffers the pool made, of both levels.
++    pub(super) fn made_count(&self) -> usize {
++        self.made[0].len() + self.made[1].len()
++    }
++
+     /// `buffer`, of `level`, was just made from the pool, and is handed out.
+     pub(super) fn made(&mut self, level: vk::CommandBufferLevel, buffer: vk::CommandBuffer) {
+         let at = level_index(level);
+@@ -125,9 +147,24 @@ impl Spares {
+         if exit_guard::in_section() {
+             return Ok(None);
+         }
+-        let Some(mut pool) = take_command_pool(&mut lock(&self.command_pools), family) else {
++        let (taken, past) = {
++            let mut pools = lock(&self.command_pools);
++            let taken = take_command_pool(&mut pools, family);
++            (taken, trim_command_pools(&mut pools))
++        };
++        for raw in past {
++            // SAFETY: a spare was given back once nothing of it was pending, and nothing else
++            // holds it; this is the taker's thread, outside a section (checked above).
++            unsafe { release_in_section(device, raw) };
++        }
++        let Some(mut pool) = taken else {
+             return Ok(None);
+         };
++        if pool.made_count() > SPARE_COMMAND_POOL_BUFFERS {
++            // SAFETY: as above.
++            unsafe { release_in_section(device, pool.raw) };
++            return Ok(None);
++        }
+         // SAFETY: the pool is the caller's alone now, and nothing of it is pending: a command
+         // buffer that completed gave it back.
+         let reset = unsafe {
+@@ -253,6 +290,13 @@ pub(super) fn keep_command_pool(pools: &mut Vec<CommandPool>, pool: CommandPool)
+     pools.push(pool);
+ }
+ 
++/// The oldest spare command pools `pools` (newest last) holds past [`SPARE_COMMAND_POOLS`], taken
++/// out for the caller to release.
++pub(super) fn trim_command_pools(pools: &mut Vec<CommandPool>) -> Vec<vk::CommandPool> {
++    let past = pools.len().saturating_sub(SPARE_COMMAND_POOLS);
++    pools.drain(..past).map(|pool| pool.raw).collect()
++}
++
+ /// The newest of the spare descriptor pools `pools` (oldest first) with room for one set of
+ /// `needs`, taken out.
+ pub(super) fn take_descriptor_pool(
+diff --git a/crates/metal2vulkan-runtime/src/tests/spares.rs b/crates/metal2vulkan-runtime/src/tests/spares.rs
+index 3a76dcd..c38cf60 100644
+--- a/crates/metal2vulkan-runtime/src/tests/spares.rs
++++ b/crates/metal2vulkan-runtime/src/tests/spares.rs
+@@ -3,8 +3,9 @@
+ 
+ use crate::descriptor_arena::{Room, SetNeeds};
+ use crate::spares::{
+-    keep_command_pool, keep_descriptor_pool, take_command_pool, take_descriptor_pool, CommandPool,
+-    DescriptorPool, DESCRIPTORS, DESCRIPTOR_POOLS,
++    keep_command_pool, keep_descriptor_pool, take_command_pool, take_descriptor_pool,
++    trim_command_pools, CommandPool, DescriptorPool, DESCRIPTORS, DESCRIPTOR_POOLS,
++    SPARE_COMMAND_POOLS,
+ };
+ use ash::vk::{self, Handle};
+ use std::collections::VecDeque;
+@@ -168,3 +169,26 @@ fn spare_descriptor_pools_are_bounded_and_taken_by_room() {
+     assert_eq!(past, [vk::DescriptorPool::from_raw(5)]);
+     assert_eq!(pools.len(), 3);
+ }
++
++/// data-a-live: past [`SPARE_COMMAND_POOLS`] spares, the taker releases the oldest, keeping the
++/// newest in their order; at or under the bound nothing is released. A pool counts the command
++/// buffers it made of both levels.
++#[test]
++fn spare_command_pools_past_the_bound_are_trimmed_oldest_first() {
++    let mut pools = Vec::new();
++    for n in 0..(SPARE_COMMAND_POOLS as u64 + 3) {
++        keep_command_pool(&mut pools, CommandPool::new(vk::CommandPool::from_raw(n + 1), 0));
++    }
++    let past = trim_command_pools(&mut pools);
++    assert_eq!(past, (1..=3).map(vk::CommandPool::from_raw).collect::<Vec<_>>());
++    assert_eq!(pools.len(), SPARE_COMMAND_POOLS);
++    assert_eq!(
++        take_command_pool(&mut pools, 0).map(|pool| pool.raw),
++        Some(vk::CommandPool::from_raw(SPARE_COMMAND_POOLS as u64 + 3))
++    );
++    assert!(trim_command_pools(&mut pools).is_empty());
++    let mut pool = CommandPool::new(vk::CommandPool::from_raw(99), 0);
++    pool.made(vk::CommandBufferLevel::PRIMARY, vk::CommandBuffer::from_raw(1));
++    pool.made(vk::CommandBufferLevel::SECONDARY, vk::CommandBuffer::from_raw(2));
++    assert_eq!(pool.made_count(), 2);
++}
