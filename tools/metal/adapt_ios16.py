@@ -1420,3 +1420,20 @@ edit('NativeBridgeMetalFrontend.mm',
 }''')
 print('preserved caller-specified command queue limits')
 
+# iOS 16 libMTLHud's font upload calls the options-bearing blit selector with
+# MTLBlitOptionNone. Apple specifies that this is the same operation as the
+# existing overload. Refuse other options explicitly rather than ignoring them.
+edit('NativeBridgeMetalFrontend.mm',
+     '''- (void)generateMipmapsForTexture:(id<MTLTexture>)t {
+''',
+     '''- (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)o sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)image
+            sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+     destinationOrigin:(MTLOrigin)dO options:(MTLBlitOption)options {
+ if(options!=MTLBlitOptionNone){[self.commandBuffer refuse:@"unsupported buffer-to-texture blit options"];return;}
+ [self copyFromBuffer:s sourceOffset:o sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:z
+           toTexture:d destinationSlice:slice destinationLevel:level destinationOrigin:dO];
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)t {
+''')
+print('added the options-bearing buffer-to-texture blit selector')
+
