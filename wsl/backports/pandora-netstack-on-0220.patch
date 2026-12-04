@@ -1,0 +1,114 @@
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -14,6 +14,7 @@
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
++iokit/Kernel/arm/PandoraNetworkStack.cpp                          optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/FuxiAdrenoUserClient.cpp                         optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -51,6 +51,10 @@
+ 
+ #include "IOKitKernelInternal.h"
+ 
++#if defined(PANDORA)
++extern "C" void pandora_network_stack_start(void);
++#endif
++
+ const OSSymbol * gIOProgressBackbufferKey;
+ OSSet *          gIORemoveOnReadProperties;
+ 
+@@ -204,6 +208,11 @@
+ 		IOService::getServiceRoot()->adjustBusy(1);
+ 	}
+ #endif
++#if defined(PANDORA)
++	int enableNetworkStack = 0;
++	PE_parse_boot_argn("pandora_netstack", &enableNetworkStack, sizeof(enableNetworkStack));
++	if (enableNetworkStack) pandora_network_stack_start();
++#endif
+ }
+ 
+ void
+--- /dev/null
++++ b/iokit/Kernel/arm/PandoraNetworkStack.cpp
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: APSL-2.0
++// InterfaceNamer compatibility for the early Pandora kernel, based on ios-sweet's
++// minimal IONetworkStack pattern (patch 0138). This is not a radio driver.
++#if defined(PANDORA)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <sys/proc.h>
++
++class IONetworkStack : public IOService {
++    OSDeclareDefaultStructors(IONetworkStack);
++public:
++    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++class IONetworkStackUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(IONetworkStackUserClient);
++public:
++    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++    IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++    IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++bool IONetworkStack::start(IOService *provider) {
++    if (!IOService::start(provider)) return false;
++    setName("IONetworkStack");
++    setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
++    registerService();
++    return true;
++}
++
++bool IONetworkStackUserClient::start(IOService *provider) {
++    if (!IOUserClient::start(provider)) return false;
++    char caller[32] = {};
++    proc_selfname(caller, sizeof(caller));
++    IOLog("PANDORA NETSTACK: opened by %s; registry busy %u\n", caller,
++        (unsigned)IOService::getServiceRoot()->getBusyState());
++    return true;
++}
++
++IOReturn IONetworkStackUserClient::clientClose(void) {
++    if (!isInactive()) terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn IONetworkStackUserClient::setProperties(OSObject *properties) {
++    (void)properties;
++    // Interfaces created directly through BSD already have names. No physical
++    // interface or successful naming operation is invented for this early port.
++    IOLog("PANDORA NETSTACK: interface naming unsupported\n");
++    return kIOReturnUnsupported;
++}
++
++extern "C" void pandora_network_stack_start(void);
++void pandora_network_stack_start(void) {
++    IOService *resources = IOService::getResourceService();
++    IONetworkStack *stack = OSTypeAlloc(IONetworkStack);
++    if (!resources || !stack || !stack->init() || !stack->attach(resources)) {
++        OSSafeReleaseNULL(stack);
++        IOLog("PANDORA NETSTACK: resource service or allocation unavailable\n");
++        return;
++    }
++    if (!stack->start(resources)) {
++        stack->detach(resources);
++        IOLog("PANDORA NETSTACK: service start failed\n");
++    } else {
++        IOLog("PANDORA NETSTACK: InterfaceNamer service published\n");
++    }
++    stack->release();
++}
++#endif
+
