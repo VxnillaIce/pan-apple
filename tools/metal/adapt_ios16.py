@@ -1437,3 +1437,35 @@ edit('NativeBridgeMetalFrontend.mm',
 ''')
 print('added the options-bearing buffer-to-texture blit selector')
 
+
+# data-a-live (2026-12-05): SpringBoard asks for Apple's texture layout object (AGXTextureLayout on A11: size, alignment,
+# copyGranularity, CPU copies into the GPU's own layout) about 40 times a session; upstream refuses with nil. Still nil:
+# log the descriptor and callers (first 20, then one in 100) to decide whether the refusal matters to text/icon glitches.
+edit('NativeBridgeMetalFrontend.mm',
+     """- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
+ (void)d;(void)backed;
+ NBLOG(@"native-metal: newTextureLayoutWithDescriptor:isHeapOrBufferBacked: is not implemented (Apple's layout object is not known)");
+ return nil;
+}""",
+     """- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
+ static std::atomic<uint32_t> asked{0};
+ const uint32_t nth=++asked;
+ if(nth<=20 || nth%100==0) {
+  void *frames[12];const int n=backtrace(frames,12);
+  std::string callers;char item[96];
+  for(int i=1;i<n;i++) {
+   Dl_info info{};
+   if(!dladdr(frames[i],&info) || !info.dli_fname)continue;
+   const char *slash=strrchr(info.dli_fname,'/');
+   snprintf(item,sizeof item," %s+%lx",slash?slash+1:info.dli_fname,(unsigned long)((uintptr_t)frames[i]-(uintptr_t)info.dli_fbase));
+   callers+=item;
+  }
+  NSLog(@"pandora-metal layout #%u refused: fmt %lu type %lu %lux%lux%lu mips %lu array %lu samples %lu usage %lx storage %lu"
+        " opts %lx backed %d |%s",nth,(unsigned long)d.pixelFormat,(unsigned long)d.textureType,(unsigned long)d.width,
+        (unsigned long)d.height,(unsigned long)d.depth,(unsigned long)d.mipmapLevelCount,(unsigned long)d.arrayLength,
+        (unsigned long)d.sampleCount,(unsigned long)d.usage,(unsigned long)d.storageMode,(unsigned long)d.resourceOptions,
+        (int)backed,callers.c_str());
+ }
+ return nil;
+}""")
+print('logged texture layout requests and their callers')
