@@ -2,7 +2,7 @@ name: AdrenoMetal upgrade compatibility
 on:
   push:
     branches: [test/adrenometal-upgrade]
-    paths: [.github/workflows/adrenometal-upgrade.yml]
+    paths: [.github/workflows/adrenometal-upgrade.yml, tools/metal/adapt_upstream_ios16.py]
   workflow_dispatch:
 permissions:
   contents: read
