@@ -1,0 +1,28 @@
+Subject: [PATCH] runtime: log refused pitched host images (data-a-live diagnostic)
+
+Turnip lays a DRM_FORMAT_MOD_LINEAR image only at a row pitch that is a multiple of 64
+bytes (fd6_layout.c pitchalign 0 + 6); a texture at another pitch is shadowed and copied
+(backboardd: ~136 refusals, ~28600 shadow copies in two minutes). The first 40 refusals
+per process now print their row pitch and layout (format, extent, usage) to stderr, which
+the kernel tees to its console. Behaviour unchanged.
+---
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 1f8d05c..f303b09 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2888,6 +2888,15 @@ impl Device {
+         // dedicated) is kept (`texture/pitch_refusals.rs`), and counted.
+         let refused_image = |layout: Option<pitch_refusals::PitchedLayout>| {
+             self.shared().counts.pitched_host_image_refused();
++            // data-a-live: which textures the driver refuses at their own row pitch (and so shadows
++            // and copies), the first 40 per process, to the console through stderr.
++            {
++                use std::sync::atomic::{AtomicU32, Ordering};
++                static LOGGED: AtomicU32 = AtomicU32::new(0);
++                if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
++                    eprintln!("pandora-m2v pitched refusal: rows {row_pitch} {layout:?}");
++                }
++            }
+             if let Some(layout) = layout {
+                 refusals.keep(layout);
+             }
