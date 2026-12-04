@@ -1,0 +1,75 @@
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -47,6 +47,7 @@
+ #include <IOKit/IOInterruptAccountingPrivate.h>
+ #include <IOKit/assert.h>
+ #include <sys/conf.h>
++#include <pexpert/pexpert.h>
+ 
+ #include "IOKitKernelInternal.h"
+ 
+@@ -188,7 +189,13 @@
+ 	}
+ 
+ #if !NO_KEXTD
+-	if (OSKext::iokitDaemonAvailable()) {
++	int skipDaemonHold = 0;
++#if defined(PANDORA)
++	PE_parse_boot_argn("pandora_nokextd", &skipDaemonHold, sizeof(skipDaemonHold));
++	IOLog("PANDORA IOKIT: daemon available %u, skip startup hold %d\n",
++	    (unsigned)OSKext::iokitDaemonAvailable(), skipDaemonHold);
++#endif
++	if (OSKext::iokitDaemonAvailable() && !skipDaemonHold) {
+ 		/* Add a busy count to keep the registry busy until the IOKit daemon has
+ 		 * completely finished launching. This is decremented when the IOKit daemon
+ 		 * messages the kernel after the in-kernel linker has been
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1200,7 +1200,14 @@
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
+-	getServiceRoot()->adjustBusy(-1);
++	/* Paired with the opt-in skipped startup hold in IOStartIOKit.cpp. */
++	int skipDaemonHold = 0;
++#if defined(PANDORA)
++	PE_parse_boot_argn("pandora_nokextd", &skipDaemonHold, sizeof(skipDaemonHold));
++#endif
++	if (!skipDaemonHold) {
++		getServiceRoot()->adjustBusy(-1);
++	}
+ 	IOService::publishUserResource(gIOResourceIOKitKey);
+ #endif /* !NO_KEXTD */
+ }
+@@ -5533,6 +5540,31 @@
+ IOReturn
+ IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
+ {
++#if defined(PANDORA)
++	int diagnoseBusy = 0;
++	PE_parse_boot_argn("pandora_iobusy", &diagnoseBusy, sizeof(diagnoseBusy));
++	static volatile SInt32 busyReports = 0;
++	if (diagnoseBusy && getBusyState() && OSIncrementAtomic(&busyReports) < 16) {
++		IOLog("PANDORA IOKIT: waitQuiet %s busy %u timeout %llu ns\n",
++		    getName(), (unsigned)getBusyState(), (unsigned long long)timeout);
++		IORegistryIterator *busyIter = IORegistryIterator::iterateOver(this,
++		    gIOServicePlane, kIORegistryIterateRecursively);
++		if (busyIter) {
++			unsigned shown = 0;
++			IORegistryEntry *entry;
++			while ((entry = busyIter->getNextObject()) && shown < 48) {
++				IOService *service = OSDynamicCast(IOService, entry);
++				if (service && service->getBusyState()) {
++					IOLog("PANDORA IOKIT: busy service %s class %s count %u\n",
++					    service->getName(), service->getMetaClass()->getClassName(),
++					    (unsigned)service->getBusyState());
++					shown++;
++				}
++			}
++			busyIter->release();
++		}
++	}
++#endif
+ 	IOReturn ret;
+ 	uint32_t loops, timeoutExtensions;
+ 	char *   busyEntriesString = NULL;
