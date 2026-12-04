@@ -36,6 +36,15 @@ edit('NativeAdrenoMetalPlugin.mm',
         snprintf(turnip, sizeof turnip, "%s", "/usr/lib/libvulkan_freedreno.dylib");
     if (access(turnip, R_OK) != 0) {clientFailure(port, "no-turnip", ""); return nil;}''')
 
+# Discovery must reach the adapted client route without requiring the upstream
+# publish marker. Otherwise the public entry point runs the A740 probe path.
+edit('NativeAdrenoMetalPlugin.mm',
+     'if (publish::requested()) return publish::deviceForPort(port);',
+     '''#if TARGET_OS_IOS && __IPHONE_OS_VERSION_MIN_REQUIRED < 170000
+    return publish::deviceForPort(port);
+#endif
+    if (publish::requested()) return publish::deviceForPort(port);''')
+
 # Keep iOS16 out of the newer render-server path with other OS QuartzCore
 # addresses and board display setup. Preserve the existing process allowlist.
 anchor = '#if TARGET_OS_OSX\n        // macOS: Turnip opens the accelerator'
