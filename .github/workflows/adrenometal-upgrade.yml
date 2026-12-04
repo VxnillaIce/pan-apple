@@ -46,6 +46,29 @@ jobs:
           python3 tools/metal/adapt_upstream_ios16.py core/drivers/AdrenoMetal
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -fobjc-arc -fsyntax-only -Werror=unguarded-availability-new -Wno-deprecated-declarations -I core/drivers/Adreno740 -I core/kits/AdrenoPM4 core/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm 2>&1 | tee out/adrenometal-upgrade/frontend-ios16.log
+      - name: Build isolated iOS16 plugin candidate
+        run: |
+          set -euo pipefail
+          brew install shaderc spirv-tools vulkan-headers
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('core/scripts/build-adreno-metal-bridge.py')
+          s=p.read_text()
+          assert 'arm64-apple-ios17.0' in s
+          p.write_text(s.replace('arm64-apple-ios17.0','arm64-apple-ios16.0'))
+          PY
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 python3 core/scripts/build-adreno-metal-bridge.py --target ios 2>&1 | tee out/adrenometal-upgrade/bridge-build.log
+          python3 core/scripts/gen-turnip-smoke-shaders.py
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          OUT=out/adrenometal-upgrade
+          NM=core/drivers/AdrenoMetal
+          xcrun clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -c core/kits/AdrenoPM4/AdrenoPM4.c -o "$OUT/AdrenoPM4.o"
+          xcrun clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -O2 -fobjc-arc -Werror=unguarded-availability-new -Wno-deprecated-declarations -bundle -I core/drivers/Adreno740 -I core/kits/AdrenoPM4 -I core/build/turnip-smoke -I "$(brew --prefix vulkan-headers)/include" "$NM/NativeAdrenoMetalPlugin.mm" "$NM/NativeBridgeMetalFrontend.mm" "$OUT/AdrenoPM4.o" core/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a -lobjc -framework Foundation -framework Metal -framework IOSurface -o "$OUT/NativeAdrenoMetal" 2>&1 | tee "$OUT/plugin-link.log"
+          codesign --force --sign - --timestamp=none --identifier org.blu-sharky.NativeAdrenoMetal "$OUT/NativeAdrenoMetal"
+          codesign --verify --strict "$OUT/NativeAdrenoMetal"
+          otool -L "$OUT/NativeAdrenoMetal" > "$OUT/imports.txt"
+          codesign -d --verbose=4 "$OUT/NativeAdrenoMetal" 2> "$OUT/signature.txt"
+          shasum -a 256 "$OUT/NativeAdrenoMetal" > "$OUT/SHA256SUMS"
       - name: Record source revisions
         if: always()
         run: |
