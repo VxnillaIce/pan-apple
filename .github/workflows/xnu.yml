@@ -1,8 +1,9 @@
-name: xnu
+name: Pandora full diagnostics
 
 on:
   push:
-    branches: [test/display-0220]
+    branches: [test/pandora-full-diagnostics]
+    paths: [.github/workflows/xnu.yml]
   workflow_dispatch:
     inputs:
       macos_version:
@@ -18,6 +19,9 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   # no push trigger: every run is started by hand (private-repo macOS minutes are limited)
+
+permissions:
+  contents: read
 
 concurrency:
   group: xnu-${{ github.ref }}
@@ -43,218 +47,7 @@ jobs:
           git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
           # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
-          for patch in xnu/patches/*.patch xnu/patches/*.sh; do
-            name=${patch##*/}
-            case "$name" in
-              0[0-9][0-9][0-9]-*) ;;
-              *) echo "Unexpected patch name: $name" >&2; exit 1 ;;
-            esac
-            if (( 10#${name:0:4} <= 220 )); then
-              cp "$patch" dxb/patches/
-            fi
-          done
-          test -f dxb/patches/0220-pandora-120hz-probes.patch
-          cat > dxb/patches/0223-pandora-bo-capacity.patch <<'PATCH'
-          --- a/bsd/dev/pandora_gpu.c
-          +++ b/bsd/dev/pandora_gpu.c
-          @@ -2181,3 +2181,3 @@
-          -#define GPU_MAX_BOS       4096u
-          +#define GPU_MAX_BOS       16384u
-           #define GPU_MAX_CLIENTS   4u
-           #define GPU_MAX_IBS       128u      /* NativeAdrenoAbiMaxBuffers (tools/turnip/abi_128.py, 0194) */
-          PATCH
-          cp xnu/patches/0312-cpus-not-started.patch dxb/patches/0221-cpus-not-started.patch
-          cat > dxb/patches/0222-pandora-bo-allocation-diagnostics.patch <<'PATCH'
-          --- a/bsd/dev/pandora_gpu.c
-          +++ b/bsd/dev/pandora_gpu.c
-          @@ -2260,5 +2260,6 @@
-           	int err = ENOMEM;
-          +	bool slot_found = false;
-           	lck_mtx_lock(&gpu_lock);
-           	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
-           		struct gpu_bo *b = &gpu_bos[i];
-           		if (b->used) {
-          @@ -2267,3 +2268,4 @@
-           		}
-          +		slot_found = true;
-           		uint64_t off = gpu_pool_alloc(bytes, 1ull << align_log2);
-           		if (off != ~0ull) {
-          @@ -2283,5 +2285,10 @@
-           		break;
-           	}
-           	lck_mtx_unlock(&gpu_lock);
-          +	if (err == ENOMEM) {
-          +		printf("PANDORA GPU: BoAlloc failed: %s, client %d, bytes %llu, align_log2 %u, slots %u\n",
-          +		    slot_found ? "pool allocation" : "buffer table full", client,
-          +		    (unsigned long long)bytes, align_log2, GPU_MAX_BOS);
-          +	}
-           	return err;
-           }
-          PATCH
-          cat > dxb/patches/0224-pandora-token-capacity.patch <<'PATCH'
-          --- a/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
-          +++ b/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
-          @@ -58,7 +58,7 @@
-           #define PANDORA_GPU_PROBE       0xffffffffu
-           /* The upstream submission (16 buffers); ours has NativeAdrenoAbiMaxBuffers = 128 (tools/turnip/abi_128.py). */
-           #define PANDORA_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16 * sizeof(NativeAdrenoAbiSubmitBuffer))
-          -#define PANDORA_GPU_TOKENS      4096u
-          +#define PANDORA_GPU_TOKENS      16384u
-           
-           static IOReturn
-           pandora_gpu_ret(int err)
-          @@ -293,7 +293,7 @@
-           		uint64_t bytes;
-           		memcpy(&a, in, sizeof(a));
-           		if (a.reserved || pandora_gpu_bo_lease(client_, a.handle, 0, &token, &bytes, &leases) ||
-          -		    token != a.token || !leases) {
-          +		    token != a.token || !token || token > PANDORA_GPU_TOKENS || !leases) {
-           			return kIOReturnBadArgument;
-           		}
-           		int err = pandora_gpu_bo_lease(client_, a.handle, -1, &token, &bytes, &leases);
-          PATCH
-          # Opt-in Pandora quiescence experiment, based on ios-sweet's daemon-hold fix.
-          cat > dxb/patches/0225-pandora-iokit-quiet-test.patch <<'PATCH'
-          --- a/iokit/Kernel/IOStartIOKit.cpp
-          +++ b/iokit/Kernel/IOStartIOKit.cpp
-          @@ -47,6 +47,7 @@
-           #include <IOKit/IOInterruptAccountingPrivate.h>
-           #include <IOKit/assert.h>
-           #include <sys/conf.h>
-          +#include <pexpert/pexpert.h>
-           
-           #include "IOKitKernelInternal.h"
-           
-          @@ -188,7 +189,13 @@
-           	}
-           
-           #if !NO_KEXTD
-          -	if (OSKext::iokitDaemonAvailable()) {
-          +	int skipDaemonHold = 0;
-          +#if defined(PANDORA)
-          +	PE_parse_boot_argn("pandora_nokextd", &skipDaemonHold, sizeof(skipDaemonHold));
-          +	IOLog("PANDORA IOKIT: daemon available %u, skip startup hold %d\n",
-          +	    (unsigned)OSKext::iokitDaemonAvailable(), skipDaemonHold);
-          +#endif
-          +	if (OSKext::iokitDaemonAvailable() && !skipDaemonHold) {
-           		/* Add a busy count to keep the registry busy until the IOKit daemon has
-           		 * completely finished launching. This is decremented when the IOKit daemon
-           		 * messages the kernel after the in-kernel linker has been
-          --- a/iokit/Kernel/IOService.cpp
-          +++ b/iokit/Kernel/IOService.cpp
-          @@ -1200,7 +1200,14 @@
-           	}
-           	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
-           	startDeferredMatches();
-          -	getServiceRoot()->adjustBusy(-1);
-          +	/* Paired with the opt-in skipped startup hold in IOStartIOKit.cpp. */
-          +	int skipDaemonHold = 0;
-          +#if defined(PANDORA)
-          +	PE_parse_boot_argn("pandora_nokextd", &skipDaemonHold, sizeof(skipDaemonHold));
-          +#endif
-          +	if (!skipDaemonHold) {
-          +		getServiceRoot()->adjustBusy(-1);
-          +	}
-           	IOService::publishUserResource(gIOResourceIOKitKey);
-           #endif /* !NO_KEXTD */
-           }
-          @@ -5533,6 +5540,31 @@
-           IOReturn
-           IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
-           {
-          +#if defined(PANDORA)
-          +	int diagnoseBusy = 0;
-          +	PE_parse_boot_argn("pandora_iobusy", &diagnoseBusy, sizeof(diagnoseBusy));
-          +	static volatile SInt32 busyReports = 0;
-          +	if (diagnoseBusy && getBusyState() && OSIncrementAtomic(&busyReports) < 16) {
-          +		IOLog("PANDORA IOKIT: waitQuiet %s busy %u timeout %llu ns\n",
-          +		    getName(), (unsigned)getBusyState(), (unsigned long long)timeout);
-          +		IORegistryIterator *busyIter = IORegistryIterator::iterateOver(this,
-          +		    gIOServicePlane, kIORegistryIterateRecursively);
-          +		if (busyIter) {
-          +			unsigned shown = 0;
-          +			IORegistryEntry *entry;
-          +			while ((entry = busyIter->getNextObject()) && shown < 48) {
-          +				IOService *service = OSDynamicCast(IOService, entry);
-          +				if (service && service->getBusyState()) {
-          +					IOLog("PANDORA IOKIT: busy service %s class %s count %u\n",
-          +					    service->getName(), service->getMetaClass()->getClassName(),
-          +					    (unsigned)service->getBusyState());
-          +					shown++;
-          +				}
-          +			}
-          +			busyIter->release();
-          +		}
-          +	}
-          +#endif
-           	IOReturn ret;
-           	uint32_t loops, timeoutExtensions;
-           	char *   busyEntriesString = NULL;
-          PATCH
-          # Backport only Pandora CDC ACM logging, without later unrelated board changes.
-          python3 - <<'USBPY'
-          from pathlib import Path
-          import re
-          for number, prefix in enumerate(("0248", "0249", "0250", "0251", "0253"), 226):
-              source = next(Path("xnu/patches").glob(prefix + "-*"))
-              parts = re.split(r"(?=^diff --git )", source.read_text(), flags=re.M)
-              kept = [part for part in parts if part and not part.startswith((
-                  "diff --git a/bsd/conf/files ", "diff --git a/bsd/dev/sweet_ufs.c "))]
-              Path(f"dxb/patches/{number:04d}-pandora-usb-backport.patch").write_text("".join(kept))
-          USBPY
-          cat > dxb/patches/0231-pandora-usb-integration.patch <<'USBPATCH'
-          diff --git a/bsd/conf/files b/bsd/conf/files
-          --- a/bsd/conf/files
-          +++ b/bsd/conf/files
-          @@ -115,6 +115,14 @@
-           bsd/dev/pandora_adsp.c			standard
-           bsd/dev/pandora_files.c			standard
-           bsd/dev/pandora_gpu.c			standard
-          +bsd/dev/pandora_usb.c			standard
-          +bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c			standard
-          +bsd/dev/qcomusb/kernel/QcomUsbScreenshot.c			standard
-          +bsd/dev/qcomusb/usb/Dwc3.c			standard
-          +bsd/dev/qcomusb/soc/QcomUsbQualify.c			standard
-          +bsd/dev/qcomusb/soc/QcomUsbDmaDomain.c			standard
-          +bsd/dev/qcomusb/soc/QcomUsbBypass.c			standard
-          +bsd/dev/qcomusb/soc/QcomUsbPrepare.c			standard
-           bsd/dev/pandora_cpu.c			standard
-           bsd/dev/pandora_dpu.c			standard
-           bsd/dev/adreno/ArmSmmu4K.c		standard
-          diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-          --- a/bsd/dev/sweet_ufs.c
-          +++ b/bsd/dev/sweet_ufs.c
-          @@ -65,6 +65,8 @@
-           extern void pandora_adsp_init(void);
-           extern void pandora_files_init(void);
-           extern void pandora_gpu_init(void);
-          +extern void pandora_usb_init(void);
-          +extern void pandora_usb_final(void);
-           extern void pandora_cpu_init(void);
-           #endif
-           extern void fuxi_wlan_init(void);
-          @@ -1566,6 +1568,8 @@
-           	pandora_files_init();
-           	/* Adreno 840 bring-up, boot-arg pandora_gpu (bsd/dev/pandora_gpu.c). */
-           	pandora_gpu_init();
-          +	/* Opt-in Pandora USB CDC ACM logging; no device storage writes. */
-          +	pandora_usb_init();
-           	/* CPU performance probe, boot-arg pandora_cpu (bsd/dev/pandora_cpu.c). */
-           	pandora_cpu_init();
-           #endif
-          @@ -1946,6 +1950,9 @@
-           static void
-           pl_psci_reset(void)
-           {
-          +#if defined(PANDORA)
-          +	pandora_usb_final();
-          +#endif
-           	register uint64_t x0 __asm__("x0") = 0x84000009ULL;     /* PSCI SYSTEM_RESET */
-           	__asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
-           	for (;;) {
-          USBPATCH
-          cp wsl/backports/pandora-netstack-on-0220.patch dxb/patches/0232-pandora-netstack-test.patch
-          cp wsl/backports/pandora-app-containers-on-0220.patch dxb/patches/0233-pandora-app-containers-test.patch
+          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -285,49 +78,6 @@ jobs:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: bash build.sh
-
-      - name: Verify GPU buffer capacity
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          sources = list(Path("dxb").rglob("bsd/dev/pandora_gpu.c"))
-          if not sources:
-              raise SystemExit("No assembled Pandora GPU source found")
-          for source in sources:
-              text = source.read_text()
-              values = re.findall(r"^#define\s+GPU_MAX_BOS\s+(\d+)u", text, re.MULTILINE)
-              if values != ["16384"]:
-                  raise SystemExit(f"{source}: unexpected GPU_MAX_BOS {values}")
-              print(f"Verified {source}: GPU_MAX_BOS=16384")
-          clients = list(Path("dxb").rglob("iokit/Kernel/arm/PandoraAdrenoGpu.cpp"))
-          if not clients:
-              raise SystemExit("No assembled GPU user client")
-          for source in clients:
-              text = source.read_text()
-              if "#define PANDORA_GPU_TOKENS      16384u" not in text:
-                  raise SystemExit("GPU mapping capacity patch missing")
-              if "token > PANDORA_GPU_TOKENS" not in text:
-                  raise SystemExit("GPU unmap bounds guard missing")
-          usb = list(Path("dxb").rglob("bsd/dev/pandora_usb.c"))
-          if not usb or not all("qcom_usb_debug_map()" in p.read_text() and "pandora_usb_final(void)" in p.read_text() for p in usb):
-              raise SystemExit("Pandora USB backport missing")
-          for p in Path("dxb").rglob("bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c"):
-              if "ml_io_map_unmappable" not in p.read_text():
-                  raise SystemExit("USB kernel-map fix missing")
-          quiet = list(Path("dxb").rglob("iokit/Kernel/IOStartIOKit.cpp"))
-          if not quiet or not all("pandora_nokextd" in p.read_text() for p in quiet):
-              raise SystemExit("IOKit daemon-hold experiment missing")
-          kernels = [p for p in Path("dxb/fakeroot/System/Library/Kernels").glob("kernel.*")
-                     if p.is_file() and p.read_bytes()[:4] == bytes.fromhex("cffaedfe")]
-          if not kernels:
-              raise SystemExit("No built kernels to verify")
-          for kernel in kernels:
-              binary = kernel.read_bytes()
-              for marker in (b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
-                  if marker not in binary:
-                      raise SystemExit(f"{kernel}: diagnostic compiled out: {marker!r}")
-          PY
 
       - name: Package build tree for local compiles
         if: always()
@@ -404,3 +154,4 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
