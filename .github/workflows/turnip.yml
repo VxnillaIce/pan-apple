@@ -33,7 +33,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 90
     permissions:
-      contents: write         # the rolling turnip-ci pre-release
+      contents: read         # the rolling turnip-ci pre-release
     steps:
       - uses: actions/checkout@v4
 
@@ -116,7 +116,7 @@ jobs:
       # Artifacts need a sign-in to download; the rolling pre-release turnip-ci does not, so the
       # test machine fetches the build from there (the owner agreed to publish these outputs).
       - name: Pre-release
-        if: success()
+        if: ${{ false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -163,7 +163,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Metal pre-release
-        if: steps.metal.outcome == 'success'
+        if: ${{ false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -176,7 +176,7 @@ jobs:
 
       # The Metal build log on the pre-release too (artifacts need a sign-in; the release does not).
       - name: Metal log to the pre-release
-        if: always()
+        if: ${{ false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -188,3 +188,24 @@ jobs:
           name: metal-log
           path: out/metal.log
           if-no-files-found: ignore
+
+      - name: Verify queue-limit bridge
+        if: steps.metal.outcome == 'success'
+        run: |
+          nm -gU out/metal/NativeAdrenoMetal.bundle/NativeAdrenoMetal > out/metal/exports.txt
+          grep -q '_nmb_queue_new_with_max$' out/metal/exports.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          binary = Path("out/metal/NativeAdrenoMetal.bundle/NativeAdrenoMetal").read_bytes()
+          assert b"command queue requested maximum" in binary
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: steps.metal.outcome == 'success'
+        with:
+          name: metal-ios-queue-limit
+          path: |
+            out/metal/NativeAdrenoMetal.bundle/
+            out/metal/mtltest
+            out/metal/SHA256SUMS
+            out/metal/exports.txt
