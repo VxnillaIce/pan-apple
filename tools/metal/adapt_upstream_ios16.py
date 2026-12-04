@@ -45,6 +45,22 @@ edit('NativeAdrenoMetalPlugin.mm',
 #endif
     if (publish::requested()) return publish::deviceForPort(port);''')
 
+edit('NativeAdrenoMetalPlugin.mm',
+     'if (!device) clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);',
+     '''if (!device) {
+        NSLog(@"pandora-adrenometal-open: %s usable caches %u reason %s runtime %s",getprogname(),usable,lastError,nmb_last_error());
+        clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);
+    }''')
+
+# Preserve exception detail: the upstream catch intentionally reduces it to a
+# short metadata row, whose wire format differs from the current Pandora ABI.
+path = root / 'NativeAdrenoMetalPlugin.mm'
+text = path.read_text()
+old = '@catch (NSException *exception) {\n            device = nil;'
+assert text.count(old) == 2
+text = text.replace(old, '@catch (NSException *exception) {\n            NSLog(@"pandora-adrenometal-exception: %@: %@",exception.name,exception.reason);\n            device = nil;')
+path.write_text(text)
+
 # Keep iOS16 out of the newer render-server path with other OS QuartzCore
 # addresses and board display setup. Preserve the existing process allowlist.
 anchor = '#if TARGET_OS_OSX\n        // macOS: Turnip opens the accelerator'
