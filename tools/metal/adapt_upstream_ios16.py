@@ -30,6 +30,12 @@ edit('NativeBridgeMetalFrontend.mm',
      'if(!base || class_getInstanceSize(base)!=536)',
      'if(!base || (class_getInstanceSize(base)!=528 && class_getInstanceSize(base)!=536))')
 
+edit('NativeAdrenoMetalPlugin.mm',
+     'if (!turnip::libraryPath(turnip, sizeof turnip) || access(turnip, R_OK) != 0) {clientFailure(port, "no-turnip", ""); return nil;}',
+     '''if (!turnip::libraryPath(turnip, sizeof turnip) || access(turnip, R_OK) != 0)
+        snprintf(turnip, sizeof turnip, "%s", "/usr/lib/libvulkan_freedreno.dylib");
+    if (access(turnip, R_OK) != 0) {clientFailure(port, "no-turnip", ""); return nil;}''')
+
 # Keep iOS16 out of the newer render-server path with other OS QuartzCore
 # addresses and board display setup. Preserve the existing process allowlist.
 anchor = '#if TARGET_OS_OSX\n        // macOS: Turnip opens the accelerator'
@@ -47,7 +53,9 @@ edit('NativeAdrenoMetalPlugin.mm', anchor, '''#if TARGET_OS_IOS && __IPHONE_OS_V
             if (!listed) return nil;
             setenv("TU_DARWIN_SERVICE","AGXAccelerator",1);
             setenv("TU_DEBUG","nocb",0);
-            return device=clientDevice(port);
+            device=clientDevice(port);
+            NSLog(@"pandora-adrenometal-upgrade: %s device %@",getprogname(),device ? @"opened" : @"unavailable");
+            return device;
         }
 #endif
 ''' + anchor)
