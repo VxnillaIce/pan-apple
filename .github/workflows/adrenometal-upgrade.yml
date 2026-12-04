@@ -1,0 +1,54 @@
+name: AdrenoMetal upgrade compatibility
+on:
+  push:
+    branches: [test/adrenometal-upgrade]
+    paths: [.github/workflows/adrenometal-upgrade.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bridge:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch matched upstream inputs
+        run: |
+          set -euo pipefail
+          git init core
+          git -C core remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C core fetch --depth 1 origin 137740473de6ce9026484f69eb3c5d1703cf77ee
+          git -C core checkout --detach FETCH_HEAD
+          git -C core submodule update --init --depth 1 drivers/AdrenoMetal
+          mkdir -p core/.cache/gpu-reference
+          git clone --no-checkout https://github.com/UniXNU/metal2vulkan.git core/.cache/gpu-reference/metal2vulkan
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          pin=json.loads(Path('core/scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']['commit']
+          subprocess.run(['git','-C','core/.cache/gpu-reference/metal2vulkan','checkout','--detach',pin],check=True)
+          PY
+      - name: Install compiler dependencies
+        run: |
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup target add aarch64-apple-ios --toolchain 1.98.0
+      - name: Check matched bridge against iOS target
+        run: |
+          set -euo pipefail
+          mkdir -p out/adrenometal-upgrade
+          python3 core/scripts/build-adreno-metal-bridge.py --target ios --check-only 2>&1 | tee out/adrenometal-upgrade/bridge-check.log
+      - name: Record source revisions
+        if: always()
+        run: |
+          mkdir -p out/adrenometal-upgrade
+          for dir in core core/drivers/AdrenoMetal core/.cache/gpu-reference/metal2vulkan; do
+            echo "$dir"
+            git -C "$dir" rev-parse HEAD || true
+          done > out/adrenometal-upgrade/revisions.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: adrenometal-upgrade-check
+          path: out/adrenometal-upgrade/
