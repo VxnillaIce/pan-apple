@@ -10,7 +10,7 @@ diff --git a/bsd/dev/pandora_fbtest.c b/bsd/dev/pandora_fbtest.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/pandora_fbtest.c
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,99 @@
 +/*
 + * PANDORA (k31 0245): optional test pattern in the ABL's panel memory, to find which column is lost at the middle
 + * of the main screen (the loader's 1:1 logo shows the gap too, so it is lost between this memory and the panel).
@@ -31,8 +31,10 @@ new file mode 100644
 +#include <kern/clock.h>
 +#include <mach/clock_types.h>
 +#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 +extern void ml_io_unmap(vm_offset_t, vm_size_t);
 +
 +#define PFT_PA      0xfc800000u
@@ -44,7 +46,8 @@ new file mode 100644
 +
 +/* k31b: the whole panel memory at once (12976128 bytes) is more I/O address space than the kernel has free at 1 s
 + * (panic: kmem_alloc failed with 3 @vm_kern.c:178), so it is written 1 MiB at a time, each piece mapped and
-+ * unmapped in turn. */
++ * unmapped in turn. k31c: ml_io_map entries are permanent (unmapping one panicked: "Attempting to remove
++ * permanent VM map entry"), so the pieces use ml_io_map_unmappable, as pandora_adsp.c does. */
 +#define PFT_CHUNK   0x100000u
 +
 +static const uint32_t pft_tx[9] = { 600, 605, 608, 609, 610, 611, 612, 615, 620 };
@@ -75,7 +78,7 @@ new file mode 100644
 +	const uint32_t total = PFT_STRIDE * PFT_H;
 +	for (uint32_t c = 0; c < total; c += PFT_CHUNK) {
 +		const uint32_t len = total - c < PFT_CHUNK ? total - c : PFT_CHUNK;
-+		volatile uint32_t *p = (volatile uint32_t *)ml_io_map(PFT_PA + c, PFT_CHUNK);
++		volatile uint32_t *p = (volatile uint32_t *)ml_io_map_unmappable(PFT_PA + c, PFT_CHUNK, VM_WIMG_IO);
 +		if (p == NULL) {
 +			printf("PANDORA FBTEST: piece at +%#x not mapped\n", c);
 +			return;
