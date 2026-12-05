@@ -1,0 +1,1839 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7e607b8..34b8f69 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/fuxi_touch.c			standard
+ bsd/dev/pandora_touch.c			standard
++bsd/dev/pandora_gpi.c			standard
+ bsd/dev/pandora_csfw.c			standard
+ bsd/dev/qcom/QcomSmem.c			standard
+ bsd/dev/qcom/QcomSmp2p.c		standard
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+index 7ff6261..f52fdcb 100644
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -1860,11 +1860,13 @@ spk_graph_begin(void)
+ 	spk_put32(d, 1);                       /* SPR_SESSION_TIME_SKIP_RESET_GAPLESS_SWITCH */
+ 	spk_add_oob("SPR session time reset", APM_CMD_SET_CFG, b, spk_param(b, 0x4163, 0x08001B07u, d, 4), false);
+ 	{
+-		/* 0276: the stream's volume control (0x401f, MODULE_ID_VOL_CTRL) has no calibration in the ACDB; PAL sets
+-		 * the stream volume itself at stream start, and Linux q6apm sets VOL_CTRL_DEFAULT_GAIN 0x2000 (Q13, unity).
+-		 * spk17b: the tone went in (buffers consumed) but the amps read AUDIO_IN_MAX 0. Unity gain and unmute
+-		 * (PARAM_ID_VOL_CTRL_MASTER_GAIN 0x08001035 {u16 gain, u16 0}, _MUTE 0x08001036 {u32 0}) there, and unmute
+-		 * on the device volume control (0x437e, calibrated to 0x2000). */
++		/* 0276: unity gain and unmute on the stream's volume control (0x401f, MODULE_ID_VOL_CTRL;
++		 * PARAM_ID_VOL_CTRL_MASTER_GAIN 0x08001035 {u16 gain Q13, u16 0}, _MUTE 0x08001036 {u32 0}) and unmute on
++		 * the device volume control (0x437e, calibrated to 0x2000), as Linux q6apm's VOL_CTRL_DEFAULT_GAIN.
++		 * spk17b: the tone went in (buffers consumed) but the amps read AUDIO_IN_MAX 0. 0x401f's calibration is
++		 * the ACDB's Volume table (spkgraph.bin): Level_15, which the graph had until aud25, mutes it and gives
++		 * its channels 0x00170894 (Q28, -45 dB) in 0x08001038, which this does not touch; Level_0 has no mute
++		 * and 0x10000000 (0 dB) there. */
+ 		uint8_t v[96], g[4] = {0x00, 0x20, 0, 0}, m[4] = {0, 0, 0, 0};
+ 		uint32_t vl = spk_param(v, 0x401f, 0x08001035u, g, 4);
+ 		vl += spk_param(v + vl, 0x401f, 0x08001036u, m, 4);
+@@ -2173,10 +2175,10 @@ spk_step(void)
+  * notification {header, number, 256 bytes}. bat2 asked with the classic 24-byte opcode 0x30 reads:
+  * each came back as a 280-byte answer the old code did not take. The properties are the 4-byte ones
+  * mca_qcom_subpmic_proxy reads. The percentage is not among them: Android reads the bq27z561 gauge on
+- * the shared I2C bus (DT i2c@a94000) itself. Until the units are settled against Android's readings
+- * and the gauge is read, the values are only logged, not handed to the battery service: a pass after
+- * the channel comes up, then every 20 s and after each notification. Only reads go out; charging
+- * stays the SOCCP's.
++ * the shared I2C bus (DT i2c@a94000) itself, and so do we (pandora_amp.c). Until the units are
++ * settled against Android's readings, only bus_volt goes to the battery service (charger connected);
++ * the rest are logged: a pass after the channel comes up, then every 20 s and after each notification.
++ * Only reads go out; charging stays the SOCCP's.
+  */
+ #define BM_OWNER         0x800au
+ #define BM_TYPE_REQUEST  1u
+@@ -2212,6 +2214,7 @@ static struct {
+ 	bool reading;                          /* a pass is under way */
+ 	uint64_t answer_by, refresh_at, open_by;
+ 	int32_t value[BM_PROPS];
++	bool ok[BM_PROPS];                     /* value answered without error in this pass */
+ 	uint32_t passes, answers, timeouts, notes, others;
+ 	char line[640];
+ } bm;
+@@ -2219,6 +2222,43 @@ static struct {
+ LCK_GRP_DECLARE(ad_batt_grp, "pandora_battery");
+ LCK_MTX_DECLARE(ad_batt_lock, &ad_batt_grp);
+ static struct pandora_battery ad_batt;   /* what pandora_battery_get hands out (nothing valid yet) */
++#define BM_BUS_VOLT      0x20002u        /* bus_volt, µV (spk1: about 5 000 000 on the PC's USB) */
++#define AD_ONLINE_FRESH_MS 60000u
++#define AD_BUS_ON_UV     4000000         /* spk6: unplugged 26 000-38 000, plugged 4 708 000-5 013 000 */
++#define AD_NOTE_FIRST_MS 5000u           /* a pass's bus_volt does not overrule a notification this young */
++#define BM_NOTE_ONLINE   0u              /* notification 0: USB online in payload word 0 (battui2 §1.2) */
++static int ad_online = -1;               /* charger plugged 1, not 0, -1 unknown */
++static uint64_t ad_online_at, ad_note_at;   /* when ad_online was set; when a notification set it */
++
++/*
++ * The charger plugged or not: from the SOCCP's notification 0 (Android's usb/online: qcom_subpmic_notify_cb
++ * id 0 -> qcom_subpmic_update_usb_online, battui2 §1.2-1.4) or, between notifications, a pass's bus_volt.
++ * A change tells the battery service at once and has the gauge read again for the new current.
++ */
++static void
++ad_set_online(int online, bool note, const char *why)
++{
++	const uint64_t now = mach_absolute_time();
++	lck_mtx_lock(&ad_batt_lock);
++	if (!note && ad_note_at && ad_ms(ad_note_at) < AD_NOTE_FIRST_MS) {
++		lck_mtx_unlock(&ad_batt_lock);
++		return;
++	}
++	const int was = ad_online;
++	ad_online = online;
++	ad_online_at = now;
++	if (note) {
++		ad_note_at = now;
++	}
++	lck_mtx_unlock(&ad_batt_lock);
++	if (was != online) {
++		printf("PANDORA SOCCP: charger %s (%s)\n", online ? "plugged" : "unplugged", why);
++		if (was >= 0) {
++			pandora_battery_changed();
++			pandora_gauge_kick();
++		}
++	}
++}
+ 
+ static void
+ bm_state(void *ctx, QcomGlinkChannel *ch, int up)
+@@ -2296,6 +2336,9 @@ bm_handle(const uint8_t *m, uint32_t len)
+ 			printf("PANDORA SOCCP: notification opcode %#x number %#x first word %#x (%u bytes)\n", op, bm_le32(m + 12),
+ 			    len >= 20 ? bm_le32(m + 16) : 0, len);
+ 		}
++		if (bm_le32(m + 12) == BM_NOTE_ONLINE && len >= 20) {
++			ad_set_online(bm_le32(m + 16) != 0, true, "notification");
++		}
+ 		bm.refresh_at = mach_absolute_time();  /* something changed: read again now */
+ 		return;
+ 	}
+@@ -2313,6 +2356,7 @@ bm_handle(const uint8_t *m, uint32_t len)
+ 	char one[48];
+ 	bm.answers++;
+ 	bm.value[bm.step] = value;
++	bm.ok[bm.step] = result == 0;
+ 	if (result) {
+ 		snprintf(one, sizeof(one), " %s=err%#x", bm_props[bm.step].name, result);
+ 	} else {
+@@ -2359,6 +2403,7 @@ bm_step(void)
+ 	if (bm.answer_by && now >= bm.answer_by) {
+ 		char one[40];
+ 		bm.timeouts++;
++		bm.ok[bm.step] = false;
+ 		snprintf(one, sizeof(one), " %s=?", bm_props[bm.step].name);
+ 		strlcat(bm.line, one, sizeof(bm.line));
+ 		bm.pending = bm.inflight = false;
+@@ -2370,6 +2415,13 @@ bm_step(void)
+ 		bm.passes++;
+ 		printf("PANDORA SOCCP: MCA pass %u at %llu ms:%s (answers %u, timeouts %u)\n", bm.passes, ad_ms(ed_soccp.t0),
+ 		    bm.line, bm.answers, bm.timeouts);
++		for (unsigned i = 0; i < BM_PROPS; i++) {
++			if (bm_props[i].prop == BM_BUS_VOLT && bm.ok[i]) {
++				char why[32];
++				snprintf(why, sizeof(why), "bus %d uV", bm.value[i]);
++				ad_set_online(bm.value[i] > AD_BUS_ON_UV, false, why);
++			}
++		}
+ 		clock_interval_to_deadline(BM_REFRESH_MS, NSEC_PER_MSEC, &bm.refresh_at);
+ 	}
+ 	if (!bm.reading && bm.refresh_at && now >= bm.refresh_at) {
+@@ -2383,16 +2435,72 @@ bm_step(void)
+ 	}
+ }
+ 
+-/* For iokit/Kernel/arm/SweetBattery.cpp: the latest readings; false when there are none to use. */
++/*
++ * For iokit/Kernel/arm/SweetBattery.cpp: the latest readings; false when there are none to use.
++ * The battery itself is the bq27z561 gauge's (bsd/dev/pandora_amp.c, pandora_gauge=3): voltage,
++ * current (positive while charging), temperature, the mAh figures and cycles; the percentage as
++ * ad_display_percent. Android's battery psy (mca_business_battery batt_psy_get_prop, battui RESULT
++ * §3.1, §5): not online is discharging; online with the percentage at 100 and charging done
++ * (BatteryStatus FC, bit 5) is full; otherwise charging. Temperature is 0x06 in 0.1 K less 2730.
++ * Online is ad_set_online's (the SOCCP's, pandora_battery=1) while it is under a minute old, without
++ * it charge current.
++ */
++#define AD_SOC_PROPORTION_C 97           /* DT soc-proportion-c = <0x61>, pandora-live.dts 41344 */
++
++/*
++ * The percentage Android shows (mca_strategy_fg_comp fg_ui_soc_smooth, the path at 0x916c that
++ * non-EU models take charging or not: the EU switch [+0xad8] is set by event 0x3a, "is_eu_model";
++ * battui2 §3.3-3.5): remaining over full charge in 0.01 %, 97 % of it stretched to 100 %. Android
++ * computes it every 5 s (fg_update_status) and then moves what it shows towards it a point at a time;
++ * that step timing is not taken over yet.
++ */
++static int
++ad_display_percent(const struct pandora_gauge *g)
++{
++	if (g->full_mah <= 0 || g->remaining_mah < 0) {
++		return g->soc < 0 ? 0 : g->soc > 100 ? 100 : g->soc;
++	}
++	const int64_t r = 10000LL * g->remaining_mah / g->full_mah;
++	if (r <= 0) {
++		return 0;
++	}
++	if (r > AD_SOC_PROPORTION_C * 100) {
++		return 100;
++	}
++	int64_t s = 10000LL * (r + 100) / (AD_SOC_PROPORTION_C * 100 + 100);
++	return (int)(s > 10000 ? 100 : s / 100);
++}
++
+ bool
+ pandora_battery_get(struct pandora_battery *b, size_t size)
+ {
+ 	if (size != sizeof(*b)) {
+ 		return false;
+ 	}
++	struct pandora_gauge g;
++	const bool gauge = pandora_gauge_get(&g, sizeof(g));
+ 	lck_mtx_lock(&ad_batt_lock);
+ 	*b = ad_batt;
++	const int online = ad_online;
++	const uint64_t online_at = ad_online_at;
+ 	lck_mtx_unlock(&ad_batt_lock);
++	if (gauge) {
++		b->valid = b->present = 1;
++		b->percent = ad_display_percent(&g);
++		b->voltage_mv = g.voltage_mv;
++		b->current_ma = g.current_ma;
++		b->temperature = (g.temperature_dk - 2730) * 10;
++		b->temperature_ok = g.temperature_dk > 2330 && g.temperature_dk < 3730;   /* -40 to 100 degrees */
++		b->raw_mah = g.remaining_mah;
++		b->full_mah = g.full_mah;
++		b->design_mah = g.design_mah;
++		b->cycles = g.cycles;
++		const bool known = online >= 0 && online_at && ad_ms(online_at) < AD_ONLINE_FRESH_MS;
++		b->external = known ? online : g.current_ma > 0;
++		b->fully_charged = b->external && b->percent == 100 && (g.status & 0x20) != 0;
++		b->charging = b->external && !b->fully_charged;
++		b->time_to_full_min = b->time_to_empty_min = -1;
++	}
+ 	return b->valid != 0;
+ }
+ 
+diff --git a/bsd/dev/pandora_amp.c b/bsd/dev/pandora_amp.c
+index 39a399d..e428270 100644
+--- a/bsd/dev/pandora_amp.c
++++ b/bsd/dev/pandora_amp.c
+@@ -23,6 +23,9 @@
+  * Boot-arg pandora_amp=1 turns it on (default off).
+  * pandora_gauge=1 looks at the fuel gauge's bus (wrapper 1 SE5, 0xa94000) without using it: who
+  * has its clocks on, its pins, the SE's firmware, mode and state over 200 ms. Nothing is sent.
++ * pandora_gauge=2 then reads the bq27z561 gauge (0x55) over GPI DMA (pandora_gpi.c), as Android's
++ * i2c-5 does: the SE is GSI-only (spk2). A free GPII of the DT's qcom,gpii-mask is used and closed after.
++ * pandora_gauge=3 keeps reading it every 5 s for the battery service (pandora_gauge_get).
+  */
+ #if defined(PANDORA)
+ #include <sys/param.h>
+@@ -36,7 +39,10 @@
+ #include <vm/vm_kern.h>
+ #include <vm/pmap.h>
+ #include <kern/kalloc.h>
++#include <kern/locks.h>
++#include "pandora_battery.h"
+ #include "pandora_csfw.h"
++#include "pandora_gpi.h"
+ 
+ extern kern_return_t thread_terminate(thread_t);
+ extern int pandora_fw_read(uint64_t off, void *dst, uint64_t len);
+@@ -91,6 +97,11 @@ void pandora_amp_init(void);
+ #define PG_SE_PA     0x00a94000u
+ #define PG_VOTE      0x52008u
+ #define PG_VOTE_BITS ((0xfu << 18) | (1u << 27))   /* wrapper 1 core (18, 19), m_axi (20), s_ahb (21); SE5 (27) */
++/* qcom,gpi-dma@a00000: 12 GPIIs, qcom,gpii-mask 0x1f, qcom,gpi-ee-offset 0x10000; the bus's dmas: SE 5, protocol 3 */
++#define PG_GPI_PA    0x00a00000u
++#define PG_GPI_LEN   0x60000u
++#define PG_GPI_EE    0x10000u
++#define PG_GPII_MASK 0x1fu
+ 
+ static vm_offset_t pa_gcc, pa_se, pa_tlmm;
+ static int pa_chan;
+@@ -1361,6 +1372,158 @@ out:
+ 	}
+ }
+ 
++/*
++ * bq27z561 standard commands (bq27z561.ko's table at .rodata+0x4d8, battcheck VERIFY.md), each a
++ * 2-byte little-endian read after writing the command byte. SCL timing and GPII as Android's i2c-5
++ * uses them (gpicheck's live log: config TRE 0x0316050b / 2, transfers on GPII1); the other GPIIs of
++ * the mask only if that one is busy. A complete read becomes the reading pandora_gauge_get hands out.
++ */
++LCK_GRP_DECLARE(pg_grp, "pandora_gauge");
++LCK_MTX_DECLARE(pg_lock, &pg_grp);
++static struct pandora_gauge pg_last;
++static PandoraGpi pg_gpi;
++
++static int
++pa_gauge_read(bool log)
++{
++	static const struct {
++		uint8_t cmd;
++		const char *what;
++	} q[] = {{0x08, "voltage mV"}, {0x0c, "current mA (+ charging)"}, {0x06, "temperature 0.1 K"},
++	         {0x2c, "state of charge %"}, {0x10, "remaining mAh"}, {0x12, "full charge mAh"},
++	         {0x3c, "design mAh"}, {0x2a, "cycles"}, {0x2e, "health %"}, {0x0a, "flags"}};
++	const PgpiI2cClock clk = {2, 5, 11, 22};
++	static const uint32_t order[] = {1, 0, 2, 3, 4};
++	PandoraGpi *g = &pg_gpi;
++	g->quiet = !log;
++	int e = EBUSY;
++	for (uint32_t i = 0; i < sizeof(order) / sizeof(order[0]) && e == EBUSY; i++) {
++		if (PG_GPII_MASK & (1u << order[i])) {
++			e = pandora_gpi_open(g, PG_GPI_PA, PG_GPI_LEN, PG_GPI_EE, order[i], 5, 3);
++		}
++	}
++	if (log || e) {
++		printf("PANDORA GAUGE: GPI open %d; clock div %u high %u low %u cycle %u\n", e, clk.clk_div, clk.t_high,
++		    clk.t_low, clk.t_cycle);
++	}
++	uint16_t v[sizeof(q) / sizeof(q[0])];
++	for (unsigned i = 0; i < sizeof(q) / sizeof(q[0]) && !e; i++) {
++		uint8_t b[2] = {0, 0};
++		e = pandora_gpi_i2c(g, &clk, 0x55, &q[i].cmd, 1, b, 2);
++		v[i] = (uint16_t)(b[0] | b[1] << 8);
++		if (log || e) {
++			printf("PANDORA GAUGE: %#04x %-24s %u (%#06x) err %d\n", q[i].cmd, q[i].what, v[i], v[i], e);
++		}
++	}
++	pandora_gpi_close(g);
++	if (!e) {
++		const struct pandora_gauge r = {.valid = 1, .voltage_mv = v[0], .current_ma = (int16_t)v[1],
++		    .temperature_dk = v[2], .soc = v[3], .remaining_mah = v[4], .full_mah = v[5], .design_mah = v[6],
++		    .cycles = v[7], .health = v[8], .status = v[9], .at = mach_absolute_time()};
++		lck_mtx_lock(&pg_lock);
++		pg_last = r;
++		lck_mtx_unlock(&pg_lock);
++	}
++	return e;
++}
++
++bool
++pandora_gauge_get(struct pandora_gauge *g, size_t size)
++{
++	if (size != sizeof(*g)) {
++		return false;
++	}
++	lck_mtx_lock(&pg_lock);
++	*g = pg_last;
++	lck_mtx_unlock(&pg_lock);
++	return g->valid != 0;
++}
++
++/* The bus's clocks on (our votes added to what *BEFORE gets); false when one stays off. */
++static bool
++pg_vote(uint32_t *before)
++{
++	static const uint32_t br[5] = {0x2315c, 0x23148, 0x23140, 0x23144, 0x18508};
++	*before = pa_rd(pa_gcc, PG_VOTE);
++	pa_wr(pa_gcc, PG_VOTE, *before | PG_VOTE_BITS);
++	for (unsigned i = 0; i < 5; i++) {
++		for (unsigned t = 0; t < 10000 && !pa_on(br[i]); t++) {
++			delay(1);
++		}
++		if (!pa_on(br[i])) {
++			printf("PANDORA GAUGE: clock %#x stays off (%#x); SE not read\n", br[i], pa_rd(pa_gcc, br[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++/* Our votes taken back, the ones that were there before kept. */
++static void
++pg_unvote(uint32_t before)
++{
++	pa_wr(pa_gcc, PG_VOTE, pa_rd(pa_gcc, PG_VOTE) & ~(PG_VOTE_BITS & ~before));
++}
++
++/*
++ * pandora_gauge=3: after the first read at boot, the gauge again every PG_PERIOD_MS, as often as
++ * Android's fg_update_status recomputes the percentage (battui2 §2.2b: 5.08-5.14 s apart in dmesg),
++ * the clocks voted only for the read; at once when pandora_gauge_kick asks (charger plugged or
++ * unplugged). After a read that changes what the battery service shows (percentage, charger,
++ * charging, full), or a kicked one, the service takes it at once, as Android notifies only on such
++ * changes. One line of it in the log for the first, every PG_LOG_EVERY and every kicked read,
++ * errors always.
++ */
++#define PG_PERIOD_MS 5000u
++#define PG_LOG_EVERY 60u
++
++static int pg_wake;
++static int pg_kicked;
++
++void
++pandora_gauge_kick(void)
++{
++	__atomic_store_n(&pg_kicked, 1, __ATOMIC_RELEASE);
++	thread_wakeup(&pg_wake);
++}
++
++static void
++pg_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	struct pandora_battery shown = {0};
++	for (unsigned n = 1;; n++) {
++		/* the flag after assert_wait: a kick before it is seen, one after it wakes the wait */
++		uint64_t deadline;
++		clock_interval_to_deadline(PG_PERIOD_MS, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&pg_wake, THREAD_UNINT, deadline);
++		if (__atomic_load_n(&pg_kicked, __ATOMIC_ACQUIRE)) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		} else {
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		const bool kicked = __atomic_exchange_n(&pg_kicked, 0, __ATOMIC_ACQ_REL) != 0;
++		uint32_t before;
++		int e = pg_vote(&before) ? pa_gauge_read(false) : EIO;
++		pg_unvote(before);
++		struct pandora_gauge r;
++		if (e || kicked || n == 1 || n % PG_LOG_EVERY == 0) {
++			(void)pandora_gauge_get(&r, sizeof(r));
++			printf("PANDORA GAUGE: read %u%s err %d: %d mV %d mA %d.%d K %d%% %d/%d mAh status %#x\n", n,
++			    kicked ? " (kicked)" : "", e, r.voltage_mv, r.current_ma, r.temperature_dk / 10,
++			    r.temperature_dk % 10, r.soc, r.remaining_mah, r.full_mah, r.status);
++		}
++		struct pandora_battery b;
++		if (!e && pandora_battery_get(&b, sizeof(b)) &&
++		    (kicked || b.percent != shown.percent || b.external != shown.external || b.charging != shown.charging ||
++		    b.fully_charged != shown.fully_charged)) {
++			shown = b;
++			pandora_battery_changed();
++		}
++	}
++}
++
+ /*
+  * The fuel gauge's bus, looked at and not used. Android drives it from the apps processor
+  * (i2c@a94000, qcom,shared, GSI command word 0x00300001), but the SOCCP's device tree has this SE's
+@@ -1371,23 +1534,13 @@ static void
+ pa_gauge(void)
+ {
+ 	static const uint32_t br[5] = {0x2315c, 0x23148, 0x23140, 0x23144, 0x18508};
+-	const uint32_t vote = pa_rd(pa_gcc, PG_VOTE);
++	uint32_t vote = pa_rd(pa_gcc, PG_VOTE);
+ 	printf("PANDORA GAUGE: vote %#x; branches 2315c %#x 23148 %#x 23140 %#x 23144 %#x 18508 %#x; RCG cmd %#x cfg %#x; "
+ 	    "GPIO52 %#x/%#x GPIO53 %#x/%#x\n", vote, pa_rd(pa_gcc, br[0]), pa_rd(pa_gcc, br[1]), pa_rd(pa_gcc, br[2]),
+ 	    pa_rd(pa_gcc, br[3]), pa_rd(pa_gcc, br[4]), pa_rd(pa_gcc, 0x18518), pa_rd(pa_gcc, 0x1851c),
+ 	    pa_rd(pa_tlmm, PA_GPIO(52)), pa_rd(pa_tlmm, PA_GPIO(52) + 4), pa_rd(pa_tlmm, PA_GPIO(53)),
+ 	    pa_rd(pa_tlmm, PA_GPIO(53) + 4));
+-	pa_wr(pa_gcc, PG_VOTE, vote | PG_VOTE_BITS);
+-	bool on = true;
+-	for (unsigned i = 0; i < 5 && on; i++) {
+-		for (unsigned t = 0; t < 10000 && !pa_on(br[i]); t++) {
+-			delay(1);
+-		}
+-		on = pa_on(br[i]);
+-		if (!on) {
+-			printf("PANDORA GAUGE: clock %#x stays off (%#x); SE not read\n", br[i], pa_rd(pa_gcc, br[i]));
+-		}
+-	}
++	const bool on = pg_vote(&vote);
+ 	vm_offset_t se = on ? ml_io_map_unmappable(PG_SE_PA, 0x4000, VM_WIMG_IO) : 0;
+ 	if (se) {
+ 		printf("PANDORA GAUGE: SE5 fw %#x if_disable %#x dma_mode %#x status %#x cmd %#x irq %#x irq_en %#x "
+@@ -1408,9 +1561,15 @@ pa_gauge(void)
+ 		}
+ 		printf("PANDORA GAUGE: 200 samples over 200 ms: command active in %u, interrupt status changed %u times\n",
+ 		    busy, changed);
++		if (pa_gauge_level >= 2 && !busy && !changed && !pa_gauge_read(true) && pa_gauge_level >= 3) {
++			thread_t thread;
++			if (kernel_thread_start(pg_thread, NULL, &thread) == KERN_SUCCESS) {
++				thread_deallocate(thread);
++			}
++		}
+ 		ml_io_unmap(se, 0x4000);
+ 	}
+-	pa_wr(pa_gcc, PG_VOTE, pa_rd(pa_gcc, PG_VOTE) & ~(PG_VOTE_BITS & ~vote));
++	pg_unvote(vote);
+ 	printf("PANDORA GAUGE: vote back to %#x\n", pa_rd(pa_gcc, PG_VOTE));
+ }
+ 
+diff --git a/bsd/dev/pandora_battery.h b/bsd/dev/pandora_battery.h
+index dae2eaf..7051278 100644
+--- a/bsd/dev/pandora_battery.h
++++ b/bsd/dev/pandora_battery.h
+@@ -6,6 +6,7 @@
+ #define PANDORA_BATTERY_H
+ #include <stdbool.h>
+ #include <stddef.h>
++#include <stdint.h>
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -23,6 +24,25 @@ struct pandora_battery {
+ /* The latest readings into b (size: sizeof(*b)); false when there are none to use. */
+ bool pandora_battery_get(struct pandora_battery *b, size_t size);
+ 
++/* The bq27z561 gauge's standard commands as last read (bsd/dev/pandora_amp.c, pandora_gauge=3). */
++struct pandora_gauge {
++	int valid;
++	int voltage_mv, current_ma;             /* current: the gauge's sign, positive while charging */
++	int temperature_dk;                     /* 0.1 K */
++	int soc, remaining_mah, full_mah, design_mah, cycles, health;
++	int status;                             /* BatteryStatus (0x0a) */
++	uint64_t at;                            /* mach_absolute_time of the read */
++};
++
++/* The latest gauge reading into g (size: sizeof(*g)); false when there is none. */
++bool pandora_gauge_get(struct pandora_gauge *g, size_t size);
++
++/* Read the gauge now instead of at the next period (charger plugged or unplugged). */
++void pandora_gauge_kick(void);
++
++/* iokit/Kernel/arm/SweetBattery.cpp: take pandora_battery_get's readings now, not at its next poll. */
++void pandora_battery_changed(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/dev/pandora_gpi.c b/bsd/dev/pandora_gpi.c
+new file mode 100644
+index 0000000..8d5e6fc
+--- /dev/null
++++ b/bsd/dev/pandora_gpi.c
+@@ -0,0 +1,378 @@
++/*
++ * Qualcomm GPI DMA engine for one GPII, polled (pandora_gpi.h). Sequences as Linux 6.6 gpi.c:
++ * gpi_ch_init (event ring allocated and programmed, then both channels allocated, programmed and
++ * started), gpi_issue_pending (TREs copied to the ring, doorbell = next free element),
++ * gpi_process_events (the event ring's hardware pointer in its context word 4, events consumed,
++ * doorbell = last element handed back), and the I2C split of i2c-qcom-geni.c geni_i2c_gpi_xfer.
++ * Command completion is read from the channel state in context word 0 instead of the interrupt.
++ */
++#if defined(PANDORA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <arm/caches_internal.h>
++#include "pandora_gpi.h"
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++
++/* Registers (GPII n, channel k), relative to block - ee_offset. */
++#define CH_CNTXT(n, k)     (0x20000u + 0x4000u * (n) + 0x80u * (k))
++#define CH_QOS(n, k)       (0x2005cu + 0x4000u * (n) + 0x80u * (k))
++#define CH_SCRATCH(n, k, i) (0x20060u + 0x4000u * (n) + 0x80u * (k) + 4u * (i))
++#define EV_CNTXT(n)        (0x21000u + 0x4000u * (n))
++#define CH_DB(n, k)        (0x22000u + 0x4000u * (n) + 0x8u * (k))
++#define EV_DB(n)           (0x22100u + 0x4000u * (n))
++#define CH_CMD(n)          (0x23008u + 0x4000u * (n))
++#define EV_CMD(n)          (0x23010u + 0x4000u * (n))
++#define TYPE_IRQ(n)        (0x23080u + 0x4000u * (n))
++#define TYPE_IRQ_MSK(n)    (0x23088u + 0x4000u * (n))
++#define SRC_CH_IRQ(n)      (0x23090u + 0x4000u * (n))
++#define SRC_EV_IRQ(n)      (0x23094u + 0x4000u * (n))
++#define SRC_CH_IRQ_MSK(n)  (0x23098u + 0x4000u * (n))
++#define SRC_EV_IRQ_MSK(n)  (0x2309cu + 0x4000u * (n))
++#define SRC_CH_IRQ_CLR(n)  (0x230a0u + 0x4000u * (n))
++#define SRC_EV_IRQ_CLR(n)  (0x230a4u + 0x4000u * (n))
++#define IEOB_IRQ_MSK(n)    (0x230b8u + 0x4000u * (n))
++#define IEOB_IRQ_CLR(n)    (0x230c0u + 0x4000u * (n))
++#define GLOB_IRQ_STTS(n)   (0x23100u + 0x4000u * (n))
++#define GLOB_IRQ_EN(n)     (0x23108u + 0x4000u * (n))
++#define GLOB_IRQ_CLR(n)    (0x23110u + 0x4000u * (n))
++#define GPII_IRQ_STTS(n)   (0x23118u + 0x4000u * (n))
++#define GPII_IRQ_EN(n)     (0x23120u + 0x4000u * (n))
++#define GPII_IRQ_CLR(n)    (0x23128u + 0x4000u * (n))
++#define INTSET(n)          (0x23180u + 0x4000u * (n))
++#define MSI_LSB(n)         (0x23188u + 0x4000u * (n))
++#define MSI_MSB(n)         (0x2318cu + 0x4000u * (n))
++#define ERROR_LOG(n)       (0x23200u + 0x4000u * (n))
++#define CNTXT_SCRATCH(n, i) (0x23400u + 0x4000u * (n) + 4u * (i))
++
++/* Context words. */
++#define CX_CONFIG     0x00u
++#define CX_LENGTH     0x04u
++#define CX_BASE_LSB   0x08u
++#define CX_BASE_MSB   0x0cu
++#define CX_RP_LSB     0x10u
++#define CX_INT_MOD    0x20u
++#define CX_MSI_LSB    0x28u
++#define CX_MSI_MSB    0x2cu
++#define CX_RPU_LSB    0x30u
++#define CX_RPU_MSB    0x34u
++
++/* Commands: opcode << 24 | channel. */
++#define OP_ALLOCATE   0u
++#define OP_START      1u
++#define OP_STOP       2u
++#define OP_RESET      9u
++#define OP_DEALLOC    10u
++#define ST_NOT_ALLOC  0u
++#define ST_ALLOCATED  1u
++#define ST_STARTED    2u
++#define ST_STOPPED    3u
++
++/* Memory: TX ring, RX ring (64 TREs each), event ring (128 events, ev-factor 1), bounce buffers.
++ * Each ring sits at a multiple of its own (power of two) length, as gpi_alloc_ring aligns them. */
++#define RING_LEN      (64u * PGPI_EL_SIZE)
++#define EV_LEN        (128u * PGPI_EL_SIZE)
++#define TX_RING       0x0000u
++#define RX_RING       0x0400u
++#define EV_RING       0x0800u
++#define TX_BUF        0x1000u
++#define RX_BUF        0x1800u
++#define BUF_MAX       0x800u
++#define MEM_LEN       0x2000u
++
++#define PROTO_GPI     2u      /* channel context protocol: GPI */
++#define CMD_TIMEOUT_MS 250u
++#define XFER_TIMEOUT_MS 100u
++
++static uint32_t
++rd(const PandoraGpi *g, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(g->regs + off - g->ee_offset);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++wr(const PandoraGpi *g, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(g->regs + off - g->ee_offset) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++/* A command, then its channel (or the event ring) in STATE; the control interrupt status cleared. */
++static int
++command(PandoraGpi *g, bool ev, uint32_t op, uint32_t chid, uint32_t state)
++{
++	const uint32_t n = g->gpii, cx = ev ? EV_CNTXT(n) : CH_CNTXT(n, chid);
++	wr(g, ev ? EV_CMD(n) : CH_CMD(n), op << 24 | (ev ? 0u : chid));
++	uint32_t now = 0;
++	for (unsigned t = 0; t < CMD_TIMEOUT_MS * 10u; t++) {
++		now = (rd(g, cx + CX_CONFIG) >> 20) & 0xfu;
++		if (now == state) {
++			break;
++		}
++		delay(100);
++	}
++	wr(g, ev ? SRC_EV_IRQ_CLR(n) : SRC_CH_IRQ_CLR(n), ev ? 1u : 1u << chid);
++	if (now != state) {
++		printf("PANDORA GPI: gpii %u %s %u opcode %u: state %u, wanted %u (type irq %#x glob %#x gpii %#x log %#x)\n", n,
++		    ev ? "event ring" : "channel", chid, op, now, state, rd(g, TYPE_IRQ(n)), rd(g, GLOB_IRQ_STTS(n)),
++		    rd(g, GPII_IRQ_STTS(n)), rd(g, ERROR_LOG(n)));
++		return ETIMEDOUT;
++	}
++	return 0;
++}
++
++static void
++put_tre(PandoraGpi *g, bool rx, const PgpiTre *t)
++{
++	uint32_t *wp = rx ? &g->rx_wp : &g->tx_wp;
++	memcpy((void *)(g->mem + (rx ? RX_RING : TX_RING) + *wp), t, sizeof(*t));
++	*wp = (*wp + PGPI_EL_SIZE) % RING_LEN;
++}
++
++static void
++doorbell(PandoraGpi *g, bool rx)
++{
++	const uint32_t base = rx ? RX_RING : TX_RING, wp = rx ? g->rx_wp : g->tx_wp;
++	clean_dcache64((addr64_t)(g->mem_pa + base), RING_LEN, TRUE);
++	wr(g, CH_DB(g->gpii, rx ? 1u : 0u), (uint32_t)(g->mem_pa + base + wp));
++}
++
++/* Events until one completes channel CHID's transfer (IEOT); 0, EIO on an error code, ETIMEDOUT. */
++static int
++wait_done(PandoraGpi *g, uint32_t chid, uint32_t *len)
++{
++	const uint32_t n = g->gpii;
++	for (unsigned t = 0; t < XFER_TIMEOUT_MS * 10u; t++) {
++		const uint32_t hw = (uint32_t)(rd(g, EV_CNTXT(n) + CX_RP_LSB) - (uint32_t)(g->mem_pa + EV_RING));
++		if (hw == g->ev_rp) {
++			delay(100);
++			continue;
++		}
++		flush_dcache64((addr64_t)(g->mem_pa + EV_RING), EV_LEN, TRUE);
++		int result = -1;
++		while (g->ev_rp != hw) {
++			const PgpiEvent e = pgpi_event((const uint32_t *)(g->mem + EV_RING + g->ev_rp));
++			if (!g->quiet || e.type != PGPI_EV_XFER_DONE || e.code == PGPI_CODE_ERROR) {
++				printf("PANDORA GPI: event type %#x channel %u code %u status %#x length %u tre %#llx\n", e.type,
++				    e.chid, e.code, e.status, e.length, e.tre);
++			}
++			if (e.type == PGPI_EV_XFER_DONE && e.chid == chid && result < 0) {
++				result = e.code == PGPI_CODE_ERROR ? EIO : 0;
++				*len = e.length;
++			}
++			g->ev_rp = (g->ev_rp + PGPI_EL_SIZE) % EV_LEN;
++			g->ev_wp = (g->ev_wp + PGPI_EL_SIZE) % EV_LEN;
++		}
++		wr(g, EV_DB(n), (uint32_t)(g->mem_pa + EV_RING + g->ev_wp));
++		wr(g, IEOB_IRQ_CLR(n), 1);
++		if (result >= 0) {
++			return result;
++		}
++	}
++	printf("PANDORA GPI: gpii %u channel %u: no completion in %u ms (type irq %#x glob %#x gpii %#x log %#x, "
++	    "tx state %u rx state %u)\n", n, chid, XFER_TIMEOUT_MS, rd(g, TYPE_IRQ(n)), rd(g, GLOB_IRQ_STTS(n)),
++	    rd(g, GPII_IRQ_STTS(n)), rd(g, ERROR_LOG(n)), (rd(g, CH_CNTXT(n, 0)) >> 20) & 0xfu,
++	    (rd(g, CH_CNTXT(n, 1)) >> 20) & 0xfu);
++	return ETIMEDOUT;
++}
++
++int
++pandora_gpi_open(PandoraGpi *g, uint64_t block_pa, uint32_t block_len, uint32_t ee_offset, uint32_t gpii,
++    uint32_t seid, uint32_t proto)
++{
++	const vm_offset_t regs = g->regs, mem = g->mem;
++	const uint64_t mem_pa = g->mem_pa;
++	const bool quiet = g->quiet;
++	bzero(g, sizeof(*g));
++	g->ee_offset = ee_offset;
++	g->gpii = gpii;
++	g->seid = seid;
++	g->proto = proto;
++	g->quiet = quiet;
++	g->regs = regs ? regs : ml_io_map_unmappable((vm_offset_t)block_pa, block_len, VM_WIMG_IO);
++	if (!g->regs) {
++		return ENOMEM;
++	}
++	g->mem = mem;
++	g->mem_pa = mem_pa;
++	const uint32_t n = gpii;
++	if (!quiet) {
++		printf("PANDORA GPI: gpii %u before: tx %#x rx %#x event %#x, type irq %#x, masks %#x/%#x/%#x\n", n,
++		    rd(g, CH_CNTXT(n, 0)), rd(g, CH_CNTXT(n, 1)), rd(g, EV_CNTXT(n)), rd(g, TYPE_IRQ(n)),
++		    rd(g, TYPE_IRQ_MSK(n)), rd(g, SRC_CH_IRQ_MSK(n)), rd(g, IEOB_IRQ_MSK(n)));
++	}
++	if (((rd(g, CH_CNTXT(n, 0)) | rd(g, CH_CNTXT(n, 1)) | rd(g, EV_CNTXT(n))) >> 20) & 0xfu) {
++		if (!quiet) {
++			printf("PANDORA GPI: gpii %u is in use; left alone\n", n);
++		}
++		return EBUSY;
++	}
++	g->owned = true;
++	if (!g->mem) {
++		if (kmem_alloc_contig(kernel_map, &g->mem, MEM_LEN, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			g->mem = 0;
++			return ENOMEM;
++		}
++		g->mem_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)g->mem));
++	}
++	bzero((void *)g->mem, MEM_LEN);
++	clean_dcache64((addr64_t)g->mem_pa, MEM_LEN, TRUE);
++
++	/* interrupts as gpi_config_interrupts; nothing takes them, the status is polled */
++	wr(g, TYPE_IRQ_MSK(n), 0x4fu);          /* general, IEOB, global, event and channel control */
++	wr(g, IEOB_IRQ_MSK(n), 1);
++	wr(g, SRC_CH_IRQ_MSK(n), 3);
++	wr(g, SRC_EV_IRQ_MSK(n), 1);
++	wr(g, GLOB_IRQ_EN(n), 0xf);
++	wr(g, GPII_IRQ_EN(n), 0xf);
++	wr(g, MSI_LSB(n), 0);
++	wr(g, MSI_MSB(n), 0);
++	wr(g, CNTXT_SCRATCH(n, 0), 0);
++	wr(g, CNTXT_SCRATCH(n, 1), 0);
++	wr(g, INTSET(n), 1);
++	wr(g, ERROR_LOG(n), 0);
++
++	/* event ring (gpi_alloc_ev_chan) */
++	int e = command(g, true, OP_ALLOCATE, 0, ST_ALLOCATED);
++	if (e) {
++		return e;
++	}
++	const uint64_t ev = g->mem_pa + EV_RING;
++	wr(g, EV_CNTXT(n) + CX_CONFIG, PGPI_EL_SIZE << 24 | 1u << 16 | 2u);   /* IRQ interrupt type, GPI event ring */
++	wr(g, EV_CNTXT(n) + CX_LENGTH, EV_LEN);
++	wr(g, EV_CNTXT(n) + CX_BASE_LSB, (uint32_t)ev);
++	wr(g, EV_CNTXT(n) + CX_BASE_MSB, (uint32_t)(ev >> 32));
++	wr(g, EV_DB(n) + 4, (uint32_t)(ev >> 32));
++	wr(g, EV_CNTXT(n) + CX_INT_MOD, 0);
++	wr(g, EV_CNTXT(n) + CX_MSI_LSB, 0);
++	wr(g, EV_CNTXT(n) + CX_MSI_MSB, 0);
++	wr(g, EV_CNTXT(n) + CX_RPU_LSB, 0);
++	wr(g, EV_CNTXT(n) + CX_RPU_MSB, 0);
++	g->ev_wp = EV_LEN - PGPI_EL_SIZE;   /* every element handed to the hardware */
++	wr(g, EV_DB(n), (uint32_t)(ev + g->ev_wp));
++
++	/* channels (gpi_alloc_chan): 0 = TX (direction out), 1 = RX */
++	for (uint32_t k = 0; k < 2 && !e; k++) {
++		const uint64_t ring = g->mem_pa + (k ? RX_RING : TX_RING);
++		e = command(g, false, OP_ALLOCATE, k, ST_ALLOCATED);
++		if (e) {
++			break;
++		}
++		wr(g, CH_CNTXT(n, k) + CX_CONFIG, PGPI_EL_SIZE << 24 | 0u << 14 | (k ? 0u : 1u) << 3 | PROTO_GPI);
++		wr(g, CH_CNTXT(n, k) + CX_LENGTH, RING_LEN);
++		wr(g, CH_CNTXT(n, k) + CX_BASE_LSB, (uint32_t)ring);
++		wr(g, CH_CNTXT(n, k) + CX_BASE_MSB, (uint32_t)(ring >> 32));
++		wr(g, CH_DB(n, k) + 4, (uint32_t)(ring >> 32));
++		wr(g, CH_SCRATCH(n, k, 0), (1u - k) << 16 | (proto & 0xfu) << 4 | (seid & 7u));
++		wr(g, CH_SCRATCH(n, k, 1), 0);
++		wr(g, CH_SCRATCH(n, k, 2), 0);
++		wr(g, CH_SCRATCH(n, k, 3), 0);
++		wr(g, CH_QOS(n, k), 1);
++	}
++	for (uint32_t k = 0; k < 2 && !e; k++) {
++		e = command(g, false, OP_START, k, ST_STARTED);
++	}
++	if (!quiet || e) {
++		printf("PANDORA GPI: gpii %u for SE %u: rings at %#llx, tx %#x rx %#x event %#x, err %d\n", n, seid,
++		    g->mem_pa, rd(g, CH_CNTXT(n, 0)), rd(g, CH_CNTXT(n, 1)), rd(g, EV_CNTXT(n)), e);
++	}
++	g->open = e == 0;
++	return e;
++}
++
++int
++pandora_gpi_i2c(PandoraGpi *g, const PgpiI2cClock *clk, uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r,
++    unsigned nr)
++{
++	if (!g->open || nw > BUF_MAX || nr > BUF_MAX || (!nw && !nr)) {
++		return EINVAL;
++	}
++	uint32_t len = 0;
++	int e = 0;
++	bool config = true;
++	if (nw) {
++		/* the write: config, GO (write, no STOP when a read follows), the bytes; up to 8 go in an
++		 * immediate TRE as Android sends them, longer writes as DMA from the TX buffer */
++		PgpiTre t = pgpi_i2c_config0(clk);
++		put_tre(g, false, &t);
++		t = pgpi_i2c_go(PGPI_I2C_WRITE, addr, nr != 0, 0, 0);
++		put_tre(g, false, &t);
++		if (nw <= 8) {
++			t = pgpi_imm(w, nw);
++		} else {
++			memcpy((void *)(g->mem + TX_BUF), w, nw);
++			clean_dcache64((addr64_t)(g->mem_pa + TX_BUF), BUF_MAX, TRUE);
++			t = pgpi_dma(g->mem_pa + TX_BUF, nw);
++		}
++		put_tre(g, false, &t);
++		doorbell(g, false);
++		e = wait_done(g, 0, &len);
++		config = false;
++	}
++	if (!e && nr) {
++		/* the read: (config,) GO (read, linked to RX) on TX, DMA into the RX buffer on RX; RX first */
++		flush_dcache64((addr64_t)(g->mem_pa + RX_BUF), BUF_MAX, TRUE);
++		PgpiTre t = pgpi_dma(g->mem_pa + RX_BUF, nr);
++		put_tre(g, true, &t);
++		if (config) {
++			t = pgpi_i2c_config0(clk);
++			put_tre(g, false, &t);
++		}
++		t = pgpi_i2c_go(PGPI_I2C_READ, addr, 0, nr, 1);
++		put_tre(g, false, &t);
++		doorbell(g, true);
++		doorbell(g, false);
++		e = wait_done(g, 1, &len);
++		flush_dcache64((addr64_t)(g->mem_pa + RX_BUF), BUF_MAX, TRUE);
++		memcpy(r, (const void *)(g->mem + RX_BUF), nr);
++	}
++	return e;
++}
++
++void
++pandora_gpi_close(PandoraGpi *g)
++{
++	if (!g->regs || !g->owned) {
++		return;
++	}
++	const uint32_t n = g->gpii;
++	if (g->open) {
++		for (uint32_t k = 0; k < 2; k++) {
++			(void)command(g, false, OP_STOP, k, ST_STOPPED);
++			(void)command(g, false, OP_RESET, k, ST_ALLOCATED);
++		}
++	}
++	for (uint32_t k = 0; k < 2; k++) {
++		wr(g, CH_CMD(n), OP_DEALLOC << 24 | k);   /* always succeeds; the state is not updated */
++		delay(1000);
++		wr(g, SRC_CH_IRQ_CLR(n), 1u << k);
++	}
++	(void)command(g, true, OP_RESET, 0, ST_ALLOCATED);
++	wr(g, EV_CMD(n), OP_DEALLOC << 24);
++	delay(1000);
++	wr(g, SRC_EV_IRQ_CLR(n), 1);
++	wr(g, TYPE_IRQ_MSK(n), 0);
++	wr(g, IEOB_IRQ_MSK(n), 0);
++	wr(g, SRC_CH_IRQ_MSK(n), 0);
++	wr(g, SRC_EV_IRQ_MSK(n), 0);
++	wr(g, GLOB_IRQ_EN(n), 0);
++	wr(g, GPII_IRQ_EN(n), 0);
++	wr(g, INTSET(n), 0);
++	if (!g->quiet) {
++		printf("PANDORA GPI: gpii %u closed: tx %#x rx %#x event %#x\n", n, rd(g, CH_CNTXT(n, 0)),
++		    rd(g, CH_CNTXT(n, 1)), rd(g, EV_CNTXT(n)));
++	}
++	g->open = g->owned = false;
++}
++#endif /* PANDORA */
+diff --git a/bsd/dev/pandora_gpi.h b/bsd/dev/pandora_gpi.h
+new file mode 100644
+index 0000000..d371051
+--- /dev/null
++++ b/bsd/dev/pandora_gpi.h
+@@ -0,0 +1,145 @@
++/*
++ * Qualcomm GPI DMA (the QUP wrappers' GSI engine) for an I2C serial engine that runs in GSI-only mode.
++ * PANDORA's fuel gauge bus (wrapper 1 SE5, 0xa94000) has FIFO_IF_DISABLE set: transfers go as
++ * transfer ring elements (TREs) through one GPII's TX and RX channels, completions come back on its
++ * event ring. Register map, ring contexts, commands and TRE formats as Linux 6.6
++ * drivers/dma/qcom/gpi.c and drivers/i2c/busses/i2c-qcom-geni.c (GPI mode); polled, no interrupts.
++ * The TRE and event encoders here are pure (host-tested, tools/hosttest); the engine is pandora_gpi.c.
++ */
++#ifndef PANDORA_GPI_H
++#define PANDORA_GPI_H
++
++#include <stdint.h>
++
++/* Ring elements: TREs and events are four 32-bit words. */
++#define PGPI_EL_SIZE       16u
++
++/* dword 3 of a TRE */
++#define PGPI_TRE_CHAIN     (1u << 0)
++#define PGPI_TRE_IEOB      (1u << 8)
++#define PGPI_TRE_IEOT      (1u << 9)
++#define PGPI_TRE_BEI       (1u << 10)
++#define PGPI_TRE_LINK      (1u << 11)
++#define PGPI_TRE_DMA       0x10u
++#define PGPI_TRE_IMM       0x11u   /* up to 8 bytes carried in dwords 0-1 (Android's i2c-5 writes, gpicheck) */
++#define PGPI_TRE_GO        0x20u
++#define PGPI_TRE_CONFIG0   0x22u
++
++#define PGPI_I2C_WRITE     1u
++#define PGPI_I2C_READ      2u
++
++/* Events: type in dword 3 bits 23..16, channel in 31..24; code in dword 2 bits 31..24. */
++#define PGPI_EV_XFER_DONE  0x22u
++#define PGPI_EV_IMMEDIATE  0x30u
++#define PGPI_EV_QUP_NOTIF  0x31u
++#define PGPI_CODE_SUCCESS  1u
++#define PGPI_CODE_EOT      2u
++#define PGPI_CODE_EOB      4u
++#define PGPI_CODE_ERROR    16u
++
++typedef struct {
++	uint32_t w[4];
++} PgpiTre;
++
++/* SCL timing in serial-engine clocks after the divider (i2c-qcom-geni's clock table). */
++typedef struct {
++	uint8_t clk_div, t_high, t_low, t_cycle;
++} PgpiI2cClock;
++
++static inline PgpiTre
++pgpi_i2c_config0(const PgpiI2cClock *c)
++{
++	PgpiTre t;
++	t.w[0] = (uint32_t)c->t_low | (uint32_t)c->t_high << 8 | (uint32_t)c->t_cycle << 16 | 3u << 24;   /* TX, RX pack */
++	t.w[1] = 0;
++	t.w[2] = c->clk_div & 0xfffu;
++	t.w[3] = PGPI_TRE_CONFIG0 << 16 | PGPI_TRE_CHAIN;
++	return t;
++}
++
++/* GO: OP to 7-bit ADDR; STRETCH keeps the bus (no STOP, a repeated start follows); RX_LEN bytes for
++ * a read. LINK hands the transfer to the RX channel's DMA TRE, CHAIN to the next TRE on this ring. */
++static inline PgpiTre
++pgpi_i2c_go(uint32_t op, uint8_t addr, int stretch, uint32_t rx_len, int link)
++{
++	PgpiTre t;
++	t.w[0] = (op & 0x1fu) | (uint32_t)(addr & 0x7fu) << 8 | (stretch ? 1u << 26 : 0u);
++	t.w[1] = 0;
++	t.w[2] = rx_len & 0xffffffu;
++	t.w[3] = PGPI_TRE_GO << 16 | (link ? PGPI_TRE_LINK : PGPI_TRE_CHAIN);
++	return t;
++}
++
++static inline PgpiTre
++pgpi_dma(uint64_t pa, uint32_t len)
++{
++	PgpiTre t;
++	t.w[0] = (uint32_t)pa;
++	t.w[1] = (uint32_t)(pa >> 32);
++	t.w[2] = len & 0xffffffu;
++	t.w[3] = PGPI_TRE_DMA << 16 | PGPI_TRE_IEOT;
++	return t;
++}
++
++/* LEN (1-8) bytes in the TRE itself, as Android's i2c_msm_geni sends a gauge command byte:
++ * gpicheck's live log "tx_tre 0x70 0x0 0x1 0x110200" for command 0x70. */
++static inline PgpiTre
++pgpi_imm(const uint8_t *data, uint32_t len)
++{
++	PgpiTre t = {{0, 0, len & 0xffffffu, PGPI_TRE_IMM << 16 | PGPI_TRE_IEOT}};
++	for (uint32_t i = 0; i < len && i < 8; i++) {
++		t.w[i / 4] |= (uint32_t)data[i] << (8 * (i % 4));
++	}
++	return t;
++}
++
++typedef struct {
++	uint64_t tre;          /* the TRE the event is about (bus address) */
++	uint32_t length, code, status, type, chid;
++} PgpiEvent;
++
++static inline PgpiEvent
++pgpi_event(const uint32_t w[4])
++{
++	PgpiEvent e;
++	e.tre = (uint64_t)w[0] | (uint64_t)w[1] << 32;
++	e.length = w[2] & 0xffffffu;
++	e.code = w[2] >> 24;
++	e.status = w[3] & 0xffffu;
++	e.type = (w[3] >> 16) & 0xffu;
++	e.chid = w[3] >> 24;
++	return e;
++}
++
++#ifdef KERNEL
++#include <stdbool.h>
++#include <mach/vm_types.h>
++
++/* One GPII with a TX and an RX channel for one serial engine. */
++typedef struct {
++	vm_offset_t regs;      /* the mapped GPI block */
++	uint32_t ee_offset;    /* qcom,gpi-ee-offset: registers are at block - ee_offset + offset */
++	uint32_t gpii, seid, proto;
++	vm_offset_t mem;       /* rings and bounce buffers, physically contiguous */
++	uint64_t mem_pa;
++	uint32_t tx_wp, rx_wp; /* next free TRE, bytes into each ring */
++	uint32_t ev_rp;        /* next event to look at, bytes into the event ring */
++	uint32_t ev_wp;        /* last element handed to the hardware */
++	bool open;
++	bool owned;            /* this GPII was free and set up by us: close takes it down */
++	bool quiet;            /* log errors only (periodic users) */
++} PandoraGpi;
++
++/* Allocate and start the GPII's event ring and both channels; logs every step unless quiet. The
++ * register mapping and the ring memory stay with G after a close and are used again by the next
++ * open, so a G that is opened and closed repeatedly maps and allocates once. 0 or an errno. */
++int pandora_gpi_open(PandoraGpi *g, uint64_t block_pa, uint32_t block_len, uint32_t ee_offset, uint32_t gpii,
++    uint32_t seid, uint32_t proto);
++/* Write NW bytes (if any) to ADDR, then with a repeated start read NR bytes (if any). 0 or an errno. */
++int pandora_gpi_i2c(PandoraGpi *g, const PgpiI2cClock *clk, uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r,
++    unsigned nr);
++/* Stop, reset and free both channels and the event ring. */
++void pandora_gpi_close(PandoraGpi *g);
++#endif
++
++#endif
+diff --git a/bsd/dev/pandora_gpu.c b/bsd/dev/pandora_gpu.c
+index 0ba3d53..c4ed09b 100644
+--- a/bsd/dev/pandora_gpu.c
++++ b/bsd/dev/pandora_gpu.c
+@@ -702,7 +702,12 @@ smmu_ctx_up(const char *who, struct smmu_ctx *c, struct gmu_buf *bufs, unsigned
+ 	}
+ 	gpu_step("SMMU: ACTLR, then program and enable the context");
+ 	gpu_wr(smmu, (uint32_t)cb + 4, GMU_ACTLR);
+-	c->ctx = (ArmSmmu4KContextConfig){ &c->tcfg, NULL, &c->tables, NULL, id0, id2, asid, 0, 0, 0 };
++	/* 0316: faults terminate the faulting access only (SCTLR.HUPCF, continue_after_fault). With HUPCF 0 every
++	 * later access of the context was terminated too until the fault was cleared, which the watch thread does
++	 * every 5 s: the GPU could not even fetch commands and hung for good (post6, post9: a compute dispatch of the
++	 * Astronomy poster read address 0). Linux's arm-smmu-qcom sets HUPCF on the Adreno SMMU's contexts for the
++	 * same reason ("keep the GPU from hanging"). */
++	c->ctx = (ArmSmmu4KContextConfig){ &c->tcfg, NULL, &c->tables, NULL, id0, id2, asid, 0, 0, 1 };
+ 	st = ArmSmmu4KProgramDisabledContext(&smmu_io, bank, &c->ctx, 1000, &c->prog);
+ 	printf("PANDORA GPU: %s SMMU context: status %d phase %u writes %u enabled %u fsr %08x actlr %08x sctlr %08x "
+ 	    "tcr %08x ttbr0 %#llx mair0 %08x\n", who, st, c->prog.phase, c->prog.writes, c->prog.enabled,
+@@ -1743,12 +1748,99 @@ gpu_level12(void)
+ 
+ /* Map [iova, iova + bytes) to pa in a live context's tables, 4K leaves in the ArmSmmu4K format
+  * (normal non-cacheable, outer shareable, as NativeAdreno maps user buffers), table pages taken
+- * from the rest of the context's pool, then TLBIALL for the bank. Refuses pages already mapped. */
++ * from the rest of the context's pool. Refuses pages already mapped.
++ *
++ * 0224: TLB maintenance as Linux's arm-smmu driver with io-pgtable-arm does it. A map only fills
++ * leaves and table entries that were empty, and the SMMU caches no entry that faults, so a map
++ * invalidates nothing (arm-smmu has no iotlb_sync_map); its table writes are cleaned to memory
++ * and a dsb orders them before the GPU may walk them. An unmap invalidates each page it cleared
++ * by VA and ASID, leaf only (CB_TLBIVAL, arm_smmu_tlb_add_page_s1), then waits once for TLBSYNC
++ * (arm_smmu_tlb_sync_context); past SMMU_TLBI_PAGES pages the whole ASID instead (TLBIASID,
++ * arm_smmu_tlb_inv_context_s1). Before, each map and unmap took ArmSmmu4KInvalidateAllOwnedContext:
++ * TLBIALL with the bank's registers read back before and after (about 26 SMMU reads; r2k: read32
++ * under it was 29% of backboardd's kernel samples). Written leaves are cleaned a run at a time, and
++ * a run of pages in one 2 MiB block walks the tables once. Boot-arg pandora_smmu_legacy=1 keeps the
++ * earlier TLB maintenance, to measure the two under the same load. */
+ static bool
+ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
+     unsigned perm);
+ static void smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes);
+ 
++#define SMMU_TLBI_PAGES   512u      /* Linux arm-smmu-v3's CMDQ_MAX_TLBI_OPS: more pages, the whole ASID */
++#define SMMU_CB_TLBIVAL   0x620u
++#define SMMU_CB_TLBSYNC   0x7f0u
++#define SMMU_CB_TLBSTATUS 0x7f4u
++
++/* Table entries [lo, hi) (physical, within one page) to memory, for the SMMU's non-coherent walk. */
++static void
++smmu_clean_run(uint64_t lo, uint64_t hi)
++{
++	if (hi > lo) {
++		clean_dcache64((addr64_t)lo, (unsigned)(hi - lo), TRUE);
++	}
++}
++
++static int smmu_legacy = -1;            /* boot-arg pandora_smmu_legacy, read on first use */
++
++static bool
++smmu_legacy_on(void)
++{
++	if (smmu_legacy < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("pandora_smmu_legacy", &v, sizeof(v));
++		smmu_legacy = v != 0;
++		printf("PANDORA GPU: SMMU TLB maintenance %s\n", smmu_legacy ? "as before 0224 (legacy)" :
++		    "as Linux arm-smmu (0224)");
++	}
++	return smmu_legacy;
++}
++
++/* Before 0224: TLBIALL with the bank read back before and after. */
++static bool
++smmu_tlb_legacy(struct smmu_ctx *c)
++{
++	ArmSmmu4KProgramResult r;
++	ArmSmmu4KStatus st = ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
++	if (st != ArmSmmu4KSuccess) {
++		printf("PANDORA GPU: TLB invalidate for bank %u: status %d\n", c->bank, st);
++	}
++	return st == ArmSmmu4KSuccess;
++}
++
++/* Invalidate [iova, iova + bytes) of context C in the SMMU's TLB and wait for it. */
++static bool
++smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
++{
++	const uint64_t pages = bytes >> 12;
++	ArmSmmu4KProgramResult r;
++	if (smmu_legacy_on()) {
++		return smmu_tlb_legacy(c);
++	}
++	if (pages > SMMU_TLBI_PAGES) {
++		ArmSmmu4KStatus st = ArmSmmu4KSyncContextTlb(&smmu_io, c->cb, c->ctx.asid, 0, 1000, &r);
++		if (st != ArmSmmu4KSuccess) {
++			printf("PANDORA GPU: TLB invalidate (ASID %u) for bank %u: status %d\n", c->ctx.asid, c->bank, st);
++		}
++		return st == ArmSmmu4KSuccess;
++	}
++	const uint64_t asid = (uint64_t)c->ctx.asid << 48;
++	for (uint64_t p = 0; p < pages; p++) {
++		(void)smmu_io.write64(smmu_io.cookie, c->cb + SMMU_CB_TLBIVAL, asid | ((iova >> 12) + p));
++	}
++	(void)smmu_io.barrier(smmu_io.cookie);
++	(void)smmu_io.write32(smmu_io.cookie, c->cb + SMMU_CB_TLBSYNC, UINT32_MAX);
++	(void)smmu_io.barrier(smmu_io.cookie);
++	for (unsigned i = 0; i < 1000; i++) {
++		uint32_t status = 1;
++		if (smmu_io.read32(smmu_io.cookie, c->cb + SMMU_CB_TLBSTATUS, &status) == 0 && !(status & 1)) {
++			(void)smmu_io.barrier(smmu_io.cookie);
++			return true;
++		}
++	}
++	printf("PANDORA GPU: TLB sync for bank %u did not finish (%llu pages at %#llx)\n", c->bank, pages, iova);
++	return false;
++}
++
+ static bool
+ smmu_map(struct smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t bytes, unsigned perm)
+ {
+@@ -1773,23 +1865,28 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
+ 	if (!(perm & ArmSmmu4KWrite)) {
+ 		attr |= 1u << 7;
+ 	}
++	uint64_t *t = NULL, block = UINT64_MAX;  /* the leaf table of the 2 MiB block being filled */
++	uint64_t run = 0, run_end = 0;          /* leaves written, not yet cleaned (physical) */
+ 	for (uint64_t off = 0; off < bytes; off += 0x1000) {
+ 		uint64_t va = iova + off, page = pages ? pages[off >> 12] : pa + off;
+-		uint64_t *t = (uint64_t *)c->tva;      /* root page */
+ 		bool ok = (page & 0xfff) == 0;
+-		for (unsigned level = start; level < 3 && ok; level++) {
+-			unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
+-			uint64_t *e = &t[(va >> shift) & ((1u << width) - 1)];
+-			if (!*e) {
+-				if (c->tnext >= c->tpages) {
+-					printf("PANDORA GPU: SMMU table pool full at iova %#llx\n", va);
+-					ok = false;
+-					break;
++		if (ok && (va >> 21) != block) {
++			t = (uint64_t *)c->tva;          /* root page */
++			for (unsigned level = start; level < 3 && ok; level++) {
++				unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++				uint64_t *e = &t[(va >> shift) & ((1u << width) - 1)];
++				if (!*e) {
++					if (c->tnext >= c->tpages) {
++						printf("PANDORA GPU: SMMU table pool full at iova %#llx\n", va);
++						ok = false;
++						break;
++					}
++					*e = (pool + 0x1000ull * c->tnext++) | 3;
++					clean_dcache64((addr64_t)(pool + ((vm_offset_t)e - c->tva)), 8, TRUE);
+ 				}
+-				*e = (pool + 0x1000ull * c->tnext++) | 3;
+-				clean_dcache64((addr64_t)(pool + ((vm_offset_t)e - c->tva)), 8, TRUE);
++				t = (uint64_t *)(c->tva + ((*e & 0xfffffffff000ull) - pool));
+ 			}
+-			t = (uint64_t *)(c->tva + ((*e & 0xfffffffff000ull) - pool));
++			block = ok ? va >> 21 : UINT64_MAX;
+ 		}
+ 		uint64_t *leaf = ok ? &t[(va >> 12) & 511] : NULL;
+ 		if (leaf && *leaf) {
+@@ -1797,22 +1894,23 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
+ 			ok = false;
+ 		}
+ 		if (!ok) {
++			smmu_clean_run(run, run_end);
+ 			if (off) {
+ 				smmu_unmap(c, iova, off);
+ 			}
+ 			return false;
+ 		}
+ 		*leaf = page | attr;
+-		clean_dcache64((addr64_t)(pool + ((vm_offset_t)leaf - c->tva)), 8, TRUE);
++		const uint64_t lpa = pool + ((vm_offset_t)leaf - c->tva);
++		if (lpa != run_end || (lpa & 0xfff) == 0) {
++			smmu_clean_run(run, run_end);
++			run = lpa;
++		}
++		run_end = lpa + 8;
+ 	}
++	smmu_clean_run(run, run_end);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	ArmSmmu4KProgramResult r;
+-	ArmSmmu4KStatus st = ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
+-	if (st != ArmSmmu4KSuccess) {
+-		printf("PANDORA GPU: TLB invalidate for bank %u: status %d\n", c->bank, st);
+-		return false;
+-	}
+-	return true;
++	return !smmu_legacy_on() || smmu_tlb_legacy(c);
+ }
+ 
+ /* The buffer pool: physically contiguous, 1 GiB asked (myron: big, before anything else runs),
+@@ -2036,10 +2134,14 @@ static uint32_t gpu_seqno;
+ 
+ /* The last submissions, by fence (0193, gpu_hang_dump). */
+ #define GPU_HIST 16u
++#define GPU_HIST_IBS 64u        /* 0326: the IBs of a submission kept, the first this many */
+ struct gpu_hist {
+ 	uint32_t seq, thread, n, first, dw0, dwn;
+ 	int client;
+ 	uint64_t ib0, ibn;
++	uint32_t nibs;
++	uint64_t ibs[GPU_HIST_IBS];
++	uint32_t dws[GPU_HIST_IBS];
+ };
+ static struct gpu_hist gpu_hist[GPU_HIST];
+ 
+@@ -2209,6 +2311,7 @@ struct gpu_bo {
+ 	bool readonly;                  /* imported pages the caller may only read: the GPU maps them read-only */
+ 	uint32_t meta_len;
+ 	char meta[64];
++	uint32_t map_seq;               /* 0327: the last fence issued when it was mapped */
+ };
+ static struct gpu_bo gpu_bos[GPU_MAX_BOS];
+ 
+@@ -2292,28 +2395,40 @@ pandora_gpu_chip_id(void)
+ 	return gpu_chip_id;
+ }
+ 
+-/* Clear the leaves of [iova, iova + bytes) and TLBIALL; table pages stay. */
++/* Clear the leaves of [iova, iova + bytes), then invalidate them in the TLB (0224: smmu_tlb_inv);
++ * table pages stay. */
+ static void
+ smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
+ {
+ 	uint64_t pool = c->tables.root_physical;
+ 	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
++	uint64_t *t = NULL, block = UINT64_MAX;  /* the leaf table of the 2 MiB block (NULL: none) */
++	uint64_t run = 0, run_end = 0;          /* leaves cleared, not yet cleaned (physical) */
+ 	for (uint64_t off = 0; off < bytes; off += 0x1000) {
+-		uint64_t va = iova + off, *t = (uint64_t *)c->tva;
+-		for (unsigned level = start; level < 3 && t; level++) {
+-			unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
+-			uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
+-			t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
++		uint64_t va = iova + off;
++		if ((va >> 21) != block) {
++			t = (uint64_t *)c->tva;
++			for (unsigned level = start; level < 3 && t; level++) {
++				unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++				uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
++				t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
++			}
++			block = va >> 21;
+ 		}
+ 		if (t) {
+ 			uint64_t *leaf = &t[(va >> 12) & 511];
+ 			*leaf = 0;
+-			clean_dcache64((addr64_t)(pool + ((vm_offset_t)leaf - c->tva)), 8, TRUE);
++			const uint64_t lpa = pool + ((vm_offset_t)leaf - c->tva);
++			if (lpa != run_end || (lpa & 0xfff) == 0) {
++				smmu_clean_run(run, run_end);
++				run = lpa;
++			}
++			run_end = lpa + 8;
+ 		}
+ 	}
++	smmu_clean_run(run, run_end);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	ArmSmmu4KProgramResult r;
+-	(void)ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
++	(void)smmu_tlb_inv(c, iova, bytes);
+ }
+ 
+ static struct gpu_bo *
+@@ -2582,18 +2697,32 @@ pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
+ 	} else {
+ 		b->iova = iova;
+ 		b->perm = perm;
++		b->map_seq = gpu_seqno;
+ 		gpu_clients[client].maps++;
+ 	}
+ 	lck_mtx_unlock(&gpu_lock);
+ 	return err;
+ }
+ 
+-/* Refused while CPU views remain; waits for every submission so far, then unmaps and frees. */
++/* 0327: the last GPU_FREED buffers freed through pandora_gpu_bo_free, for pandora_gpu_check_handles. */
++#define GPU_FREED 256u
++static struct gpu_freed {
++	uint64_t handle, iova, bytes, abs;
++	int client;
++	uint32_t seq;
++} gpu_freed[GPU_FREED];
++static uint32_t gpu_freed_next;
++
++/* Refused while CPU views remain; waits for the client's own submissions so far, then unmaps and frees.
++ * 0318: a buffer is the client's alone, so only its own work can still use it. Before, every client's submissions
++ * were waited for: each of backboardd's frees (about 20 a second) waited for the posters' frames too, and Turnip
++ * makes the free while holding the lock its next allocation needs (post11). */
+ int pandora_gpu_bo_free(int client, uint64_t handle);
+ int
+ pandora_gpu_bo_free(int client, uint64_t handle)
+ {
+-	if (pandora_gpu_wait(gpu_seqno, 2000000000ull)) {
++	const uint32_t own = gpu_clients[client].fence;
++	if (own != 0 && pandora_gpu_wait(own, 2000000000ull)) {
+ 		return EBUSY;
+ 	}
+ 	int err = 0;
+@@ -2604,6 +2733,9 @@ pandora_gpu_bo_free(int client, uint64_t handle)
+ 	} else if (b->leases) {
+ 		err = EBUSY;
+ 	} else {
++		gpu_freed[gpu_freed_next++ % GPU_FREED] = (struct gpu_freed){ .handle = handle, .iova = b->iova,
++			                                                     .bytes = b->bytes, .client = client,
++			                                                     .seq = gpu_seqno, .abs = mach_absolute_time() };
+ 		gpu_bo_release(b);
+ 		gpu_clients[client].frees++;
+ 	}
+@@ -2739,6 +2871,113 @@ static int gpu_dcvs_chan;
+ static uint32_t gpu_dcvs_kick;
+ static uint64_t gpu_last_submit_abs;
+ 
++/*
++ * 0326: post20's hang dump found no IB call in the IB1 the BR was in, yet the BR was in an IB2 at 0: the
++ * memory of that IB1 no longer held what the CP had read. A submission whose IBs overlap an IB of a
++ * submission still pending, other than the very same IB again (same address and size), means its
++ * memory was written while the GPU could still read it: the first 40 such are logged. Under the lock.
++ */
++static uint32_t gpu_reuse_lines;
++static uint64_t gpu_reuse_count, gpu_resubmit_count;
++
++static void
++gpu_reuse_check(int client, const uint64_t *ib, const uint32_t *dw, unsigned n)
++{
++	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++	const uint32_t retired = mem[1];
++	for (uint32_t k = 0; k < GPU_HIST; k++) {
++		const struct gpu_hist *h = &gpu_hist[k];
++		if (!h->seq || (int32_t)(h->seq - retired) <= 0) {
++			continue;
++		}
++		for (unsigned i = 0; i < n; i++) {
++			const uint64_t a = ib[i], ae = a + (uint64_t)dw[i] * 4;
++			for (uint32_t j = 0; j < h->nibs; j++) {
++				const uint64_t b = h->ibs[j], be = b + (uint64_t)h->dws[j] * 4;
++				if (a >= be || b >= ae) {
++					continue;
++				}
++				if (a == b && dw[i] == h->dws[j]) {
++					gpu_resubmit_count++;
++					continue;
++				}
++				gpu_reuse_count++;
++				if (gpu_reuse_lines < 40) {
++					gpu_reuse_lines++;
++					printf("PANDORA GPU REUSE: fence %u client %d IB %u %llx+%u overlaps IB %u %llx+%u of fence %u "
++					    "client %d, pending (retired %u); %llu overlaps, %llu same IBs again\n", gpu_seqno + 1,
++					    client, i, (unsigned long long)a, dw[i], j, (unsigned long long)b, h->dws[j], h->seq,
++					    h->client, retired, gpu_reuse_count, gpu_resubmit_count);
++				}
++			}
++		}
++	}
++}
++
++/*
++ * 0327: post21: backboardd's submission was refused (an IB in no buffer of the client, kIOReturnBadArgument) and
++ * its Metal device was lost; the hangs before fit IBs in freed buffers whose addresses had been given to new
++ * ones, which the address check lets through. The user client hands over the handle Turnip has for each IB's
++ * buffer (NativeAdrenoAbiSubmitBuffer.handle): a handle no longer live, or whose buffer is not mapped where the
++ * IB is, is logged with what holds that address now and when the handle's buffer was freed. The first 24.
++ */
++static const struct gpu_bo *gpu_bo_at(uint64_t va, uint64_t len);
++static uint32_t gpu_stale_lines;
++static uint64_t gpu_stale_count;
++
++void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
++    unsigned n);
++void
++pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
++    unsigned n)
++{
++	lck_mtx_lock(&gpu_lock);
++	for (unsigned i = 0; i < n; i++) {
++		const struct gpu_bo *b = gpu_bo_get(client, handle[i]);
++		if (b && b->iova && iova[i] >= b->iova && iova[i] + bytes[i] <= b->iova + b->bytes) {
++			continue;
++		}
++		gpu_stale_count++;
++		if (gpu_stale_lines >= 24) {
++			continue;
++		}
++		gpu_stale_lines++;
++		char what[96], now[96], freed[96];
++		if (b) {
++			snprintf(what, sizeof(what), "live, mapped at %llx+%llx", (unsigned long long)b->iova,
++			    (unsigned long long)b->bytes);
++		} else {
++			snprintf(what, sizeof(what), "not live");
++		}
++		const struct gpu_bo *at = gpu_bo_at(iova[i], bytes[i]);
++		if (at) {
++			snprintf(now, sizeof(now), "handle %llx (%s) %llx+%llx of client %d, mapped at fence %u",
++			    (unsigned long long)(((uint64_t)at->gen << 32) | (uint64_t)(at - gpu_bos + 1)),
++			    at->pages ? "import" : "pool", (unsigned long long)at->iova, (unsigned long long)at->bytes,
++			    at->client, at->map_seq);
++		} else {
++			snprintf(now, sizeof(now), "no buffer");
++		}
++		snprintf(freed, sizeof(freed), "not among the last %u frees", GPU_FREED);
++		for (uint32_t k = 1; k <= GPU_FREED && k <= gpu_freed_next; k++) {
++			const struct gpu_freed *f = &gpu_freed[(gpu_freed_next - k) % GPU_FREED];
++			if (f->handle == handle[i] && f->client == client) {
++				uint64_t ns;
++				absolutetime_to_nanoseconds(mach_absolute_time() - f->abs, &ns);
++				snprintf(freed, sizeof(freed), "freed %llu ms ago at fence %u (%llx+%llx)",
++				    ns / NSEC_PER_MSEC, f->seq, (unsigned long long)f->iova, (unsigned long long)f->bytes);
++				break;
++			}
++		}
++		printf("PANDORA GPU STALE: client %d (%s) next fence %u IB %u of %u %llx+%llu: its handle %llx is %s; "
++		    "the address is in %s; the handle was %s; %llu such IBs\n", client, gpu_clients[client].name,
++		    gpu_seqno + 1, i, n, (unsigned long long)iova[i], (unsigned long long)bytes[i],
++		    (unsigned long long)handle[i], what, now, freed, gpu_stale_count);
++	}
++	lck_mtx_unlock(&gpu_lock);
++}
++
+ int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
+ int
+ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence)
+@@ -2810,11 +3049,29 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
+ 		}
+ 	}
+ 	if (!err) {
++		gpu_reuse_check(client, ib, dw, n);   /* 0326 */
+ 		uint32_t thread = first == 0x70970001u ? 3 : 1;
+-		*fence = gpu_submit(ib, dw, n, thread, gpu_clients[client].reset);
++		/* 0328: a change of submitting client is a context switch: as a6xx_set_pagetable() does whenever the
++		 * context differs from the ring's last one, the submission starts with the context entry (BR/BV
++		 * counters, on-chip timestamps, context state). Before, only a client's first submission had it, and
++		 * backboardd and the posters took turns on the ring with each other's state (UniXNU Adreno740 8ef8b84
++		 * found hangs from the same gap). Off with pandora_gpu_ctxsw=0. */
++		static int ctxsw = -1, last = -1;
++		if (ctxsw < 0) {
++			ctxsw = 1;
++			(void)PE_parse_boot_argn("pandora_gpu_ctxsw", &ctxsw, sizeof(ctxsw));
++		}
++		const bool reset = gpu_clients[client].reset || (ctxsw && last >= 0 && client != last);
++		last = client;
++		*fence = gpu_submit(ib, dw, n, thread, reset);
+ 		struct gpu_hist *h = &gpu_hist[(uint32_t)*fence % GPU_HIST];
+ 		*h = (struct gpu_hist){ .seq = (uint32_t)*fence, .client = client, .thread = thread, .n = n,
+ 			                .first = first, .ib0 = ib[0], .dw0 = dw[0], .ibn = ib[n - 1], .dwn = dw[n - 1] };
++		h->nibs = MIN(n, GPU_HIST_IBS);
++		for (unsigned i = 0; i < h->nibs; i++) {
++			h->ibs[i] = ib[i];
++			h->dws[i] = dw[i];
++		}
+ 		gpu_clients[client].submits++;
+ 		gpu_clients[client].fence = (uint32_t)*fence;
+ 		gpu_clients[client].reset = false;
+@@ -3168,12 +3425,150 @@ gpu_hang_ib(const char *tag, uint64_t base, uint32_t init, uint32_t rem)
+ 	printf("PANDORA GPU HANG: %s %llx not in a pool buffer\n", tag, (unsigned long long)base);
+ }
+ 
++/* 0325: the GPU page table's leaf for VA, 0 when there is none. */
++static uint64_t
++smmu_leaf(struct smmu_ctx *c, uint64_t va)
++{
++	uint64_t pool = c->tables.root_physical;
++	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
++	if (va >= (1ull << in)) {
++		return 0;
++	}
++	uint64_t *t = (uint64_t *)c->tva;
++	for (unsigned level = start; level < 3 && t; level++) {
++		unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++		uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
++		t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
++	}
++	return t ? t[(va >> 12) & 511] : 0;
++}
++
++/* 0325: the mapped buffer that holds [va, va + len), NULL when none does. */
++static const struct gpu_bo *
++gpu_bo_at(uint64_t va, uint64_t len)
++{
++	for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
++		const struct gpu_bo *b = &gpu_bos[j];
++		if (b->used && b->iova && va >= b->iova && va + len <= b->iova + b->bytes) {
++			return b;
++		}
++	}
++	return NULL;
++}
++
++/*
++ * 0325: post15, post18 and post19 hung the same way: the BR in an IB2 at an address without its upper
++ * half (0xed42000, 0, 0x5362000; the client windows start at 4 GiB), an SMMU fault on it, then an opcode
++ * error (CP_INTERRUPT_STATUS_PIPE bit 8). This walks the whole IB1 as it is in memory now and lists its
++ * CP_INDIRECT_BUFFER (0x3f) and CP_INDIRECT_BUFFER_CHAIN (0x57) packets, and the CP_SET_DRAW_STATE
++ * (0x43) groups whose address is in no buffer or has the low half the CP took. If the packet there has
++ * the address the CP took, its writer put it there; if it has the full address, the CP read something
++ * else than what the memory holds now. Also the GPU page table's leaf for the IB1 next to the pool page
++ * its buffer has, and the first dwords at the CP's IB2 address with the IB1's upper half.
++ * QUIET (0326, the IBs of the stuck submission): only the calls in no buffer or at the CP's IB2, and the
++ * summary only when there are some. Returns how many such there were.
++ */
++static uint32_t
++gpu_hang_walk(const char *name, uint64_t base, uint32_t init, uint64_t cp_ib2, bool quiet)
++{
++	const struct gpu_bo *b = base && init ? gpu_bo_at(base, (uint64_t)init * 4) : NULL;
++	if (!b || b->pages || init > (1u << 20)) {
++		printf("PANDORA GPU HANG: %s IB1 walk: %llx+%u is in no pool buffer\n", name, (unsigned long long)base, init);
++		return 1;
++	}
++	const uint64_t off = b->off + (base - b->iova), len = (uint64_t)init * 4;
++	if (!quiet) {
++		printf("PANDORA GPU HANG: %s IB1 walk: %llx+%u in buffer %llx+%llx of client %d mapped at fence %u; "
++		    "page table %llx, pool page %llx\n", name, (unsigned long long)base, init, (unsigned long long)b->iova,
++		    (unsigned long long)b->bytes, b->client, b->map_seq,
++		    (unsigned long long)(smmu_leaf(&gpu_smmu, base) & 0xfffffffff000ull),
++		    (unsigned long long)((gpu_pool_pa + off) & ~0xfffull));
++	}
++	gpu_pool_sync(off, len, true);
++	vm_offset_t va = gpu_pool_map(off, len);
++	if (!va) {
++		return 0;
++	}
++	const volatile uint32_t *p = (const volatile uint32_t *)va;
++	uint32_t calls = 0, groups = 0, outside = 0, hits = 0, lines = 0, i = 0;
++	while (i < init) {
++		const uint32_t h = p[i], type = h >> 28, op = (h >> 16) & 0x7f;
++		const uint32_t cnt = type == 7 ? (h & 0x3fff) : type == 4 ? (h & 0x7f) : UINT32_MAX;
++		if (cnt == UINT32_MAX || i + 1 + cnt > init) {
++			printf("PANDORA GPU HANG: %s IB1 walk: no packet at +%u (%08x)\n", name, i, h);
++			break;
++		}
++		if (type == 7 && (op == 0x3f || op == 0x57) && cnt >= 3) {
++			const uint64_t a = p[i + 1] | ((uint64_t)p[i + 2] << 32);
++			const uint32_t sz = p[i + 3] & 0xfffff;
++			const bool in = gpu_bo_at(a, (uint64_t)MAX(sz, 1u) * 4) != NULL, hit = (uint32_t)a == (uint32_t)cp_ib2;
++			calls++;
++			outside += !in;
++			hits += hit;
++			if (lines < 32 && ((!quiet && lines < 16) || !in || hit)) {
++				lines++;
++				printf("PANDORA GPU HANG: %s IB1 +%u: %s %llx+%u%s%s\n", name, i, op == 0x3f ? "IB" : "IB chain",
++				    (unsigned long long)a, sz, in ? "" : " in no buffer", hit ? " <- the CP's IB2" : "");
++			}
++		} else if (type == 7 && op == 0x43) {
++			for (uint32_t g = 0; g + 3 <= cnt; g += 3) {
++				const uint32_t d = p[i + 1 + g];
++				const uint64_t a = p[i + 2 + g] | ((uint64_t)p[i + 3 + g] << 32);
++				if ((d & 0xffff) == 0 || (d & (3u << 17))) {   /* empty, DISABLE, DISABLE_ALL_GROUPS */
++					continue;
++				}
++				const bool in = gpu_bo_at(a, (uint64_t)(d & 0xffff) * 4) != NULL, hit = (uint32_t)a == (uint32_t)cp_ib2;
++				groups++;
++				outside += !in;
++				hits += hit;
++				if (lines < 32 && (!in || hit)) {
++					lines++;
++					printf("PANDORA GPU HANG: %s IB1 +%u: draw state group %u %llx+%u flags %x%s%s\n", name, i,
++					    (d >> 24) & 0x3f, (unsigned long long)a, d & 0xffff, (d >> 16) & 0xff,
++					    in ? "" : " in no buffer", hit ? " <- the CP's IB2" : "");
++				}
++			}
++		}
++		i += 1 + cnt;
++	}
++	gpu_pool_unmap(va, off, len);
++	if (quiet && !outside && !hits && i == init) {
++		return 0;
++	}
++	printf("PANDORA GPU HANG: %s IB1 walk: %u dwords read, %u IB calls, %u draw state groups, %u in no buffer\n",
++	    name, i, calls, groups, outside);
++	if (quiet) {
++		return outside + hits + (i != init);
++	}
++	const uint64_t full = (base & ~0xffffffffull) | (uint32_t)cp_ib2;
++	const struct gpu_bo *t = cp_ib2 >> 32 ? NULL : gpu_bo_at(full, 32);
++	if (t && !t->pages) {
++		const uint64_t toff = t->off + (full - t->iova);
++		gpu_pool_sync(toff, 32, true);
++		vm_offset_t tva = gpu_pool_map(toff, 32);
++		if (tva) {
++			const volatile uint32_t *q = (const volatile uint32_t *)tva;
++			printf("PANDORA GPU HANG: %s IB2 %llx with the IB1's upper half, in buffer %llx+%llx of client %d: "
++			    "%08x %08x %08x %08x %08x %08x %08x %08x\n", name, (unsigned long long)full,
++			    (unsigned long long)t->iova, (unsigned long long)t->bytes, t->client, q[0], q[1], q[2], q[3], q[4],
++			    q[5], q[6], q[7]);
++			gpu_pool_unmap(tva, toff, 32);
++		}
++	} else if (cp_ib2 && !(cp_ib2 >> 32)) {
++		printf("PANDORA GPU HANG: %s IB2 %llx with the IB1's upper half is in no pool buffer\n", name,
++		    (unsigned long long)full);
++	}
++	return outside + hits;
++}
++
+ static void
+ gpu_hang_dump(uint32_t ring)
+ {
+ 	printf("PANDORA GPU HANG: ring timestamp %u, issued %u, rbbm %08x int0 %08x cp int %08x "
+ 	    "rptr %u rptr bv %u wptr %u\n", ring, gpu_seqno, gr(RBBM_STATUS_A8XX), gr(RBBM_INT_0_STATUS),
+ 	    gr(CP_INTERRUPT_STATUS_GLOBAL), gr(CP_RB_RPTR), gr(CP_RB_RPTR_BV), ring_wptr);
++	uint64_t br_ib1 = 0, br_ib2 = 0;
++	uint32_t br_ib1_dw = 0;
+ 	for (uint32_t pipe = 1; pipe <= 2; pipe++) {
+ 		gw(CP_APERTURE_CNTL_HOST, CP_APERTURE_PIPE(pipe));
+ 		printf("PANDORA GPU HANG: %s IB1 base %08x%08x rem %08x init %08x hw fault %08x int %08x sqe %08x\n",
+@@ -3188,15 +3583,48 @@ gpu_hang_dump(uint32_t ring)
+ 		const uint32_t r1 = gr(CP_IB1_REM_SIZE_PIPE), i1 = gr(CP_IB1_INIT_SIZE_PIPE);
+ 		const uint32_t r2 = gr(CP_IB2_REM_SIZE_PIPE), i2 = gr(CP_IB2_INIT_SIZE_PIPE);
+ 		const char *name = pipe == 1 ? "BR" : "BV";
+-		printf("PANDORA GPU HANG: %s IB2 base %llx rem %08x init %08x IB3 base %llx\n", name,
+-		    (unsigned long long)ib2, r2, i2, (unsigned long long)ib3);
++		/* 0326: draw state (SDS) execution, CP_SDS_BASE 0x90c, REM 0x90e, INIT 0x90f (a6xx.xml A8XX). */
++		const uint64_t sds = ((uint64_t)gr(0x90d) << 32) | gr(0x90c);
++		printf("PANDORA GPU HANG: %s IB2 base %llx rem %08x init %08x IB3 base %llx SDS base %llx rem %08x init %08x\n",
++		    name, (unsigned long long)ib2, r2, i2, (unsigned long long)ib3, (unsigned long long)sds, gr(0x90e),
++		    gr(0x90f));
++		if (pipe == 1) {
++			br_ib1 = ib1;
++			br_ib1_dw = i1;
++			br_ib2 = ib2;
++		}
+ 		char tag[16];
+ 		snprintf(tag, sizeof(tag), "%s IB1", name);
+ 		gpu_hang_ib(tag, ib1, i1, r1);
+ 		snprintf(tag, sizeof(tag), "%s IB2", name);
+ 		gpu_hang_ib(tag, ib2, i2, r2);
++		(void)gpu_hang_walk(name, ib1, i1, ib2, false);   /* 0325 */
+ 	}
+ 	gw(CP_APERTURE_CNTL_HOST, 0);
++	/* 0326: the submissions that had the BR's IB1 among their IBs, and every IB of the first one pending
++	 * walked for calls in no buffer or at the BR's IB2. */
++	for (uint32_t k = 0; k < GPU_HIST; k++) {
++		const struct gpu_hist *h = &gpu_hist[(gpu_seqno + 1 + k) % GPU_HIST];
++		for (uint32_t j = 0; h->seq && br_ib1 && j < h->nibs; j++) {
++			if (br_ib1 < h->ibs[j] + (uint64_t)h->dws[j] * 4 && h->ibs[j] < br_ib1 + (uint64_t)br_ib1_dw * 4) {
++				printf("PANDORA GPU HANG: BR IB1 %llx+%u is IB %u %llx+%u of fence %u%s client %d\n",
++				    (unsigned long long)br_ib1, br_ib1_dw, j, (unsigned long long)h->ibs[j], h->dws[j], h->seq,
++				    (int32_t)(h->seq - ring) > 0 ? " (pending)" : "", h->client);
++			}
++		}
++	}
++	const struct gpu_hist *stuck = &gpu_hist[(ring + 1) % GPU_HIST];
++	if (stuck->seq == ring + 1) {
++		uint32_t found = 0;
++		for (uint32_t j = 0; j < stuck->nibs; j++) {
++			char tag[32];
++			snprintf(tag, sizeof(tag), "fence %u IB %u", stuck->seq, j);
++			found += gpu_hang_walk(tag, stuck->ibs[j], stuck->dws[j], br_ib2, true);
++		}
++		printf("PANDORA GPU HANG: fence %u: %u of %u IBs walked, %u calls in no buffer or at the BR's IB2; "
++		    "%llu overlaps with pending IBs, %llu same IBs again since boot\n", stuck->seq, stuck->nibs, stuck->n,
++		    found, gpu_reuse_count, gpu_resubmit_count);
++	}
+ 	for (uint32_t k = 0; k < GPU_HIST; k++) {
+ 		const struct gpu_hist *h = &gpu_hist[(gpu_seqno + 1 + k) % GPU_HIST];
+ 		if (h->seq) {
+@@ -3314,6 +3742,42 @@ const uint32_t pandora_gpu_level_count = NGPU - 1;   /* levels 1 .. this */
+ /* qcom,gpu-pwrlevels-1 qcom,bus-freq per level, in gpu_opps order (160 .. 1200 MHz). */
+ static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
+ 
++/*
++ * 0324: a context fault as it happens. The DCVS thread wakes every 16 ms; the watch looks every 5 s, when the job
++ * that faulted has long retired (post18: two reads of address 0, then a hang, and no way to tell whose). Each new
++ * fault: its address and syndromes, UCHE_CLIENT_PF (the part of the GPU behind a UCHE fault, as Linux's
++ * a6xx_fault_handler reads it), and the job then on the GPU, the first one not retired. The watch still clears
++ * the status. FSR bit 10 stays set from boot on (the watch's note), so only the other bits count.
++ */
++#define UCHE_CLIENT_PF_A8XX 0x0e11u
++static uint32_t gpu_fault_fsr, gpu_fault_far;
++
++static void
++gpu_fault_check(void)
++{
++	const uint32_t fsr = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x58);
++	if ((fsr & ~0x400u) == 0) {
++		gpu_fault_fsr = fsr;
++		return;
++	}
++	const uint32_t far_lo = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x60);
++	if (fsr == gpu_fault_fsr && far_lo == gpu_fault_far) {
++		return;
++	}
++	gpu_fault_fsr = fsr;
++	gpu_fault_far = far_lo;
++	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++	const uint32_t ring = mem[1];
++	const struct gpu_hist *h = &gpu_hist[(ring + 1) % GPU_HIST];
++	const bool known = h->seq == ring + 1 && h->client >= 0 && h->client < (int)GPU_MAX_CLIENTS;
++	printf("PANDORA GPU FAULT: fsr %08x far %08x%08x fsynr0 %08x fsynr1 %08x uche client pf %08x; retired %u issued %u; "
++	    "next fence %u client %d (%s) thread %u ibs %u ib0 %llx+%u\n", fsr,
++	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x64), far_lo, gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x68),
++	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x6c), gr(UCHE_CLIENT_PF_A8XX), ring, gpu_seqno, h->seq, h->client,
++	    known ? gpu_clients[h->client].name : "?", h->thread, h->n, (unsigned long long)h->ib0, h->dw0);
++}
++
+ static uint64_t
+ gpu_busy_ticks(void)
+ {
+@@ -3382,6 +3846,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
+ 		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
+ 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
+ 		thread_block(THREAD_CONTINUE_NULL);
++		gpu_fault_check();   /* 0324 */
+ 		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
+ 		uint64_t ns, since;
+ 		absolutetime_to_nanoseconds(t - last_t, &ns);
+diff --git a/iokit/Kernel/arm/PandoraAdrenoGpu.cpp b/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
+index 6bb5fa6..427db6d 100644
+--- a/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
++++ b/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
+@@ -42,6 +42,8 @@ int pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token
+ int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
+ int pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
+ int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
++void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
++    unsigned n);
+ int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
+ uint64_t pandora_gpu_timestamp(void);
+ uint32_t pandora_gpu_chip_id(void);
+@@ -223,15 +225,18 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
+ 		}
+ 		const vm_size_t list = a.buffer_count * sizeof(uint64_t);
+ 		uint64_t *iova = (uint64_t *)IOMallocData(list), *bytes = (uint64_t *)IOMallocData(list);
++		uint64_t *handle = (uint64_t *)IOMallocData(list);     /* 0327 */
+ 		int err = ENOMEM;
+ 		NativeAdrenoAbiSubmitReply r = { 0 };
+-		if (iova != nullptr && bytes != nullptr) {
++		if (iova != nullptr && bytes != nullptr && handle != nullptr) {
+ 			for (unsigned i = 0; i < a.buffer_count; i++) {
+ 				NativeAdrenoAbiSubmitBuffer b;
+ 				memcpy(&b, in + head + i * sizeof(b), sizeof(b));
+ 				iova[i] = b.iova;
+ 				bytes[i] = b.bytes;
++				handle[i] = b.handle;
+ 			}
++			pandora_gpu_check_handles(client_, handle, iova, bytes, a.buffer_count);
+ 			err = pandora_gpu_submit(client_, iova, bytes, a.buffer_count, &r.fence);
+ 		}
+ 		if (iova != nullptr) {
+@@ -240,6 +245,9 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
+ 		if (bytes != nullptr) {
+ 			IOFreeData(bytes, list);
+ 		}
++		if (handle != nullptr) {
++			IOFreeData(handle, list);
++		}
+ 		memcpy(out, &r, sizeof(r));
+ 		return pandora_gpu_ret(err);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 0adc798..e5eb05e 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -46,10 +46,35 @@ private:
+ 	static unsigned estimatePercent(unsigned mv);
+ #if defined(PANDORA)
+ 	void publishPandora(const struct pandora_battery &b);
++public:
++	void pollNow(void);
+ #endif
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
++#if defined(PANDORA)
++/* The running instance, for pandora_battery_changed (bsd/dev: charger plugged, gauge read changed). */
++static SweetBattery *gPandoraBattery;
++
++/* The timer fires now instead of at its next 20 s; it rearms itself after the poll. */
++void
++SweetBattery::pollNow(void)
++{
++	if (fRunning && fTimer) {
++		fTimer->setTimeoutMS(1);
++	}
++}
++
++extern "C" void
++pandora_battery_changed(void)
++{
++	SweetBattery *battery = gPandoraBattery;
++	if (battery) {
++		battery->pollNow();
++	}
++}
++#endif
++
+ bool
+ SweetBattery::init(OSDictionary *dictionary)
+ {
+@@ -368,6 +393,9 @@ SweetBattery::start(IOService *provider)
+ 			fTimerAdded = true;
+ 			fRunning = true;
+ 			fTimer->setTimeoutMS(SWEET_BATTERY_POLL_MS);
++#if defined(PANDORA)
++			gPandoraBattery = this;
++#endif
+ 		} else {
+ 			fReal = false;
+ 			poll();
+@@ -397,6 +425,9 @@ SweetBattery::stopPolling(OSObject *owner, void *, void *, void *, void *)
+ 	if (!self) {
+ 		return kIOReturnBadArgument;
+ 	}
++#if defined(PANDORA)
++	gPandoraBattery = NULL;
++#endif
+ 	self->fRunning = false;
+ 	self->fTimer->cancelTimeout();
+ 	self->fTimer->disable();
