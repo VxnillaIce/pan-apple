@@ -255,6 +255,8 @@ jobs:
           USBPATCH
           cp wsl/backports/pandora-netstack-on-0220.patch dxb/patches/0232-pandora-netstack-test.patch
           cp wsl/backports/pandora-app-containers-on-0220.patch dxb/patches/0233-pandora-app-containers-test.patch
+          # Rear panel off with pandora_rear_off=1 (DSI1 display off + sleep in, the panel's own DT off sequence).
+          cp wsl/backports/pandora-rear-panel-off-on-0220.patch dxb/patches/0234-pandora-rear-panel-off.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -324,7 +326,7 @@ jobs:
               raise SystemExit("No built kernels to verify")
           for kernel in kernels:
               binary = kernel.read_bytes()
-              for marker in (b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
+              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
                   if marker not in binary:
                       raise SystemExit(f"{kernel}: diagnostic compiled out: {marker!r}")
           PY

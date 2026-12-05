@@ -1,0 +1,100 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 983203c..7a3e6ac 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -535,6 +535,87 @@ sweet_dsi_send(const uint32_t *w, unsigned n)
+ 	return done;
+ }
+ 
++/*
++ * 0234 (k18 line): the rear panel off. ABL lights the rear panel (DT qcom,mdss_dsi_q200_42_06_0a_sec_dsc_cmd, "xiaomi q200 42 06 0a
++ * sec cmd mode dsc dsi panel", qcom,dsi-sec-ctrl-num 1: DSI1 at 0x09ac3000, command mode) with the boot logo and leaves
++ * it on; nothing here drives it, so it shows the logo for the whole boot. With pandora_rear_off=1 the first DSI use
++ * sends the panel's own off sequence (DT qcom,mdss-dsi-off-command, HS mode): DCS short write 0x05 28 (display off),
++ * 30 ms, 05 10 (sleep in), 120 ms. Same test-pattern FIFO path and registers as DSI0 (sweet_dsi_send); DSI1 is
++ * only touched when ABL left it enabled in command mode. Supplies and reset stay as ABL left them.
++ */
++#define SWEET_DSI1_PA           0x09ac3000u
++
++static inline uint32_t
++sweet_rear_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++sweet_rear_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++/* One DCS short write (one header word) through DSI1's test-pattern FIFO, as sweet_dsi_send. */
++static bool
++sweet_rear_send(vm_offset_t base, uint32_t w)
++{
++	sweet_rear_wr(base, 0x110, (sweet_rear_rd(base, 0x110) & 0xeeffffffu) | 1u);
++	sweet_rear_wr(base, 0x15c, 0x30006u);
++	sweet_rear_wr(base, 0x17c, w);
++	sweet_rear_wr(base, 0x17c, 0);          /* odd word count: one zero word more */
++	sweet_rear_wr(base, 0x3c, (sweet_rear_rd(base, 0x3c) & 0x2bffffffu) | 0x10000000u);
++	sweet_rear_wr(base, 0x390, sweet_rear_rd(base, 0x390) & ~2u);
++	sweet_rear_wr(base, 0x4c, 4);
++	sweet_rear_wr(base, 0x90, 1);
++	bool done = false;
++	for (int i = 0; i < 50000 && !done; i++) {
++		done = (sweet_rear_rd(base, 0x110) & 1u) != 0;
++		if (!done) {
++			IODelay(1);
++		}
++	}
++	sweet_rear_wr(base, 0x15c, 0);
++	sweet_rear_wr(base, 0x1ec, 1);
++	IODelay(1);
++	sweet_rear_wr(base, 0x1ec, 0);
++	if (done) {
++		sweet_rear_wr(base, 0x110, (sweet_rear_rd(base, 0x110) & 0xeeffffffu) | 1u);
++	}
++	return done;
++}
++
++static void
++sweet_rear_off(void)
++{
++	int off = 0;
++	PE_parse_boot_argn("pandora_rear_off", &off, sizeof(off));
++	if (!off) {
++		return;
++	}
++	vm_offset_t base = ml_io_map(SWEET_DSI1_PA, 0x1000);
++	if (!base) {
++		IOLog("SWEET DSI: rear panel: DSI1 not mapped\n");
++		return;
++	}
++	uint32_t ctrl = sweet_rear_rd(base, 0x4);
++	if ((ctrl & 5u) != 5u) {
++		IOLog("SWEET DSI: rear panel: DSI1 ctrl %#x not in command mode; left alone\n", ctrl);
++		return;
++	}
++	bool a = sweet_rear_send(base, 0x80050028u);    /* DCS 28: display off */
++	IODelay(30000);
++	bool b = a && sweet_rear_send(base, 0x80050010u);       /* DCS 10: sleep in */
++	IODelay(120000);
++	IOLog("SWEET DSI: rear panel (DSI1 ctrl %#x) display off %s, sleep in %s\n", ctrl,
++	    a ? "sent" : "TIMEOUT", b ? "sent" : a ? "TIMEOUT" : "skipped");
++}
++
+ static bool
+ sweet_dsi_brightness(uint32_t level)
+ {
+@@ -542,6 +623,7 @@ sweet_dsi_brightness(uint32_t level)
+ 		int on = 1;
+ 		PE_parse_boot_argn("pandora_dsi_bl", &on, sizeof(on));
+ 		sweet_dsi_bl = on ? 1 : 0;
++		sweet_rear_off();               /* 0234: once, only with pandora_rear_off=1 */
+ 		if (on) {
+ 			sweet_dsi = ml_io_map(SWEET_DSI0_PA, 0x1000);
+ 			if (!sweet_dsi) {
