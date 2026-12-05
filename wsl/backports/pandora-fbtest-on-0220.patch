@@ -10,7 +10,7 @@ diff --git a/bsd/dev/pandora_fbtest.c b/bsd/dev/pandora_fbtest.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/pandora_fbtest.c
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,96 @@
 +/*
 + * PANDORA (k31 0245): optional test pattern in the ABL's panel memory, to find which column is lost at the middle
 + * of the main screen (the loader's 1:1 logo shows the gap too, so it is lost between this memory and the panel).
@@ -33,45 +33,60 @@ new file mode 100644
 +#include <pexpert/pexpert.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
 +
 +#define PFT_PA      0xfc800000u
 +#define PFT_W       1220u
 +#define PFT_H       2656u
 +#define PFT_STRIDE  (1220u * 4u)
-+#define PFT_LEN     ((PFT_STRIDE * PFT_H + 0x3fffu) & ~0x3fffu)
 +
 +static thread_call_t pft_call;
++
++/* k31b: the whole panel memory at once (12976128 bytes) is more I/O address space than the kernel has free at 1 s
++ * (panic: kmem_alloc failed with 3 @vm_kern.c:178), so it is written 1 MiB at a time, each piece mapped and
++ * unmapped in turn. */
++#define PFT_CHUNK   0x100000u
++
++static const uint32_t pft_tx[9] = { 600, 605, 608, 609, 610, 611, 612, 615, 620 };
++static const uint32_t pft_th[9] = { 100, 150, 200, 250, 300, 250, 200, 150, 100 };
++static const uint32_t pft_tc[9] = { 0xffff0000u, 0xffffff00u, 0xff00ff00u, 0xff00ffffu, 0xffff00ffu, 0xff0040ffu,
++	                            0xffff8000u, 0xffffffffu, 0xffff0000u };
++
++static uint32_t
++pft_pixel(uint32_t x, uint32_t y)
++{
++	if (y >= 1300) {
++		return (x & 1) ? 0xff000000u : 0xffffffffu;
++	}
++	for (unsigned i = 0; i < 9; i++) {
++		if (x == pft_tx[i] && y >= 1300 - pft_th[i]) {
++			return pft_tc[i];
++		}
++	}
++	if (y >= 300 && y < 700 && x == 560 + (y - 300) / 4) {
++		return 0xffffffffu;
++	}
++	return 0xff000000u;
++}
 +
 +static void
 +pft_fire(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 +{
-+	static const uint32_t tx[9] = { 600, 605, 608, 609, 610, 611, 612, 615, 620 };
-+	static const uint32_t th[9] = { 100, 150, 200, 250, 300, 250, 200, 150, 100 };
-+	static const uint32_t tc[9] = { 0xffff0000u, 0xffffff00u, 0xff00ff00u, 0xff00ffffu, 0xffff00ffu, 0xff0040ffu,
-+		                        0xffff8000u, 0xffffffffu, 0xffff0000u };
-+	volatile uint32_t *fb = (volatile uint32_t *)ml_io_map(PFT_PA, PFT_LEN);
-+	if (fb == NULL) {
-+		printf("PANDORA FBTEST: panel memory not mapped\n");
-+		return;
-+	}
-+	for (uint32_t y = 0; y < PFT_H; y++) {
-+		volatile uint32_t *row = fb + y * (PFT_STRIDE / 4);
-+		for (uint32_t x = 0; x < PFT_W; x++) {
-+			uint32_t v = 0xff000000u;
-+			if (y >= 1300) {
-+				v = (x & 1) ? 0xff000000u : 0xffffffffu;
-+			} else if (y >= 300 && y < 700 && x == 560 + (y - 300) / 4) {
-+				v = 0xffffffffu;
-+			}
-+			row[x] = v;
++	const uint32_t total = PFT_STRIDE * PFT_H;
++	for (uint32_t c = 0; c < total; c += PFT_CHUNK) {
++		const uint32_t len = total - c < PFT_CHUNK ? total - c : PFT_CHUNK;
++		volatile uint32_t *p = (volatile uint32_t *)ml_io_map(PFT_PA + c, PFT_CHUNK);
++		if (p == NULL) {
++			printf("PANDORA FBTEST: piece at +%#x not mapped\n", c);
++			return;
 +		}
-+	}
-+	for (unsigned i = 0; i < 9; i++) {
-+		for (uint32_t y = 1300 - th[i]; y < 1300; y++) {
-+			fb[y * (PFT_STRIDE / 4) + tx[i]] = tc[i];
++		for (uint32_t o = 0; o < len; o += 4) {
++			const uint32_t off = c + o;
++			p[o / 4] = pft_pixel((off % PFT_STRIDE) / 4, off / PFT_STRIDE);
 +		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		ml_io_unmap((vm_offset_t)p, PFT_CHUNK);
 +	}
-+	__asm__ volatile ("dsb sy" ::: "memory");
 +	printf("PANDORA FBTEST: pattern drawn (diagonal rows 300-699, ticks at x 600-620, 1-px columns from row 1300)\n");
 +}
 +
