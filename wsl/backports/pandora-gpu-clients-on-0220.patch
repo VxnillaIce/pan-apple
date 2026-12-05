@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/pandora_gpu.c b/bsd/dev/pandora_gpu.c
-index 6a84282..d7f5e6b 100644
+index 6a84282..0ba3d53 100644
 --- a/bsd/dev/pandora_gpu.c
 +++ b/bsd/dev/pandora_gpu.c
 @@ -545,6 +545,8 @@ gpu_level3(void)
@@ -66,15 +66,14 @@ index 6a84282..d7f5e6b 100644
  		if (!gpu_clients[i].used) {
  			gpu_clients[i].used = true;
  			gpu_clients[i].reset = true;
-@@ -2468,6 +2490,11 @@ pandora_gpu_open(void)
+@@ -2468,6 +2490,10 @@ pandora_gpu_open(void)
  	if (c >= 0) {
  		printf("PANDORA GPU: client %d (%s) window %#llx+%#llx\n", c, gpu_clients[c].name, gpu_clients[c].va_start,
  		    gpu_clients[c].va_size);
 +	} else if (gpu_ready) {
 +		char name[24];
 +		proc_selfname(name, sizeof(name));
-+		printf("PANDORA GPU: %s refused, all %u client windows taken
-+", name, clients);
++		printf("PANDORA GPU: %s refused, all %u client windows taken\n", name, clients);
  	}
  	return c;
  }
