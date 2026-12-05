@@ -1,0 +1,94 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,3 +112,4 @@
+ bsd/dev/pandora_touch.c			standard
+ bsd/dev/pandora_dsi_fmt.c		standard
++bsd/dev/pandora_fbtest.c		standard
+ bsd/dev/pandora_csfw.c			standard
+diff --git a/bsd/dev/pandora_fbtest.c b/bsd/dev/pandora_fbtest.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/pandora_fbtest.c
+@@ -0,0 +1,81 @@
++/*
++ * PANDORA (k31 0245): optional test pattern in the ABL's panel memory, to find which column is lost at the middle
++ * of the main screen (the loader's 1:1 logo shows the gap too, so it is lost between this memory and the panel).
++ * pandora_fbtest=1: 1 s after boot, over the whole 1220x2656 panel memory (0xfc800000, rows of 4880 bytes, the
++ * format the loader draws in):
++ *   rows    0-899   black, with a 1-px diagonal from x 560 (row 300) to x 660 (row 700): a jog shows the gap;
++ *   rows  900-1299  black, with 1-px coloured ticks at x 600, 605, 608, 609, 610, 611, 612, 615, 620 of heights
++ *                   100, 150, 200, 250, 300, 250, 200, 150, 100 (red, yellow, green, cyan, magenta, blue, orange,
++ *                   white, red): a lost column takes its tick away;
++ *   rows 1300-2655  alternating 1-px white (even x) and black (odd x) columns: a lost column leaves a double one.
++ * It stays until iOS draws its first frame. Without the boot-arg nothing is written.
++ */
++#if defined(PANDORA)
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <kern/startup.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <mach/clock_types.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define PFT_PA      0xfc800000u
++#define PFT_W       1220u
++#define PFT_H       2656u
++#define PFT_STRIDE  (1220u * 4u)
++#define PFT_LEN     ((PFT_STRIDE * PFT_H + 0x3fffu) & ~0x3fffu)
++
++static thread_call_t pft_call;
++
++static void
++pft_fire(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	static const uint32_t tx[9] = { 600, 605, 608, 609, 610, 611, 612, 615, 620 };
++	static const uint32_t th[9] = { 100, 150, 200, 250, 300, 250, 200, 150, 100 };
++	static const uint32_t tc[9] = { 0xffff0000u, 0xffffff00u, 0xff00ff00u, 0xff00ffffu, 0xffff00ffu, 0xff0040ffu,
++		                        0xffff8000u, 0xffffffffu, 0xffff0000u };
++	volatile uint32_t *fb = (volatile uint32_t *)ml_io_map(PFT_PA, PFT_LEN);
++	if (fb == NULL) {
++		printf("PANDORA FBTEST: panel memory not mapped\n");
++		return;
++	}
++	for (uint32_t y = 0; y < PFT_H; y++) {
++		volatile uint32_t *row = fb + y * (PFT_STRIDE / 4);
++		for (uint32_t x = 0; x < PFT_W; x++) {
++			uint32_t v = 0xff000000u;
++			if (y >= 1300) {
++				v = (x & 1) ? 0xff000000u : 0xffffffffu;
++			} else if (y >= 300 && y < 700 && x == 560 + (y - 300) / 4) {
++				v = 0xffffffffu;
++			}
++			row[x] = v;
++		}
++	}
++	for (unsigned i = 0; i < 9; i++) {
++		for (uint32_t y = 1300 - th[i]; y < 1300; y++) {
++			fb[y * (PFT_STRIDE / 4) + tx[i]] = tc[i];
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("PANDORA FBTEST: pattern drawn (diagonal rows 300-699, ticks at x 600-620, 1-px columns from row 1300)\n");
++}
++
++static void
++pft_start(void)
++{
++	int on = 0;
++	uint64_t deadline;
++	if (!PE_parse_boot_argn("pandora_fbtest", &on, sizeof(on)) || !on) {
++		return;
++	}
++	pft_call = thread_call_allocate(pft_fire, NULL);
++	if (pft_call == NULL) {
++		return;
++	}
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(pft_call, deadline);
++}
++STARTUP(LOCKDOWN, STARTUP_RANK_LAST, pft_start);
++#endif /* PANDORA */
