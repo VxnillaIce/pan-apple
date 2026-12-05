@@ -1,0 +1,35 @@
+name: sink
+
+# tools/sink/pandora_sink.c for iOS 16 arm64, ad-hoc signed (the same flags as tools/sink/build.sh,
+# with Xcode's iPhoneOS SDK in place of the local one). Kernel 0330 runs it in place of a daemon
+# listed in sweetnoexec when booted with sweetsink=2.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/sink.yml
+      - tools/sink/**
+
+concurrency:
+  group: sink-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -euxo pipefail
+          mkdir -p out
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall \
+            -framework CoreFoundation -o out/pandora_sink tools/sink/pandora_sink.c
+          codesign -f -s - --identifier com.data-a-live.sink out/pandora_sink
+          codesign -dvvv out/pandora_sink 2>&1 | tee out/codesign.txt
+          shasum -a 256 out/pandora_sink tools/sink/pandora_sink.c | tee out/sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pandora-sink
+          path: out/
