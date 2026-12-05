@@ -1,0 +1,22 @@
+diff --git a/iokit/Kernel/arm/PandoraAudio.cpp b/iokit/Kernel/arm/PandoraAudio.cpp
+index 7195564..a18d28b 100644
+--- a/iokit/Kernel/arm/PandoraAudio.cpp
++++ b/iokit/Kernel/arm/PandoraAudio.cpp
+@@ -723,6 +723,17 @@ pandora_audio_out_fill(int32_t *dst, uint32_t frames)
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - d->t0_, &ns);
+ 	const uint64_t now = ns * 3u / 62500u;                    /* frames at 48 kHz */
+ 	const uint64_t start_back = PA_OUT_LAG + 4u * frames;
++	/*
++	 * k18 0241: startIO sets t0_ at the start of a run, so for its first PA_OUT_LAG + 4 buffers (100 ms) now is below
++	 * start_back. The run used to start at rp 0 there, then the next read (rp + frames > now) started it over at 0
++	 * again: the first milliseconds of each sound went to the DSP several times (1-3 resyncs within a second of every
++	 * IO start in k25b, 54 over 28 starts; heard as a stutter at each volume-button click). Silence until the run can
++	 * start where it should; the run is not counted as started, so this is no resync.
++	 */
++	if (d->rp_seed_ != d->seed_ && now < start_back) {
++		bzero(dst, (size_t)frames * PA_BYTES_FRAME);
++		return 0;
++	}
+ 	if (d->rp_seed_ != d->seed_ || d->rp_ + frames > now || d->rp_ + PA_OUT_SLACK < now) {
+ 		if (d->rp_seed_ == d->seed_) {
+ 			d->resyncs_++;

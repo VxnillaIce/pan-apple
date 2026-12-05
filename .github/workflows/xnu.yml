@@ -269,6 +269,8 @@ jobs:
           cp wsl/backports/pandora-installer-rename-on-0220.patch dxb/patches/0239-pandora-installer-rename.patch
           # The main line's speaker chain (0226-0273, 0275-0280, 0295, 0296, 0298, 0299, 0305, 0306: ADSP over GLINK/GPR, CS35L43 amps, speaker graph, iOS output live), on by default (pandora_adsp=2 pandora_spk=3 pandora_amp=3 pandora_spk_live=1; =0 turns each off), firmware partition modem_a read only; without 0274, the battery path (pandora_battery) and the earpiece/mic patches.
           cp wsl/backports/pandora-speaker-on-0220.patch dxb/patches/0240-pandora-speaker.patch
+          # Speaker start: silence for the first 100 ms of a run instead of restarting at ring 0 on every buffer (the stutter at each sound start).
+          cp wsl/backports/pandora-speaker-start-on-0220.patch dxb/patches/0241-pandora-speaker-start.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
