@@ -261,6 +261,8 @@ jobs:
           cp wsl/backports/pandora-gpu-clients-on-0220.patch dxb/patches/0235-pandora-gpu-clients.patch
           # DisplayPipePlaneBaseAlignment as the dictionary MediaToolbox and QuartzCore read ({PlaneBaseAlignmentLinear: 64}).
           cp wsl/backports/pandora-plane-alignment-dict-on-0220.patch dxb/patches/0236-pandora-plane-alignment-dict.patch
+          # IOMFB layers as a stack: unnamed layers keep their surface, several layers are blended (premultiplied) in a cached frame, and the pipes go to the panel memory only once the frame is in it.
+          cp wsl/backports/pandora-layer-compose-on-0220.patch dxb/patches/0237-pandora-layer-compose.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -330,7 +332,7 @@ jobs:
               raise SystemExit("No built kernels to verify")
           for kernel in kernels:
               binary = kernel.read_bytes()
-              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
+              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
                   if marker not in binary:
                       raise SystemExit(f"{kernel}: diagnostic compiled out: {marker!r}")
           PY

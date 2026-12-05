@@ -1,0 +1,159 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1751065..bdeaa33 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -178,6 +178,24 @@ sweet_fb_scale(uint32_t p, uint32_t k)
+ 	uint32_t g = (((p >> 8) & 0x000000ffu) * k) & 0x0000ff00u;
+ 	return (p & 0xff000000u) | rb | g;
+ }
++
++/* 0237: premultiplied BGRA source over destination: s + d * (255 - a) / 255 per channel. */
++static inline uint32_t
++sweet_fb_over(uint32_t s, uint32_t d)
++{
++	const uint32_t a = s >> 24;
++	if (a == 0xffu) {
++		return s;
++	}
++	if (a == 0) {
++		return d;
++	}
++	const uint32_t inv = 255u - a;
++	uint32_t rb = (d & 0x00ff00ffu) * inv, ag = ((d >> 8) & 0x00ff00ffu) * inv;
++	rb = ((rb + 0x00800080u + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++	ag = ((ag + 0x00800080u + ((ag >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++	return s + (rb | (ag << 8));
++}
+ #endif
+ 
+ #if defined(SWEET)
+@@ -278,6 +296,14 @@ public:
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++#if defined(PANDORA)
++	/* 0237: the layers on screen, as IOMFB keeps them: a swap changes the layers in its mask and leaves the rest */
++	uint32_t      fLayerLive;
++	uint32_t      fLayerId[SWEET_FB_LAYERS];
++	uint8_t       fLayerSrc[SWEET_FB_LAYERS][16];
++	uint8_t       fLayerDst[SWEET_FB_LAYERS][16];
++	uint8_t      *fCompose;       /* 0237: a cached frame for composing layers (the panel memory is write-combined) */
++#endif
+ 	bool          fDirty;
+ 	bool          fCopying;     /* the vsync timer is copying the frame it took from fPending */
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+@@ -1112,6 +1138,42 @@ AppleCLCD::swap(const uint8_t *rec)
+ #endif
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ #if defined(PANDORA)
++	/*
++	 * 0237: IOMobileFramebuffer's SwapSetLayer puts a layer's bit in the swap mask (0x104), and in 0x108 as well when
++	 * it takes the layer off (no surface); bit 31 of the mask takes off every layer the swap does not name. A layer
++	 * the swap does not name keeps what it showed. The pending record is made to name every layer on screen, so
++	 * present() composes the whole stack, and a swap that replaces one not yet shown loses none of its changes.
++	 */
++	{
++		const uint32_t m = get32(rec, 0x104), off = get32(rec, 0x108);
++		if (m & 0x80000000u) {
++			fLayerLive &= m;
++		}
++		for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++			if (!(m & (1u << l))) {
++				continue;
++			}
++			const uint32_t id = get32(rec, 0x54 + 4 * l);
++			if ((off & (1u << l)) || id == 0) {
++				fLayerLive &= ~(1u << l);
++				continue;
++			}
++			fLayerLive |= 1u << l;
++			fLayerId[l] = id;
++			memcpy(fLayerSrc[l], rec + 0x64 + 16 * l, 16);
++			memcpy(fLayerDst[l], rec + 0xc4 + 16 * l, 16);
++		}
++		for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++			const uint32_t id = (fLayerLive & (1u << l)) ? fLayerId[l] : 0;
++			memcpy(fPending + 0x54 + 4 * l, &id, 4);
++			if (id != 0) {
++				memcpy(fPending + 0x64 + 16 * l, fLayerSrc[l], 16);
++				memcpy(fPending + 0xc4 + 16 * l, fLayerDst[l], 16);
++			}
++		}
++		const uint32_t live = fLayerLive;
++		memcpy(fPending + 0x104, &live, 4);
++	}
+ 	fPendingSeq = sweetfb_gpu_frames() ? pandora_gpu_issued() : 0;
+ 	fSwapQueued = get32(rec, 0x50);
+ 	{
+@@ -1570,9 +1632,12 @@ AppleCLCD::present(const uint8_t *rec)
+ #if defined(PANDORA)
+ 	/* 0217: the pipes take the frame themselves when they can; else the panel memory and the copy below. */
+ 	const bool scanned = shows && scanPresent(rec, mask);
+-	if (shows && !scanned) {
+-		scanPanel();
+-	}
++	/* 0237: the pipes go back to the panel memory once the frame is composed in it (after the layer loop) */
++	uint32_t alphaZero[SWEET_FB_LAYERS] = {}, alphaFull[SWEET_FB_LAYERS] = {}, alphaSeen[SWEET_FB_LAYERS] = {};
++	/* 0237: several layers are composed in a cached frame, which then goes to the panel memory in one copy */
++	const bool compose = shows && !scanned && fFill && (mask & (mask - 1)) != 0 &&
++	    (fCompose != NULL || (fCompose = (uint8_t *)IOMallocData((vm_size_t)fRowBytes * fHeight)) != NULL);
++	uint8_t *const target = compose ? fCompose : (uint8_t *)fPixels;
+ 	if (shows) {
+ 		if (scanned) {
+ 			fScanFrames++;
+@@ -1678,12 +1743,27 @@ AppleCLCD::present(const uint8_t *rec)
+ 				uint32_t py1 = (uint32_t)MIN(((uint64_t)(dy + h) * fHeight + fLogicalH - 1) / fLogicalH,
+ 				    (uint64_t)fHeight);
+ 				uint32_t k = sweet_fb_dim;
++				/* 0237: the lowest drawn layer is copied, every layer above it goes over what is below */
++				const bool over = drawnMask != 0;
+ 				for (uint32_t Y = py0; Y < py1; Y++) {
+ 					uint32_t ly = (uint32_t)((uint64_t)Y * fLogicalH / fHeight);
+ 					const uint32_t *srow = (const uint32_t *)(src + s->offset +
+ 					    (uint64_t)(sy + (int32_t)ly - dy) * s->bytesPerRow);
+-					uint32_t *drow = (uint32_t *)(fPixels + (uint64_t)Y * fRowBytes);
+-					if (k >= 256) {
++					uint32_t *drow = (uint32_t *)(target + (uint64_t)Y * fRowBytes);
++					if ((Y & 31) == 0) {
++						for (uint32_t X = px0; X < px1; X += 32) {
++							const uint32_t al = srow[sx + (int32_t)fFillX[X] - dx] >> 24;
++							alphaSeen[layer]++;
++							alphaZero[layer] += al == 0;
++							alphaFull[layer] += al == 0xffu;
++						}
++					}
++					if (over) {
++						for (uint32_t X = px0; X < px1; X++) {
++							uint32_t v = srow[sx + (int32_t)fFillX[X] - dx];
++							drow[X] = sweet_fb_over(k >= 256 ? v : sweet_fb_scale(v, k), drow[X]);
++						}
++					} else if (k >= 256) {
+ 						for (uint32_t X = px0; X < px1; X++) {
+ 							drow[X] = srow[sx + (int32_t)fFillX[X] - dx];
+ 						}
+@@ -1771,11 +1851,25 @@ AppleCLCD::present(const uint8_t *rec)
+ 		s->release();
+ 	}
+ #if defined(PANDORA)
++	if (compose && drawnMask != 0) {
++		memcpy((void *)fPixels, fCompose, (size_t)fRowBytes * fHeight);
++	}
++	if (shows && !scanned) {
++		scanPanel();
++	}
+ 	if (layersLen && strncmp(layers, layersLast, sizeof(layers)) != 0 && layersLogged < 300) {
+ 		layersLogged++;
+ 		strlcpy(layersLast, layers, sizeof(layersLast));
+ 		IOLog("SWEET FB: layers mask 0x%x drawn 0x%x gpu %d:%s\n", mask, drawnMask, gpuFrame,
+ 		    layers);
++		if (drawnMask & (drawnMask - 1)) {
++			for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++				if (alphaSeen[l]) {
++					IOLog("SWEET FB: layer %u alpha: %u%% clear, %u%% opaque (%u samples)\n", l,
++					    alphaZero[l] * 100 / alphaSeen[l], alphaFull[l] * 100 / alphaSeen[l], alphaSeen[l]);
++				}
++			}
++		}
+ 	}
+ 	if (dh != NULL) {
+ 		/* 0217: a scanned-out frame is not in the panel memory */
