@@ -1,0 +1,98 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,3 +112,4 @@
+ bsd/dev/pandora_touch.c			standard
++bsd/dev/pandora_dsi_fmt.c		standard
+ bsd/dev/pandora_csfw.c			standard
+ bsd/dev/qcom/QcomSmem.c			standard
+diff --git a/bsd/dev/pandora_dsi_fmt.c b/bsd/dev/pandora_dsi_fmt.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/pandora_dsi_fmt.c
+@@ -0,0 +1,85 @@
++/*
++ * PANDORA (k29 0244): optional DSI0 pixel-format test for the column missing at panel x 610 (on every screen and
++ * on the loader's logo; Android, which sets the path up again, is clean). Android's live DSI0 registers differ
++ * from the ABL's in COMMAND_MODE_MDP_CTRL (0x040: Android 0x00000009, RGB101010 for the 10-bit DSC panel; ABL
++ * 0x06100008, RGB888 plus bits 20, 25, 26) and TRIG_CTRL (0x084: Android also sets bit 13). Boot-args (also from
++ * /chosen pandora-boot-args): pandora_dsi_mdp_ctrl=VALUE writes VALUE to 0x040, pandora_dsi_trig13=1 sets bit 13
++ * of 0x084; both 1 s after boot, logged before and after, and read again 1 s later. Neither given: nothing is
++ * written, the registers are only logged.
++ */
++#if defined(PANDORA)
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <kern/startup.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <mach/clock_types.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define PDF_DSI0_PA     0x09ac0000u
++#define PDF_DSI0_LEN    0x00001000u
++#define PDF_MDP_CTRL    0x040u
++#define PDF_TRIG_CTRL   0x084u
++
++static volatile uint32_t *pdf_dsi0;
++static thread_call_t pdf_call;
++static int pdf_round;
++static uint32_t pdf_want;
++static int pdf_have_want;
++static int pdf_trig13;
++
++static void
++pdf_log(const char *when)
++{
++	printf("PANDORA DSI FMT %s: ctrl %08x mdp-ctrl %08x dcs-ctrl %08x trig %08x stream0 %08x %08x comp %08x\n",
++	    when, pdf_dsi0[0x004 / 4], pdf_dsi0[PDF_MDP_CTRL / 4], pdf_dsi0[0x044 / 4], pdf_dsi0[PDF_TRIG_CTRL / 4],
++	    pdf_dsi0[0x058 / 4], pdf_dsi0[0x05c / 4], pdf_dsi0[0x2a8 / 4]);
++}
++
++static void
++pdf_fire(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	uint64_t deadline;
++	if (pdf_dsi0 == NULL) {
++		pdf_dsi0 = (volatile uint32_t *)ml_io_map(PDF_DSI0_PA, PDF_DSI0_LEN);
++		if (pdf_dsi0 == NULL) {
++			printf("PANDORA DSI FMT: DSI0 not mapped\n");
++			return;
++		}
++	}
++	if (pdf_round++ == 0) {
++		pdf_log("before");
++		if (pdf_have_want) {
++			pdf_dsi0[PDF_MDP_CTRL / 4] = pdf_want;
++		}
++		if (pdf_trig13) {
++			pdf_dsi0[PDF_TRIG_CTRL / 4] = pdf_dsi0[PDF_TRIG_CTRL / 4] | (1u << 13);
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		printf("PANDORA DSI FMT: wrote mdp-ctrl %s %08x, trig bit 13 %s\n", pdf_have_want ? "=" : "unchanged",
++		    pdf_have_want ? pdf_want : 0u, pdf_trig13 ? "set" : "unchanged");
++		pdf_log("after");
++		clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(pdf_call, deadline);
++	} else {
++		pdf_log("+1s");
++	}
++}
++
++static void
++pdf_start(void)
++{
++	uint64_t deadline;
++	pdf_have_want = PE_parse_boot_argn("pandora_dsi_mdp_ctrl", &pdf_want, sizeof(pdf_want)) ? 1 : 0;
++	(void)PE_parse_boot_argn("pandora_dsi_trig13", &pdf_trig13, sizeof(pdf_trig13));
++	pdf_call = thread_call_allocate(pdf_fire, NULL);
++	if (pdf_call == NULL) {
++		return;
++	}
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(pdf_call, deadline);
++}
++STARTUP(LOCKDOWN, STARTUP_RANK_LAST, pdf_start);
++#endif /* PANDORA */
