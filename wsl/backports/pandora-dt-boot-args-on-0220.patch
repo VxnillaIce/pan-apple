@@ -1,0 +1,64 @@
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index c94c0eb..0f0473e 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -187,13 +187,42 @@ gotit:
+ 	return arg_found;
+ }
+ 
++#if defined(PANDORA)
++/*
++ * k18 0242: more boot-args than the 608-byte command line holds. The packager may put a NUL-terminated string of
++ * further boot-args in /chosen "pandora-boot-args"; an argument not on the command line is looked up there. The
++ * command line wins, and before the device tree is up (SecureDTLookupEntry fails) only the command line counts.
++ * The parser only reads its input, so the device tree's copy is used in place.
++ */
++static char *
++pandora_dt_boot_args(void)
++{
++	DTEntry chosen;
++	void const *p = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-boot-args", &p, &size) != kSuccess ||
++	    p == NULL || size < 2 || size > 4096 || ((const char *)p)[size - 1] != '\0') {
++		return NULL;
++	}
++	return __DECONST(char *, p);
++}
++#endif
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	boolean_t found = PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++#if defined(PANDORA)
++	char *more;
++	if (!found && (more = pandora_dt_boot_args()) != NULL) {
++		found = PE_parse_boot_argn_internal(more, arg_string, arg_ptr, max_len, FALSE);
++	}
++#endif
++	return found;
+ }
+ 
+ boolean_t
+@@ -202,7 +231,14 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	boolean_t found = PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++#if defined(PANDORA)
++	char *more;
++	if (!found && (more = pandora_dt_boot_args()) != NULL) {
++		found = PE_parse_boot_argn_internal(more, arg_string, arg_ptr, strlen, TRUE);
++	}
++#endif
++	return found;
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
