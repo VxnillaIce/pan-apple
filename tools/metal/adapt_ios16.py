@@ -1469,3 +1469,39 @@ edit('NativeBridgeMetalFrontend.mm',
  return nil;
 }""")
 print('logged texture layout requests and their callers')
+
+# ---- data-a-live: the device's currentAllocatedSize (2026-12-05, SINK-2) ------------------------------------------
+# The Astronomy poster (AegirPoster) asks its MTLDevice for currentAllocatedSize; the pinned NativeMetal answers it
+# only for heaps, so the call raised "unrecognized selector" and the poster aborted (12 times a boot, SINK-2).
+# m2v 0016 adds Device::allocated_bytes, the driver's own count (VK_EXT_memory_budget heapUsage summed); 0 only
+# where the physical device does not offer that extension (logged once), never a made-up figure.
+edit('bridge/NativeMetalObjects.h',
+     """uint64_t nmb_device_max_buffer_length(const NmbDevice *);
+""",
+     """uint64_t nmb_device_max_buffer_length(const NmbDevice *);
+uint64_t nmb_device_current_allocated_size(const NmbDevice *);
+""")
+edit('bridge/NativeMetalObjects.rs',
+     """#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_max_buffer_length(device: *const NmbDevice) -> u64 {""",
+     """#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_current_allocated_size(device: *const NmbDevice) -> u64 {
+    guard(0, || {
+        let bytes = get(device)?.0.allocated_bytes();
+        if bytes.is_none() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("pandora-metal: currentAllocatedSize unknown (no VK_EXT_memory_budget); 0"));
+        }
+        Ok(bytes.unwrap_or(0))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_max_buffer_length(device: *const NmbDevice) -> u64 {""")
+edit('NativeBridgeMetalFrontend.mm',
+     """- (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
+""",
+     """- (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
+- (NSUInteger)currentAllocatedSize {return nmb_device_current_allocated_size(gDevice);}
+""")
+print('device currentAllocatedSize from the driver')

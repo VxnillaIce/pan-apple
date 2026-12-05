@@ -1,0 +1,57 @@
+diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+index a4a01aa..b5a4dda 100644
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -158,6 +158,9 @@ pub(super) struct DeviceShared {
+     /// The instance outlives the device.
+     pub(super) instance: Arc<InstanceShared>,
+     pub(super) physical: vk::PhysicalDevice,
++    /// data-a-live: whether the physical device offers `VK_EXT_memory_budget`, asked once
++    /// ([`Device::allocated_bytes`]).
++    memory_budget_offered: OnceLock<bool>,
+     /// The device's functions: through [`DeviceShared::vk`] only.
+     functions: Functions,
+     /// The primary queue family: its first queue's, where internal submissions go.
+@@ -633,6 +636,34 @@ impl Device {
+         &self.0.compile
+     }
+ 
++    /// data-a-live: `currentAllocatedSize`: the device memory this process holds, as the driver
++    /// counts it (`VkPhysicalDeviceMemoryBudgetPropertiesEXT::heapUsage`, summed over the heaps).
++    /// `None` when the physical device does not offer `VK_EXT_memory_budget`; the answer is never
++    /// made up.
++    pub fn allocated_bytes(&self) -> Option<u64> {
++        let instance = &self.0.instance.raw;
++        let physical = self.0.physical;
++        let offered = *self.0.memory_budget_offered.get_or_init(|| {
++            unsafe { instance.enumerate_device_extension_properties(physical) }
++                .map(|listed| {
++                    listed.iter().any(|e| {
++                        e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)
++                    })
++                })
++                .unwrap_or(false)
++        });
++        if !offered {
++            return None;
++        }
++        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
++        let heaps = {
++            let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
++            unsafe { instance.get_physical_device_memory_properties2(physical, &mut properties) };
++            properties.memory_properties.memory_heap_count as usize
++        };
++        Some(budget.heap_usage[..heaps.min(vk::MAX_MEMORY_HEAPS)].iter().sum())
++    }
++
+     /// What the Vulkan device enabled, in the compile layer's vocabulary. No Metal counterpart.
+     pub fn enabled(&self) -> &EnableSet {
+         &self.0.enabled
+@@ -1214,6 +1245,7 @@ impl Device {
+         let shared = Arc::new(DeviceShared {
+             instance,
+             physical,
++            memory_budget_offered: OnceLock::new(),
+             functions,
+             queue_family,
+             round_robin: queues.len() - present_queues,
