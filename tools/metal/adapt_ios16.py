@@ -1505,3 +1505,63 @@ edit('NativeBridgeMetalFrontend.mm',
 - (NSUInteger)currentAllocatedSize {return nmb_device_current_allocated_size(gDevice);}
 """)
 print('device currentAllocatedSize from the driver')
+
+# ---- data-a-live: the device's texture limits from the driver (2026-12-05, GPU-1) ----------------------------------
+# Metal keeps a device's limits in the base class's table (-[_MTLDevice limits], self + 8) and code reads it directly:
+# PhotosUICore's PXGMetalTextureConverter sizes its first texture by limits->maxTextureWidth2D/Height2D (+0x84, +0x88),
+# and with the table left at 0 (initLimits is empty here) it asked for a 0 x 0 bitmap and Photos aborted on
+# "!PXPixelSizeAreaIsZero(roundedSize)" in PXGCreateContext, nine times a boot once Photos had a GPU (GPU-1). The
+# table's texture sides are filled with what the device measured: Vulkan's maxImageDimension1D/2D/3D/Cube and
+# maxImageArrayLayers, each held to the largest side Metal makes (16384; 2048 for 3D and layers), the same bound the
+# runtime puts on its own textures. Offsets from -[_MTLDevice maxTextureWidth1D] (+0x80), maxTextureWidth2D (+0x84),
+# maxTextureHeight2D (+0x88), maxTextureWidth3D (+0x8c), maxTextureDimensionCube (+0x98) and maxTextureLayers (+0x9c)
+# in the iOS 16.7.16 Metal. Nothing else in the table is written.
+edit('bridge/NativeMetalObjects.h',
+     """uint64_t nmb_device_current_allocated_size(const NmbDevice *);
+""",
+     """uint64_t nmb_device_current_allocated_size(const NmbDevice *);
+bool nmb_device_texture_sides(const NmbDevice *, uint32_t out[5]);
+""")
+edit('bridge/NativeMetalObjects.rs',
+     """#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_current_allocated_size(device: *const NmbDevice) -> u64 {""",
+     """/// The device's texture sides as Metal's limits table holds them: 1D width, 2D side, 3D side, cube side, array
+/// layers. Vulkan's image limits, each held to the largest side Metal makes a texture with (16384; 2048 for 3D and
+/// for array layers).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_texture_sides(device: *const NmbDevice, out: *mut u32) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("no output".to_string());
+        }
+        let l = get(device)?.0.compile_device().profile().limits();
+        let sides = [
+            l.max_image_dimension_1d.min(16384),
+            l.max_image_dimension_2d.min(16384),
+            l.max_image_dimension_3d.min(2048),
+            l.max_image_dimension_cube.min(16384),
+            l.max_image_array_layers.min(2048),
+        ];
+        unsafe { std::ptr::copy_nonoverlapping(sides.as_ptr(), out, sides.len()) };
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_current_allocated_size(device: *const NmbDevice) -> u64 {""")
+edit('NativeBridgeMetalFrontend.mm',
+     """ objc_registerClassPair(cls);
+ gDeviceObject=[cls new];
+ return gDeviceObject;""",
+     """ objc_registerClassPair(cls);
+ gDeviceObject=[cls new];
+ // data-a-live: the texture sides of the base class's limits table (see tools/metal/adapt_ios16.py, GPU-1).
+ {uint32_t sides[5]={};
+  char *table=((char *(*)(id,SEL))objc_msgSend)(gDeviceObject,sel_registerName("limits"));
+  if(table && nmb_device_texture_sides(gDevice,sides)) {
+   uint32_t *word=(uint32_t *)table;
+   word[0x80/4]=sides[0];word[0x84/4]=sides[1];word[0x88/4]=sides[1];word[0x8c/4]=sides[2];word[0x98/4]=sides[3];word[0x9c/4]=sides[4];
+   NSLog(@"pandora-metal: texture limits 1D %u, 2D %u, 3D %u, cube %u, layers %u",sides[0],sides[1],sides[2],sides[3],sides[4]);
+  } else NBLOG(@"native-metal: texture limits unknown: %@",lastError());}
+ return gDeviceObject;""")
+print('device texture limits from the driver')
