@@ -1,0 +1,26 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 983203c..0e35f12 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -783,7 +783,20 @@ AppleCLCD::start(IOService *provider)
+ #endif
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * 0236: a dictionary, as MediaToolbox reads it: FigGetAlignmentForIOSurfaceOutputToDisplayService looks the key up
++	 * on the display service and takes {PlaneBaseAlignmentLinear: bytes} out of it. As a bare number, video playback
++	 * (Fitness, AVPlayer render pipelines) raised "-[__NSCFNumber objectForKey:]: unrecognized selector" and
++	 * mediaserverd aborted. The value stays 64.
++	 */
++	if (OSDictionary *align = OSDictionary::withCapacity(1)) {
++		if (OSNumber *linear = OSNumber::withNumber(64ULL, 32)) {
++			align->setObject("PlaneBaseAlignmentLinear", linear);
++			linear->release();
++		}
++		setProperty("DisplayPipePlaneBaseAlignment", align);
++		align->release();
++	}
+ #if defined(PANDORA)
+ 	/*
+ 	 * 0220: the panel's refresh for CoreAnimation: "IOMFBDisplayRefresh" {displayMinRefreshInterval: seconds as 32.32
