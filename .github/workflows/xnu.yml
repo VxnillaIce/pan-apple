@@ -267,6 +267,8 @@ jobs:
           cp wsl/backports/pandora-audio-device-on-0220.patch dxb/patches/0238-pandora-audio-device.patch
           # The installer's "> FROM TO" rename (main line 0286), to put VirtualAudio.plugin back.
           cp wsl/backports/pandora-installer-rename-on-0220.patch dxb/patches/0239-pandora-installer-rename.patch
+          # The main line's speaker chain (0226-0273, 0275-0280, 0295, 0296, 0298, 0299, 0305, 0306: ADSP over GLINK/GPR, CS35L43 amps, speaker graph, iOS output live), on by default (pandora_adsp=2 pandora_spk=3 pandora_amp=3 pandora_spk_live=1; =0 turns each off), firmware partition modem_a read only; without 0274, the battery path (pandora_battery) and the earpiece/mic patches.
+          cp wsl/backports/pandora-speaker-on-0220.patch dxb/patches/0240-pandora-speaker.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -336,7 +338,7 @@ jobs:
               raise SystemExit("No built kernels to verify")
           for kernel in kernels:
               binary = kernel.read_bytes()
-              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
+              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"PANDORA ADSP: no boot-arg pandora_slot: slot a assumed", b"PANDORA AMP: calibration file %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
                   if marker not in binary:
                       raise SystemExit(f"{kernel}: diagnostic compiled out: {marker!r}")
           PY
