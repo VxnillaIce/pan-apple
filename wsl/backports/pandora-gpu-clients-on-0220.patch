@@ -1,0 +1,80 @@
+diff --git a/bsd/dev/pandora_gpu.c b/bsd/dev/pandora_gpu.c
+index 6a84282..d7f5e6b 100644
+--- a/bsd/dev/pandora_gpu.c
++++ b/bsd/dev/pandora_gpu.c
+@@ -545,6 +545,8 @@ gpu_level3(void)
+ #define GMU_SLOT          2u
+ #define GMU_TABLE_PAGES   64u
+ #define GPU_TABLE_PAGES   1024u     /* 4 MiB: the level-9 tables plus room for ~2 GiB of later 4K maps */
++#define GPU_TABLE_PAGES_MANY 2048u  /* 8 MiB, with pandora_gpu_clients above 4 (0235, as the main line's 0332) */
++static unsigned gpu_clients_wanted(void);
+ #define GPU_INPUT_BITS    36u       /* 0219: the GPU context's addresses; room for the clients' 4 GiB windows */
+ 
+ struct gmu_buf {
+@@ -1438,7 +1440,7 @@ gpu_level9(void)
+ 	    w[0], w[1], w[2], w[3]);
+ 	kfree_data(sqe, (vm_size_t)len);
+ 	return smmu_ctx_up("GPU", &gpu_smmu, gpu_bufs, GPU_NBUFS, GPU_BANK, GPU_ASID, GPU_SLOT, GPU_SID,
+-	    GPU_TABLE_PAGES, GPU_INPUT_BITS);
++	    gpu_clients_wanted() > 4 ? GPU_TABLE_PAGES_MANY : GPU_TABLE_PAGES, GPU_INPUT_BITS);
+ }
+ 
+ /* ---- level 10: the CP ------------------------------------------------------------------- */
+@@ -2195,7 +2197,7 @@ LCK_GRP_DECLARE(gpu_lck_grp, "pandora_gpu");
+ LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
+ 
+ #define GPU_MAX_BOS       16384u
+-#define GPU_MAX_CLIENTS   4u
++#define GPU_MAX_CLIENTS   15u       /* 0235: the 4 GiB windows at 4..64 GiB of the 36-bit space; in use: pandora_gpu_clients */
+ #define GPU_MAX_IBS       128u      /* NativeAdrenoAbiMaxBuffers (tools/turnip/abi_128.py, 0194) */
+ struct gpu_bo {
+ 	bool used;
+@@ -2249,6 +2251,25 @@ static const uint64_t gpu_window32[GPU_MAX_CLIENTS][2] = {
+ 	{ 0x6aaa9000ull, 0xaaa9000ull }, { 0x75552000ull, 0xaaa9000ull },
+ };
+ 
++/*
++ * 0235 (k18 line; the main line's 0332 as a boot-arg): pandora_gpu_clients=N opens up to N client windows (5..15),
++ * default 4 as before. With 4, backboardd, SpringBoard, PosterBoard and the first poster extension take every window,
++ * and every later GPU process is refused ("open refused (GPU not up or no free window)"): the live Astronomy
++ * poster's renderers (Vulkan -3, CAMetalLayer device nil, then libMTLHud's Overlay::Init crash) and Fitness.
++ * Above 4 the GPU context gets 2048 table pages instead of 1024. The 32-bit layout stays at 4 (gpu_window32).
++ */
++static unsigned
++gpu_clients_wanted(void)
++{
++	static int wanted = -1;
++	if (wanted < 0) {
++		int n = 4;
++		(void)PE_parse_boot_argn("pandora_gpu_clients", &n, sizeof(n));
++		wanted = n < 4 ? 4 : (n > (int)GPU_MAX_CLIENTS ? (int)GPU_MAX_CLIENTS : n);
++	}
++	return (unsigned)wanted;
++}
++
+ static void
+ gpu_window_of(unsigned client, uint64_t *start, uint64_t *size)
+ {
+@@ -2452,8 +2473,9 @@ int
+ pandora_gpu_open(void)
+ {
+ 	int c = -1;
++	const unsigned clients = gpu_smmu.tcfg.input_bits >= 36 ? gpu_clients_wanted() : 4;
+ 	lck_mtx_lock(&gpu_lock);
+-	for (unsigned i = 0; gpu_ready && i < GPU_MAX_CLIENTS && c < 0; i++) {
++	for (unsigned i = 0; gpu_ready && i < clients && c < 0; i++) {
+ 		if (!gpu_clients[i].used) {
+ 			gpu_clients[i].used = true;
+ 			gpu_clients[i].reset = true;
+@@ -2468,6 +2490,11 @@ pandora_gpu_open(void)
+ 	if (c >= 0) {
+ 		printf("PANDORA GPU: client %d (%s) window %#llx+%#llx\n", c, gpu_clients[c].name, gpu_clients[c].va_start,
+ 		    gpu_clients[c].va_size);
++	} else if (gpu_ready) {
++		char name[24];
++		proc_selfname(name, sizeof(name));
++		printf("PANDORA GPU: %s refused, all %u client windows taken
++", name, clients);
+ 	}
+ 	return c;
+ }
