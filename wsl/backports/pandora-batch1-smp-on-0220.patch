@@ -1,0 +1,4227 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7e607b8..34b8f69 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,8 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/fuxi_touch.c			standard
+ bsd/dev/pandora_touch.c			standard
++bsd/dev/pandora_autoswipe.c		standard
++bsd/dev/pandora_gpi.c			standard
+ bsd/dev/pandora_csfw.c			standard
+ bsd/dev/qcom/QcomSmem.c			standard
+ bsd/dev/qcom/QcomSmp2p.c		standard
+diff --git a/bsd/dev/fuxi_keys.c b/bsd/dev/fuxi_keys.c
+index 32b4fb7..509d9be 100644
+--- a/bsd/dev/fuxi_keys.c
++++ b/bsd/dev/fuxi_keys.c
+@@ -27,6 +27,9 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern void sweet_hid_key(int key, int down);
++#if defined(PANDORA)
++extern void pandora_shot_request(void);         /* bsd/dev/pandora_files.c (0308) */
++#endif
+ extern void fuxi_perf_input(void);
+ void fuxi_keys_init(void);
+ 
+@@ -415,6 +418,9 @@ fk_thread(void *arg, wait_result_t result)
+ 	static const char *names[3] = {"power", "volume-up", "volume-down"};
+ 	int state[3] = {0, 0, 0}, last[3] = {0, 0, 0};
+ 	unsigned errors = 0;
++#if defined(PANDORA)
++	bool shot_chord = false;
++#endif
+ 	(void)arg;
+ 	(void)result;
+ #if defined(PANDORA)
+@@ -466,6 +472,17 @@ fk_thread(void *arg, wait_result_t result)
+ 				last[k] = now[k];
+ 			}
+ 		}
++#if defined(PANDORA)
++		/* 0308: two keys held together: one screen shot (0309: any two; power + volume up is the iPhone's, power +
++		 * volume down Android's). The keys still go to iOS. */
++		const bool chord = state[0] + state[1] + state[2] >= 2;
++		if (chord && !shot_chord) {
++			printf("PANDORA KEYS: %s%s%s: screen shot\n", state[0] ? "power " : "", state[1] ? "volume-up " : "",
++			    state[2] ? "volume-down" : "");
++			pandora_shot_request();
++		}
++		shot_chord = chord;
++#endif
+ 		fk_sleep(20);
+ 	}
+ out:
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+index 7ff6261..f52fdcb 100644
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -1860,11 +1860,13 @@ spk_graph_begin(void)
+ 	spk_put32(d, 1);                       /* SPR_SESSION_TIME_SKIP_RESET_GAPLESS_SWITCH */
+ 	spk_add_oob("SPR session time reset", APM_CMD_SET_CFG, b, spk_param(b, 0x4163, 0x08001B07u, d, 4), false);
+ 	{
+-		/* 0276: the stream's volume control (0x401f, MODULE_ID_VOL_CTRL) has no calibration in the ACDB; PAL sets
+-		 * the stream volume itself at stream start, and Linux q6apm sets VOL_CTRL_DEFAULT_GAIN 0x2000 (Q13, unity).
+-		 * spk17b: the tone went in (buffers consumed) but the amps read AUDIO_IN_MAX 0. Unity gain and unmute
+-		 * (PARAM_ID_VOL_CTRL_MASTER_GAIN 0x08001035 {u16 gain, u16 0}, _MUTE 0x08001036 {u32 0}) there, and unmute
+-		 * on the device volume control (0x437e, calibrated to 0x2000). */
++		/* 0276: unity gain and unmute on the stream's volume control (0x401f, MODULE_ID_VOL_CTRL;
++		 * PARAM_ID_VOL_CTRL_MASTER_GAIN 0x08001035 {u16 gain Q13, u16 0}, _MUTE 0x08001036 {u32 0}) and unmute on
++		 * the device volume control (0x437e, calibrated to 0x2000), as Linux q6apm's VOL_CTRL_DEFAULT_GAIN.
++		 * spk17b: the tone went in (buffers consumed) but the amps read AUDIO_IN_MAX 0. 0x401f's calibration is
++		 * the ACDB's Volume table (spkgraph.bin): Level_15, which the graph had until aud25, mutes it and gives
++		 * its channels 0x00170894 (Q28, -45 dB) in 0x08001038, which this does not touch; Level_0 has no mute
++		 * and 0x10000000 (0 dB) there. */
+ 		uint8_t v[96], g[4] = {0x00, 0x20, 0, 0}, m[4] = {0, 0, 0, 0};
+ 		uint32_t vl = spk_param(v, 0x401f, 0x08001035u, g, 4);
+ 		vl += spk_param(v + vl, 0x401f, 0x08001036u, m, 4);
+@@ -2173,10 +2175,10 @@ spk_step(void)
+  * notification {header, number, 256 bytes}. bat2 asked with the classic 24-byte opcode 0x30 reads:
+  * each came back as a 280-byte answer the old code did not take. The properties are the 4-byte ones
+  * mca_qcom_subpmic_proxy reads. The percentage is not among them: Android reads the bq27z561 gauge on
+- * the shared I2C bus (DT i2c@a94000) itself. Until the units are settled against Android's readings
+- * and the gauge is read, the values are only logged, not handed to the battery service: a pass after
+- * the channel comes up, then every 20 s and after each notification. Only reads go out; charging
+- * stays the SOCCP's.
++ * the shared I2C bus (DT i2c@a94000) itself, and so do we (pandora_amp.c). Until the units are
++ * settled against Android's readings, only bus_volt goes to the battery service (charger connected);
++ * the rest are logged: a pass after the channel comes up, then every 20 s and after each notification.
++ * Only reads go out; charging stays the SOCCP's.
+  */
+ #define BM_OWNER         0x800au
+ #define BM_TYPE_REQUEST  1u
+@@ -2212,6 +2214,7 @@ static struct {
+ 	bool reading;                          /* a pass is under way */
+ 	uint64_t answer_by, refresh_at, open_by;
+ 	int32_t value[BM_PROPS];
++	bool ok[BM_PROPS];                     /* value answered without error in this pass */
+ 	uint32_t passes, answers, timeouts, notes, others;
+ 	char line[640];
+ } bm;
+@@ -2219,6 +2222,43 @@ static struct {
+ LCK_GRP_DECLARE(ad_batt_grp, "pandora_battery");
+ LCK_MTX_DECLARE(ad_batt_lock, &ad_batt_grp);
+ static struct pandora_battery ad_batt;   /* what pandora_battery_get hands out (nothing valid yet) */
++#define BM_BUS_VOLT      0x20002u        /* bus_volt, µV (spk1: about 5 000 000 on the PC's USB) */
++#define AD_ONLINE_FRESH_MS 60000u
++#define AD_BUS_ON_UV     4000000         /* spk6: unplugged 26 000-38 000, plugged 4 708 000-5 013 000 */
++#define AD_NOTE_FIRST_MS 5000u           /* a pass's bus_volt does not overrule a notification this young */
++#define BM_NOTE_ONLINE   0u              /* notification 0: USB online in payload word 0 (battui2 §1.2) */
++static int ad_online = -1;               /* charger plugged 1, not 0, -1 unknown */
++static uint64_t ad_online_at, ad_note_at;   /* when ad_online was set; when a notification set it */
++
++/*
++ * The charger plugged or not: from the SOCCP's notification 0 (Android's usb/online: qcom_subpmic_notify_cb
++ * id 0 -> qcom_subpmic_update_usb_online, battui2 §1.2-1.4) or, between notifications, a pass's bus_volt.
++ * A change tells the battery service at once and has the gauge read again for the new current.
++ */
++static void
++ad_set_online(int online, bool note, const char *why)
++{
++	const uint64_t now = mach_absolute_time();
++	lck_mtx_lock(&ad_batt_lock);
++	if (!note && ad_note_at && ad_ms(ad_note_at) < AD_NOTE_FIRST_MS) {
++		lck_mtx_unlock(&ad_batt_lock);
++		return;
++	}
++	const int was = ad_online;
++	ad_online = online;
++	ad_online_at = now;
++	if (note) {
++		ad_note_at = now;
++	}
++	lck_mtx_unlock(&ad_batt_lock);
++	if (was != online) {
++		printf("PANDORA SOCCP: charger %s (%s)\n", online ? "plugged" : "unplugged", why);
++		if (was >= 0) {
++			pandora_battery_changed();
++			pandora_gauge_kick();
++		}
++	}
++}
+ 
+ static void
+ bm_state(void *ctx, QcomGlinkChannel *ch, int up)
+@@ -2296,6 +2336,9 @@ bm_handle(const uint8_t *m, uint32_t len)
+ 			printf("PANDORA SOCCP: notification opcode %#x number %#x first word %#x (%u bytes)\n", op, bm_le32(m + 12),
+ 			    len >= 20 ? bm_le32(m + 16) : 0, len);
+ 		}
++		if (bm_le32(m + 12) == BM_NOTE_ONLINE && len >= 20) {
++			ad_set_online(bm_le32(m + 16) != 0, true, "notification");
++		}
+ 		bm.refresh_at = mach_absolute_time();  /* something changed: read again now */
+ 		return;
+ 	}
+@@ -2313,6 +2356,7 @@ bm_handle(const uint8_t *m, uint32_t len)
+ 	char one[48];
+ 	bm.answers++;
+ 	bm.value[bm.step] = value;
++	bm.ok[bm.step] = result == 0;
+ 	if (result) {
+ 		snprintf(one, sizeof(one), " %s=err%#x", bm_props[bm.step].name, result);
+ 	} else {
+@@ -2359,6 +2403,7 @@ bm_step(void)
+ 	if (bm.answer_by && now >= bm.answer_by) {
+ 		char one[40];
+ 		bm.timeouts++;
++		bm.ok[bm.step] = false;
+ 		snprintf(one, sizeof(one), " %s=?", bm_props[bm.step].name);
+ 		strlcat(bm.line, one, sizeof(bm.line));
+ 		bm.pending = bm.inflight = false;
+@@ -2370,6 +2415,13 @@ bm_step(void)
+ 		bm.passes++;
+ 		printf("PANDORA SOCCP: MCA pass %u at %llu ms:%s (answers %u, timeouts %u)\n", bm.passes, ad_ms(ed_soccp.t0),
+ 		    bm.line, bm.answers, bm.timeouts);
++		for (unsigned i = 0; i < BM_PROPS; i++) {
++			if (bm_props[i].prop == BM_BUS_VOLT && bm.ok[i]) {
++				char why[32];
++				snprintf(why, sizeof(why), "bus %d uV", bm.value[i]);
++				ad_set_online(bm.value[i] > AD_BUS_ON_UV, false, why);
++			}
++		}
+ 		clock_interval_to_deadline(BM_REFRESH_MS, NSEC_PER_MSEC, &bm.refresh_at);
+ 	}
+ 	if (!bm.reading && bm.refresh_at && now >= bm.refresh_at) {
+@@ -2383,16 +2435,72 @@ bm_step(void)
+ 	}
+ }
+ 
+-/* For iokit/Kernel/arm/SweetBattery.cpp: the latest readings; false when there are none to use. */
++/*
++ * For iokit/Kernel/arm/SweetBattery.cpp: the latest readings; false when there are none to use.
++ * The battery itself is the bq27z561 gauge's (bsd/dev/pandora_amp.c, pandora_gauge=3): voltage,
++ * current (positive while charging), temperature, the mAh figures and cycles; the percentage as
++ * ad_display_percent. Android's battery psy (mca_business_battery batt_psy_get_prop, battui RESULT
++ * §3.1, §5): not online is discharging; online with the percentage at 100 and charging done
++ * (BatteryStatus FC, bit 5) is full; otherwise charging. Temperature is 0x06 in 0.1 K less 2730.
++ * Online is ad_set_online's (the SOCCP's, pandora_battery=1) while it is under a minute old, without
++ * it charge current.
++ */
++#define AD_SOC_PROPORTION_C 97           /* DT soc-proportion-c = <0x61>, pandora-live.dts 41344 */
++
++/*
++ * The percentage Android shows (mca_strategy_fg_comp fg_ui_soc_smooth, the path at 0x916c that
++ * non-EU models take charging or not: the EU switch [+0xad8] is set by event 0x3a, "is_eu_model";
++ * battui2 §3.3-3.5): remaining over full charge in 0.01 %, 97 % of it stretched to 100 %. Android
++ * computes it every 5 s (fg_update_status) and then moves what it shows towards it a point at a time;
++ * that step timing is not taken over yet.
++ */
++static int
++ad_display_percent(const struct pandora_gauge *g)
++{
++	if (g->full_mah <= 0 || g->remaining_mah < 0) {
++		return g->soc < 0 ? 0 : g->soc > 100 ? 100 : g->soc;
++	}
++	const int64_t r = 10000LL * g->remaining_mah / g->full_mah;
++	if (r <= 0) {
++		return 0;
++	}
++	if (r > AD_SOC_PROPORTION_C * 100) {
++		return 100;
++	}
++	int64_t s = 10000LL * (r + 100) / (AD_SOC_PROPORTION_C * 100 + 100);
++	return (int)(s > 10000 ? 100 : s / 100);
++}
++
+ bool
+ pandora_battery_get(struct pandora_battery *b, size_t size)
+ {
+ 	if (size != sizeof(*b)) {
+ 		return false;
+ 	}
++	struct pandora_gauge g;
++	const bool gauge = pandora_gauge_get(&g, sizeof(g));
+ 	lck_mtx_lock(&ad_batt_lock);
+ 	*b = ad_batt;
++	const int online = ad_online;
++	const uint64_t online_at = ad_online_at;
+ 	lck_mtx_unlock(&ad_batt_lock);
++	if (gauge) {
++		b->valid = b->present = 1;
++		b->percent = ad_display_percent(&g);
++		b->voltage_mv = g.voltage_mv;
++		b->current_ma = g.current_ma;
++		b->temperature = (g.temperature_dk - 2730) * 10;
++		b->temperature_ok = g.temperature_dk > 2330 && g.temperature_dk < 3730;   /* -40 to 100 degrees */
++		b->raw_mah = g.remaining_mah;
++		b->full_mah = g.full_mah;
++		b->design_mah = g.design_mah;
++		b->cycles = g.cycles;
++		const bool known = online >= 0 && online_at && ad_ms(online_at) < AD_ONLINE_FRESH_MS;
++		b->external = known ? online : g.current_ma > 0;
++		b->fully_charged = b->external && b->percent == 100 && (g.status & 0x20) != 0;
++		b->charging = b->external && !b->fully_charged;
++		b->time_to_full_min = b->time_to_empty_min = -1;
++	}
+ 	return b->valid != 0;
+ }
+ 
+diff --git a/bsd/dev/pandora_amp.c b/bsd/dev/pandora_amp.c
+index 39a399d..e428270 100644
+--- a/bsd/dev/pandora_amp.c
++++ b/bsd/dev/pandora_amp.c
+@@ -23,6 +23,9 @@
+  * Boot-arg pandora_amp=1 turns it on (default off).
+  * pandora_gauge=1 looks at the fuel gauge's bus (wrapper 1 SE5, 0xa94000) without using it: who
+  * has its clocks on, its pins, the SE's firmware, mode and state over 200 ms. Nothing is sent.
++ * pandora_gauge=2 then reads the bq27z561 gauge (0x55) over GPI DMA (pandora_gpi.c), as Android's
++ * i2c-5 does: the SE is GSI-only (spk2). A free GPII of the DT's qcom,gpii-mask is used and closed after.
++ * pandora_gauge=3 keeps reading it every 5 s for the battery service (pandora_gauge_get).
+  */
+ #if defined(PANDORA)
+ #include <sys/param.h>
+@@ -36,7 +39,10 @@
+ #include <vm/vm_kern.h>
+ #include <vm/pmap.h>
+ #include <kern/kalloc.h>
++#include <kern/locks.h>
++#include "pandora_battery.h"
+ #include "pandora_csfw.h"
++#include "pandora_gpi.h"
+ 
+ extern kern_return_t thread_terminate(thread_t);
+ extern int pandora_fw_read(uint64_t off, void *dst, uint64_t len);
+@@ -91,6 +97,11 @@ void pandora_amp_init(void);
+ #define PG_SE_PA     0x00a94000u
+ #define PG_VOTE      0x52008u
+ #define PG_VOTE_BITS ((0xfu << 18) | (1u << 27))   /* wrapper 1 core (18, 19), m_axi (20), s_ahb (21); SE5 (27) */
++/* qcom,gpi-dma@a00000: 12 GPIIs, qcom,gpii-mask 0x1f, qcom,gpi-ee-offset 0x10000; the bus's dmas: SE 5, protocol 3 */
++#define PG_GPI_PA    0x00a00000u
++#define PG_GPI_LEN   0x60000u
++#define PG_GPI_EE    0x10000u
++#define PG_GPII_MASK 0x1fu
+ 
+ static vm_offset_t pa_gcc, pa_se, pa_tlmm;
+ static int pa_chan;
+@@ -1361,6 +1372,158 @@ out:
+ 	}
+ }
+ 
++/*
++ * bq27z561 standard commands (bq27z561.ko's table at .rodata+0x4d8, battcheck VERIFY.md), each a
++ * 2-byte little-endian read after writing the command byte. SCL timing and GPII as Android's i2c-5
++ * uses them (gpicheck's live log: config TRE 0x0316050b / 2, transfers on GPII1); the other GPIIs of
++ * the mask only if that one is busy. A complete read becomes the reading pandora_gauge_get hands out.
++ */
++LCK_GRP_DECLARE(pg_grp, "pandora_gauge");
++LCK_MTX_DECLARE(pg_lock, &pg_grp);
++static struct pandora_gauge pg_last;
++static PandoraGpi pg_gpi;
++
++static int
++pa_gauge_read(bool log)
++{
++	static const struct {
++		uint8_t cmd;
++		const char *what;
++	} q[] = {{0x08, "voltage mV"}, {0x0c, "current mA (+ charging)"}, {0x06, "temperature 0.1 K"},
++	         {0x2c, "state of charge %"}, {0x10, "remaining mAh"}, {0x12, "full charge mAh"},
++	         {0x3c, "design mAh"}, {0x2a, "cycles"}, {0x2e, "health %"}, {0x0a, "flags"}};
++	const PgpiI2cClock clk = {2, 5, 11, 22};
++	static const uint32_t order[] = {1, 0, 2, 3, 4};
++	PandoraGpi *g = &pg_gpi;
++	g->quiet = !log;
++	int e = EBUSY;
++	for (uint32_t i = 0; i < sizeof(order) / sizeof(order[0]) && e == EBUSY; i++) {
++		if (PG_GPII_MASK & (1u << order[i])) {
++			e = pandora_gpi_open(g, PG_GPI_PA, PG_GPI_LEN, PG_GPI_EE, order[i], 5, 3);
++		}
++	}
++	if (log || e) {
++		printf("PANDORA GAUGE: GPI open %d; clock div %u high %u low %u cycle %u\n", e, clk.clk_div, clk.t_high,
++		    clk.t_low, clk.t_cycle);
++	}
++	uint16_t v[sizeof(q) / sizeof(q[0])];
++	for (unsigned i = 0; i < sizeof(q) / sizeof(q[0]) && !e; i++) {
++		uint8_t b[2] = {0, 0};
++		e = pandora_gpi_i2c(g, &clk, 0x55, &q[i].cmd, 1, b, 2);
++		v[i] = (uint16_t)(b[0] | b[1] << 8);
++		if (log || e) {
++			printf("PANDORA GAUGE: %#04x %-24s %u (%#06x) err %d\n", q[i].cmd, q[i].what, v[i], v[i], e);
++		}
++	}
++	pandora_gpi_close(g);
++	if (!e) {
++		const struct pandora_gauge r = {.valid = 1, .voltage_mv = v[0], .current_ma = (int16_t)v[1],
++		    .temperature_dk = v[2], .soc = v[3], .remaining_mah = v[4], .full_mah = v[5], .design_mah = v[6],
++		    .cycles = v[7], .health = v[8], .status = v[9], .at = mach_absolute_time()};
++		lck_mtx_lock(&pg_lock);
++		pg_last = r;
++		lck_mtx_unlock(&pg_lock);
++	}
++	return e;
++}
++
++bool
++pandora_gauge_get(struct pandora_gauge *g, size_t size)
++{
++	if (size != sizeof(*g)) {
++		return false;
++	}
++	lck_mtx_lock(&pg_lock);
++	*g = pg_last;
++	lck_mtx_unlock(&pg_lock);
++	return g->valid != 0;
++}
++
++/* The bus's clocks on (our votes added to what *BEFORE gets); false when one stays off. */
++static bool
++pg_vote(uint32_t *before)
++{
++	static const uint32_t br[5] = {0x2315c, 0x23148, 0x23140, 0x23144, 0x18508};
++	*before = pa_rd(pa_gcc, PG_VOTE);
++	pa_wr(pa_gcc, PG_VOTE, *before | PG_VOTE_BITS);
++	for (unsigned i = 0; i < 5; i++) {
++		for (unsigned t = 0; t < 10000 && !pa_on(br[i]); t++) {
++			delay(1);
++		}
++		if (!pa_on(br[i])) {
++			printf("PANDORA GAUGE: clock %#x stays off (%#x); SE not read\n", br[i], pa_rd(pa_gcc, br[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++/* Our votes taken back, the ones that were there before kept. */
++static void
++pg_unvote(uint32_t before)
++{
++	pa_wr(pa_gcc, PG_VOTE, pa_rd(pa_gcc, PG_VOTE) & ~(PG_VOTE_BITS & ~before));
++}
++
++/*
++ * pandora_gauge=3: after the first read at boot, the gauge again every PG_PERIOD_MS, as often as
++ * Android's fg_update_status recomputes the percentage (battui2 §2.2b: 5.08-5.14 s apart in dmesg),
++ * the clocks voted only for the read; at once when pandora_gauge_kick asks (charger plugged or
++ * unplugged). After a read that changes what the battery service shows (percentage, charger,
++ * charging, full), or a kicked one, the service takes it at once, as Android notifies only on such
++ * changes. One line of it in the log for the first, every PG_LOG_EVERY and every kicked read,
++ * errors always.
++ */
++#define PG_PERIOD_MS 5000u
++#define PG_LOG_EVERY 60u
++
++static int pg_wake;
++static int pg_kicked;
++
++void
++pandora_gauge_kick(void)
++{
++	__atomic_store_n(&pg_kicked, 1, __ATOMIC_RELEASE);
++	thread_wakeup(&pg_wake);
++}
++
++static void
++pg_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	struct pandora_battery shown = {0};
++	for (unsigned n = 1;; n++) {
++		/* the flag after assert_wait: a kick before it is seen, one after it wakes the wait */
++		uint64_t deadline;
++		clock_interval_to_deadline(PG_PERIOD_MS, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&pg_wake, THREAD_UNINT, deadline);
++		if (__atomic_load_n(&pg_kicked, __ATOMIC_ACQUIRE)) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		} else {
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		const bool kicked = __atomic_exchange_n(&pg_kicked, 0, __ATOMIC_ACQ_REL) != 0;
++		uint32_t before;
++		int e = pg_vote(&before) ? pa_gauge_read(false) : EIO;
++		pg_unvote(before);
++		struct pandora_gauge r;
++		if (e || kicked || n == 1 || n % PG_LOG_EVERY == 0) {
++			(void)pandora_gauge_get(&r, sizeof(r));
++			printf("PANDORA GAUGE: read %u%s err %d: %d mV %d mA %d.%d K %d%% %d/%d mAh status %#x\n", n,
++			    kicked ? " (kicked)" : "", e, r.voltage_mv, r.current_ma, r.temperature_dk / 10,
++			    r.temperature_dk % 10, r.soc, r.remaining_mah, r.full_mah, r.status);
++		}
++		struct pandora_battery b;
++		if (!e && pandora_battery_get(&b, sizeof(b)) &&
++		    (kicked || b.percent != shown.percent || b.external != shown.external || b.charging != shown.charging ||
++		    b.fully_charged != shown.fully_charged)) {
++			shown = b;
++			pandora_battery_changed();
++		}
++	}
++}
++
+ /*
+  * The fuel gauge's bus, looked at and not used. Android drives it from the apps processor
+  * (i2c@a94000, qcom,shared, GSI command word 0x00300001), but the SOCCP's device tree has this SE's
+@@ -1371,23 +1534,13 @@ static void
+ pa_gauge(void)
+ {
+ 	static const uint32_t br[5] = {0x2315c, 0x23148, 0x23140, 0x23144, 0x18508};
+-	const uint32_t vote = pa_rd(pa_gcc, PG_VOTE);
++	uint32_t vote = pa_rd(pa_gcc, PG_VOTE);
+ 	printf("PANDORA GAUGE: vote %#x; branches 2315c %#x 23148 %#x 23140 %#x 23144 %#x 18508 %#x; RCG cmd %#x cfg %#x; "
+ 	    "GPIO52 %#x/%#x GPIO53 %#x/%#x\n", vote, pa_rd(pa_gcc, br[0]), pa_rd(pa_gcc, br[1]), pa_rd(pa_gcc, br[2]),
+ 	    pa_rd(pa_gcc, br[3]), pa_rd(pa_gcc, br[4]), pa_rd(pa_gcc, 0x18518), pa_rd(pa_gcc, 0x1851c),
+ 	    pa_rd(pa_tlmm, PA_GPIO(52)), pa_rd(pa_tlmm, PA_GPIO(52) + 4), pa_rd(pa_tlmm, PA_GPIO(53)),
+ 	    pa_rd(pa_tlmm, PA_GPIO(53) + 4));
+-	pa_wr(pa_gcc, PG_VOTE, vote | PG_VOTE_BITS);
+-	bool on = true;
+-	for (unsigned i = 0; i < 5 && on; i++) {
+-		for (unsigned t = 0; t < 10000 && !pa_on(br[i]); t++) {
+-			delay(1);
+-		}
+-		on = pa_on(br[i]);
+-		if (!on) {
+-			printf("PANDORA GAUGE: clock %#x stays off (%#x); SE not read\n", br[i], pa_rd(pa_gcc, br[i]));
+-		}
+-	}
++	const bool on = pg_vote(&vote);
+ 	vm_offset_t se = on ? ml_io_map_unmappable(PG_SE_PA, 0x4000, VM_WIMG_IO) : 0;
+ 	if (se) {
+ 		printf("PANDORA GAUGE: SE5 fw %#x if_disable %#x dma_mode %#x status %#x cmd %#x irq %#x irq_en %#x "
+@@ -1408,9 +1561,15 @@ pa_gauge(void)
+ 		}
+ 		printf("PANDORA GAUGE: 200 samples over 200 ms: command active in %u, interrupt status changed %u times\n",
+ 		    busy, changed);
++		if (pa_gauge_level >= 2 && !busy && !changed && !pa_gauge_read(true) && pa_gauge_level >= 3) {
++			thread_t thread;
++			if (kernel_thread_start(pg_thread, NULL, &thread) == KERN_SUCCESS) {
++				thread_deallocate(thread);
++			}
++		}
+ 		ml_io_unmap(se, 0x4000);
+ 	}
+-	pa_wr(pa_gcc, PG_VOTE, pa_rd(pa_gcc, PG_VOTE) & ~(PG_VOTE_BITS & ~vote));
++	pg_unvote(vote);
+ 	printf("PANDORA GAUGE: vote back to %#x\n", pa_rd(pa_gcc, PG_VOTE));
+ }
+ 
+diff --git a/bsd/dev/pandora_autoswipe.c b/bsd/dev/pandora_autoswipe.c
+new file mode 100644
+index 0000000..72d86f1
+--- /dev/null
++++ b/bsd/dev/pandora_autoswipe.c
+@@ -0,0 +1,118 @@
++/*
++ * PANDORA 0224: the home screen swiped by itself, for unattended tests (boot-arg pandora_autoswipe=SECONDS; off
++ * without it), as sweethidtest=N presses Home by itself: the sampling profiler (pandora_prof) needs the screen moving
++ * while nobody holds the phone. From pandora_autoswipe_at seconds of uptime (default 45; backboardd draws its first
++ * frame at about 20 s): the side button when the display is off, a swipe up from the bottom edge (unlock; the test
++ * phone has no passcode), then the home screen paged left and right, a swipe about every 0.8 s, the swipe up again
++ * every 20 swipes in case the lock screen came back, for SECONDS. Finger 0 through sweet_hid_touch, in the presented
++ * display's pixels (1125 x 2436) as bsd/dev/pandora_touch.c delivers them.
++ */
++#if defined(PANDORA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <pexpert/pexpert.h>
++
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_hid_key(int key, int down);           /* 0 side button */
++extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
++    void *parameter, integer_t priority, thread_t *new_thread);
++extern int sweet_fb_display_off;       /* iokit/Kernel/arm/SweetFramebuffer.cpp */
++void pandora_autoswipe_start(void);
++
++#define AS_W            1125
++#define AS_H            2436
++#define AS_STEPS        12              /* moves of one swipe */
++#define AS_STEP_MS      16              /* one 60 Hz touch report apart */
++#define AS_PAUSE_MS     600             /* after a swipe: the page settles */
++#define AS_PRIORITY     92              /* BASEPRI_PREEMPT, as pandora_touch's thread */
++
++static int as_chan;
++static uint32_t as_secs, as_at = 45;
++
++static void
++as_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&as_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++as_uptime_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++/* Down at (x0, y0), AS_STEPS moves to (x1, y1), up there. */
++static void
++as_swipe(int x0, int y0, int x1, int y1)
++{
++	sweet_hid_touch(0, 1, x0, y0);
++	for (int i = 1; i <= AS_STEPS; i++) {
++		as_sleep(AS_STEP_MS);
++		sweet_hid_touch(0, 1, x0 + (x1 - x0) * i / AS_STEPS, y0 + (y1 - y0) * i / AS_STEPS);
++	}
++	as_sleep(AS_STEP_MS);
++	sweet_hid_touch(0, 0, x1, y1);
++	as_sleep(AS_PAUSE_MS);
++}
++
++/* The display on (side button when it is off), then a swipe up from the bottom edge. */
++static void
++as_unlock(void)
++{
++	if (sweet_fb_display_off) {
++		sweet_hid_key(0, 1);
++		as_sleep(100);
++		sweet_hid_key(0, 0);
++		as_sleep(1500);
++	}
++	as_swipe(AS_W / 2, AS_H - 6, AS_W / 2, AS_H * 3 / 5);
++}
++
++static void
++as_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	const uint64_t start = (uint64_t)as_at * 1000;
++	while (as_uptime_ms() < start) {
++		as_sleep(500);
++	}
++	printf("PANDORA AUTOSWIPE: swiping the home screen for %u s\n", as_secs);
++	const uint64_t end = as_uptime_ms() + (uint64_t)as_secs * 1000;
++	unsigned swipes = 0;
++	while (as_uptime_ms() < end) {
++		if (swipes % 20 == 0) {
++			as_unlock();
++		}
++		const int y = AS_H / 2, left = AS_W * 3 / 20, right = AS_W * 17 / 20;
++		if (swipes & 1) {
++			as_swipe(left, y, right, y);         /* back a page */
++		} else {
++			as_swipe(right, y, left, y);         /* next page */
++		}
++		if (++swipes % 50 == 0) {
++			printf("PANDORA AUTOSWIPE: %u swipes\n", swipes);
++		}
++	}
++	printf("PANDORA AUTOSWIPE: done, %u swipes\n", swipes);
++}
++
++void
++pandora_autoswipe_start(void)
++{
++	if (!PE_parse_boot_argn("pandora_autoswipe", &as_secs, sizeof(as_secs)) || !as_secs) {
++		return;
++	}
++	(void)PE_parse_boot_argn("pandora_autoswipe_at", &as_at, sizeof(as_at));
++	thread_t thread;
++	if (kernel_thread_start_priority(as_thread, NULL, AS_PRIORITY, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* PANDORA */
+diff --git a/bsd/dev/pandora_battery.h b/bsd/dev/pandora_battery.h
+index dae2eaf..7051278 100644
+--- a/bsd/dev/pandora_battery.h
++++ b/bsd/dev/pandora_battery.h
+@@ -6,6 +6,7 @@
+ #define PANDORA_BATTERY_H
+ #include <stdbool.h>
+ #include <stddef.h>
++#include <stdint.h>
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -23,6 +24,25 @@ struct pandora_battery {
+ /* The latest readings into b (size: sizeof(*b)); false when there are none to use. */
+ bool pandora_battery_get(struct pandora_battery *b, size_t size);
+ 
++/* The bq27z561 gauge's standard commands as last read (bsd/dev/pandora_amp.c, pandora_gauge=3). */
++struct pandora_gauge {
++	int valid;
++	int voltage_mv, current_ma;             /* current: the gauge's sign, positive while charging */
++	int temperature_dk;                     /* 0.1 K */
++	int soc, remaining_mah, full_mah, design_mah, cycles, health;
++	int status;                             /* BatteryStatus (0x0a) */
++	uint64_t at;                            /* mach_absolute_time of the read */
++};
++
++/* The latest gauge reading into g (size: sizeof(*g)); false when there is none. */
++bool pandora_gauge_get(struct pandora_gauge *g, size_t size);
++
++/* Read the gauge now instead of at the next period (charger plugged or unplugged). */
++void pandora_gauge_kick(void);
++
++/* iokit/Kernel/arm/SweetBattery.cpp: take pandora_battery_get's readings now, not at its next poll. */
++void pandora_battery_changed(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/dev/pandora_cpu.c b/bsd/dev/pandora_cpu.c
+index b23b674..92c2262 100644
+--- a/bsd/dev/pandora_cpu.c
++++ b/bsd/dev/pandora_cpu.c
+@@ -73,6 +73,8 @@ extern bool pandora_cpu_started(int cpu);                   /* osfmk/arm/pandora
+ extern void pandora_perfctl_start(void);                    /* osfmk/arm/pandora_perfctl.c */
+ extern void pandora_perfctl_log(void);
+ extern void pandora_idle_start(void);                       /* osfmk/arm/pandora_cpu_idle.c (0215) */
++extern void pandora_prof_start(void);                       /* osfmk/arm/pandora_prof.c (0222) */
++extern void pandora_autoswipe_start(void);                  /* bsd/dev/pandora_autoswipe.c (0224) */
+ 
+ #define PDP_MBOX_TX_PA          0x19980000ull   /* qcom,pdp0 "tx" registers */
+ #define PDP_MBOX_TX_CMD(ch)     (0x100u + (ch) * 8u + 4u)
+@@ -779,6 +781,8 @@ cpu_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 	}
+ 	pandora_idle_start();
++	pandora_prof_start();          /* only with boot-arg pandora_prof=NAME */
++	pandora_autoswipe_start();     /* only with boot-arg pandora_autoswipe=SECONDS */
+ 	cpu_clocks("at 3 s");
+ 	cpu_scmi_probe();
+ 	int mode = 1;
+diff --git a/bsd/dev/pandora_dpu.c b/bsd/dev/pandora_dpu.c
+index 880d84c..25d53b8 100644
+--- a/bsd/dev/pandora_dpu.c
++++ b/bsd/dev/pandora_dpu.c
+@@ -30,6 +30,8 @@
+ #if defined(PANDORA)
+ 
+ #include <vm/pmap.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ 
+ /*
+  * Mappings come from ml_io_map_unmappable (kernel_map), not ml_io_map: ml_io_map takes permanent space in the small
+@@ -463,6 +465,7 @@ sc_flush_idle(void)
+ }
+ 
+ static void sc_irq_probe(void);
++static void sc_irq_start(void);
+ 
+ int pandora_scanout_init(void);
+ int
+@@ -601,6 +604,7 @@ pandora_scanout_init(void)
+ 	sc.ready = true;
+ 	printf("PANDORA SCANOUT: the display reads through bank %u's tables, no fault: frames can be scanned out\n", sc.bank);
+ 	sc_irq_probe();
++	sc_irq_start();
+ 	return 0;
+ }
+ 
+@@ -828,6 +832,136 @@ sc_irq_probe(void)
+ 	}
+ }
+ 
++/*
++ * 0221: CTL0's frame start (INTR2 bit 9) as an interrupt, in place of polling for a flushed frame to be taken. The
++ * MDSS line (INTID 115, level) reaches SweetFramebuffer.cpp's filter, which calls pandora_scanout_irq: it clears the
++ * status, turns the bit's enable off again and wakes the waiter. The enable is on only while a frame waits to be taken
++ * (pandora_scanout_wait), so a still screen takes no interrupts. 1000 interrupts in a row with nothing of ours in the
++ * status (the line held by another MDSS block) turn the source off and the waits poll. Boot-arg pandora_scanout_irq=0:
++ * polling only.
++ */
++#define SC_INTR2_EN      (DPU_MDP + 0x08u)
++#define SC_INTR2_STATUS  (DPU_MDP + 0x0cu)
++#define SC_INTR2_CLEAR   (DPU_MDP + 0x2cu)
++#define SC_CTL0_START    (1u << 9)
++static int sc_frame_chan;
++static bool sc_irq_on;
++static void (*sc_irq_enable)(void);
++static uint32_t sc_irq_empty_run;
++static uint64_t sc_irq_count, sc_irq_starts, sc_irq_empty, sc_wait_slept, sc_wait_missed, sc_wait_polled;
++
++/* The display's interrupt filter (primary interrupt context): 0, or 1 to turn the source off. */
++int pandora_scanout_irq(void);
++int
++pandora_scanout_irq(void)
++{
++	sc_irq_count++;
++	const uint32_t st = sc.ready ? dpu_rd(SC_INTR2_STATUS) & SC_CTL0_START : 0;
++	if (st == 0) {
++		sc_irq_empty++;
++		if (++sc_irq_empty_run >= 1000) {
++			__atomic_store_n(&sc_irq_on, false, __ATOMIC_RELEASE);
++			if (sc.ready) {
++				dpu_wr(SC_INTR2_EN, 0);
++			}
++			thread_wakeup((event_t)&sc_frame_chan);
++			return 1;
++		}
++		return 0;
++	}
++	sc_irq_empty_run = 0;
++	dpu_wr(SC_INTR2_EN, 0);
++	dpu_wr(SC_INTR2_CLEAR, st);
++	sc_irq_starts++;
++	thread_wakeup((event_t)&sc_frame_chan);
++	return 0;
++}
++
++/* SweetFramebuffer.cpp: its event source exists (disabled); ENABLE turns it on once the pipes are ours. */
++void pandora_scanout_irq_attach(void (*enable)(void));
++void
++pandora_scanout_irq_attach(void (*enable)(void))
++{
++	sc_irq_enable = enable;
++}
++
++static void
++sc_irq_start(void)
++{
++	int on = 1;
++	PE_parse_boot_argn("pandora_scanout_irq", &on, sizeof(on));
++	if (!on || !sc_irq_enable) {
++		printf("PANDORA SCANOUT: frame start by polling (%s)\n", on ? "no event source" : "pandora_scanout_irq=0");
++		return;
++	}
++	dpu_wr(SC_INTR2_EN, 0);
++	dpu_wr(SC_INTR2_CLEAR, SC_CTL0_START);
++	sc_irq_enable();
++	__atomic_store_n(&sc_irq_on, true, __ATOMIC_RELEASE);
++	printf("PANDORA SCANOUT: frame start interrupt on (CTL0 start, INTR2 bit 9, INTID 115)\n");
++}
++
++static bool
++sc_taken(uint32_t want)
++{
++	return (dpu_rd(DPU_CTL(0) + 0x18) & SC_FLUSH) == 0 && pandora_scanout_current(want);
++}
++
++/*
++ * Until the pipes have taken the frame at WANT (0: the panel memory): CTL0's flush bits clear and both pipes read it.
++ * Sleeps until the next frame start (the interrupt, enabled for this wait only; 2 ms slices in case one is missed),
++ * or polls every 250 us without it. False after LIMIT_NS.
++ */
++bool pandora_scanout_wait(uint32_t want, uint64_t limit_ns);
++bool
++pandora_scanout_wait(uint32_t want, uint64_t limit_ns)
++{
++	if (!sc.ready) {
++		return true;
++	}
++	uint64_t now = mach_absolute_time(), span, slice;
++	nanoseconds_to_absolutetime(limit_ns, &span);
++	nanoseconds_to_absolutetime(2 * NSEC_PER_MSEC, &slice);
++	const uint64_t end = now + span;
++	bool taken = sc_taken(want);
++	while (!taken && (now = mach_absolute_time()) < end) {
++		if (!__atomic_load_n(&sc_irq_on, __ATOMIC_ACQUIRE)) {
++			sc_wait_polled++;
++			delay(250);
++		} else {
++			(void)assert_wait_deadline((event_t)&sc_frame_chan, THREAD_UNINT, MIN(end, now + slice));
++			dpu_wr(SC_INTR2_CLEAR, SC_CTL0_START);
++			dpu_wr(SC_INTR2_EN, SC_CTL0_START);
++			if (sc_taken(want)) {
++				(void)clear_wait(current_thread(), THREAD_AWAKENED);
++				break;
++			}
++			sc_wait_slept++;
++			if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && sc_taken(want)) {
++				sc_wait_missed++;
++			}
++		}
++		taken = sc_taken(want);
++	}
++	if (__atomic_load_n(&sc_irq_on, __ATOMIC_ACQUIRE)) {
++		dpu_wr(SC_INTR2_EN, 0);
++	}
++	return taken || sc_taken(want);
++}
++
++/* For SweetFramebuffer.cpp's stats: interrupts (frame starts, empty), waits that slept, found taken without their
++ * interrupt, polled. */
++void pandora_scanout_irq_counts(uint64_t out[5]);
++void
++pandora_scanout_irq_counts(uint64_t out[5])
++{
++	out[0] = sc_irq_count;
++	out[1] = sc_irq_starts;
++	out[2] = sc_wait_slept;
++	out[3] = sc_wait_missed;
++	out[4] = sc_wait_polled;
++}
++
+ /* 0218: whether CTL0 has taken the last flush (its bits clear at the frame that latches them), without waiting. */
+ bool pandora_scanout_flushed(void);
+ bool
+diff --git a/bsd/dev/pandora_files.c b/bsd/dev/pandora_files.c
+index 62cebf0..49d3383 100644
+--- a/bsd/dev/pandora_files.c
++++ b/bsd/dev/pandora_files.c
+@@ -9,6 +9,8 @@
+  * Patch 0182: files up to 64 MiB, copied and compared 1 MiB at a time (the Turnip library).
+  * Patch 0185: a "- MODE PATH" line makes the directory PATH (an existing one counts as the same).
+  * Patch 0286: a "> FROM TO" line renames FROM to TO (a missing FROM counts as done).
++ * Patch 0297: a "! - PATH" line removes the file PATH (a missing one counts as done).
++ * Patch 0308: screen shots on two keys held together (pandora_shot_request, below).
+  */
+ #if defined(PANDORA)
+ #include <sys/param.h>
+@@ -30,6 +32,7 @@ extern int pandora_fw_read(uint64_t off, void *dst, uint64_t len);
+ extern vnode_t rootvnode;
+ extern int pandora_mkdir(const char *path, int mode);   /* bsd/vfs/vfs_syscalls.c (patch 0185) */
+ extern int pandora_rename(const char *from, const char *to);   /* bsd/vfs/vfs_syscalls.c (patch 0286) */
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);   /* bsd/vfs/vfs_syscalls.c */
+ void pandora_files_init(void);
+ 
+ #define PF_MAX_FILE   (64u << 20)
+@@ -203,6 +206,21 @@ pf_thread(void *arg, wait_result_t result)
+ 			}
+ 			continue;
+ 		}
++		/* "! - PATH" (patch 0297): remove the file PATH as the unlink syscall does. First user: the listening
++		 * test's player (Camera.app/PP) and its music, gone again after the test as the user asked. */
++		if (!strcmp(name, "!") && path[0] == '/') {
++			int error = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++			if (!error) {
++				written++;
++				printf("PANDORA FILES: removed %s\n", path);
++			} else if (error == ENOENT) {
++				same++;
++			} else {
++				failed++;
++				printf("PANDORA FILES: remove %s: error %d\n", path, error);
++			}
++			continue;
++		}
+ 		struct pf_ent *e = pf_find(name);
+ 		if (!e || e->size > PF_MAX_FILE || path[0] != '/') {
+ 			printf("PANDORA FILES: %s: not in the pack or too big\n", name);
+@@ -233,6 +251,111 @@ out:
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/*
++ * Patch 0308: screen shots. Two of the three keys held together (bsd/dev/fuxi_keys.c; 0309: any two, the iPhone's
++ * and Android's screen shot keys included) save what is on screen
++ * (iokit/Kernel/arm/SweetFramebuffer.cpp pandora_shot_take: the frame the display pipes were last given, whole, or
++ * the panel memory when they read that) as /private/var/tmp/pandora_shot_N.bgra, N counting from 1 each boot: a
++ * 64-byte header ("PANDSHOT", version 1, width, height, N, uptime in ms), then the pixels, BGRA, tightly packed.
++ * A thread of its own writes them, so the key thread keeps polling. tools/shot_fetch.py makes PNGs of them.
++ */
++extern void *pandora_shot_take(uint32_t *len, uint32_t *w, uint32_t *h);
++extern void pandora_shot_free(void *p, uint32_t len);
++void pandora_shot_request(void);
++
++struct ps_head {
++	char magic[8];
++	uint32_t version, width, height, seq;
++	uint64_t uptime_ms;
++	uint8_t pad[32];
++};
++static uint32_t ps_req;
++static bool ps_started;
++
++static int
++ps_save(const char *path, const struct ps_head *hd, const void *px, uint32_t len)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FWRITE | O_CREAT | O_TRUNC, 0644, 0, &vp, ctx), resid = 0;
++	if (error) {
++		return error;
++	}
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)hd, sizeof(*hd), 0, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!error && !resid) {
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)px, (int)len, (off_t)sizeof(*hd), UIO_SYSSPACE, IO_SYNC,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	}
++	if (!error && resid) {
++		error = EIO;
++	}
++	int cerr = vnode_close(vp, FWRITE, ctx);
++	return error ? error : cerr;
++}
++
++static void
++ps_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	uint32_t seen = 0, seq = 0;
++	for (;;) {
++		(void)assert_wait(&ps_req, THREAD_UNINT);
++		const uint32_t req = __atomic_load_n(&ps_req, __ATOMIC_ACQUIRE);
++		if (req == seen) {
++			(void)thread_block(THREAD_CONTINUE_NULL);
++			continue;
++		}
++		clear_wait(current_thread(), THREAD_AWAKENED);
++		seen = req;
++		const uint64_t t0 = mach_absolute_time();
++		uint32_t len = 0, w = 0, h = 0;
++		void *px = pandora_shot_take(&len, &w, &h);
++		if (px == NULL || rootvnode == NULLVP) {
++			printf("PANDORA SHOT: nothing to save (%s)\n", px == NULL ? "no frame" : "no root");
++			if (px != NULL) {
++				pandora_shot_free(px, len);
++			}
++			continue;
++		}
++		struct ps_head hd;
++		bzero(&hd, sizeof(hd));
++		memcpy(hd.magic, "PANDSHOT", 8);
++		hd.version = 1;
++		hd.width = w;
++		hd.height = h;
++		hd.seq = ++seq;
++		uint64_t ns, took;
++		absolutetime_to_nanoseconds(t0, &ns);
++		hd.uptime_ms = ns / NSEC_PER_MSEC;
++		char path[64];
++		snprintf(path, sizeof(path), "/private/var/tmp/pandora_shot_%u.bgra", seq);
++		const int error = ps_save(path, &hd, px, len);
++		pandora_shot_free(px, len);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &took);
++		printf("PANDORA SHOT: %u at %llu ms: %s, %ux%u, error %d, %llu ms\n", seq, hd.uptime_ms, path, w, h, error,
++		    took / NSEC_PER_MSEC);
++	}
++}
++
++/* From the key thread: one more shot; the thread starts with the first. */
++void
++pandora_shot_request(void)
++{
++	if (!ps_started) {
++		thread_t thread;
++		if (kernel_thread_start(ps_thread, NULL, &thread) != KERN_SUCCESS) {
++			printf("PANDORA SHOT: no thread\n");
++			return;
++		}
++		thread_deallocate(thread);
++		ps_started = true;
++	}
++	__atomic_add_fetch(&ps_req, 1, __ATOMIC_RELEASE);
++	thread_wakeup(&ps_req);
++}
++
+ void
+ pandora_files_init(void)
+ {
+diff --git a/bsd/dev/pandora_gpi.c b/bsd/dev/pandora_gpi.c
+new file mode 100644
+index 0000000..8d5e6fc
+--- /dev/null
++++ b/bsd/dev/pandora_gpi.c
+@@ -0,0 +1,378 @@
++/*
++ * Qualcomm GPI DMA engine for one GPII, polled (pandora_gpi.h). Sequences as Linux 6.6 gpi.c:
++ * gpi_ch_init (event ring allocated and programmed, then both channels allocated, programmed and
++ * started), gpi_issue_pending (TREs copied to the ring, doorbell = next free element),
++ * gpi_process_events (the event ring's hardware pointer in its context word 4, events consumed,
++ * doorbell = last element handed back), and the I2C split of i2c-qcom-geni.c geni_i2c_gpi_xfer.
++ * Command completion is read from the channel state in context word 0 instead of the interrupt.
++ */
++#if defined(PANDORA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <arm/caches_internal.h>
++#include "pandora_gpi.h"
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++
++/* Registers (GPII n, channel k), relative to block - ee_offset. */
++#define CH_CNTXT(n, k)     (0x20000u + 0x4000u * (n) + 0x80u * (k))
++#define CH_QOS(n, k)       (0x2005cu + 0x4000u * (n) + 0x80u * (k))
++#define CH_SCRATCH(n, k, i) (0x20060u + 0x4000u * (n) + 0x80u * (k) + 4u * (i))
++#define EV_CNTXT(n)        (0x21000u + 0x4000u * (n))
++#define CH_DB(n, k)        (0x22000u + 0x4000u * (n) + 0x8u * (k))
++#define EV_DB(n)           (0x22100u + 0x4000u * (n))
++#define CH_CMD(n)          (0x23008u + 0x4000u * (n))
++#define EV_CMD(n)          (0x23010u + 0x4000u * (n))
++#define TYPE_IRQ(n)        (0x23080u + 0x4000u * (n))
++#define TYPE_IRQ_MSK(n)    (0x23088u + 0x4000u * (n))
++#define SRC_CH_IRQ(n)      (0x23090u + 0x4000u * (n))
++#define SRC_EV_IRQ(n)      (0x23094u + 0x4000u * (n))
++#define SRC_CH_IRQ_MSK(n)  (0x23098u + 0x4000u * (n))
++#define SRC_EV_IRQ_MSK(n)  (0x2309cu + 0x4000u * (n))
++#define SRC_CH_IRQ_CLR(n)  (0x230a0u + 0x4000u * (n))
++#define SRC_EV_IRQ_CLR(n)  (0x230a4u + 0x4000u * (n))
++#define IEOB_IRQ_MSK(n)    (0x230b8u + 0x4000u * (n))
++#define IEOB_IRQ_CLR(n)    (0x230c0u + 0x4000u * (n))
++#define GLOB_IRQ_STTS(n)   (0x23100u + 0x4000u * (n))
++#define GLOB_IRQ_EN(n)     (0x23108u + 0x4000u * (n))
++#define GLOB_IRQ_CLR(n)    (0x23110u + 0x4000u * (n))
++#define GPII_IRQ_STTS(n)   (0x23118u + 0x4000u * (n))
++#define GPII_IRQ_EN(n)     (0x23120u + 0x4000u * (n))
++#define GPII_IRQ_CLR(n)    (0x23128u + 0x4000u * (n))
++#define INTSET(n)          (0x23180u + 0x4000u * (n))
++#define MSI_LSB(n)         (0x23188u + 0x4000u * (n))
++#define MSI_MSB(n)         (0x2318cu + 0x4000u * (n))
++#define ERROR_LOG(n)       (0x23200u + 0x4000u * (n))
++#define CNTXT_SCRATCH(n, i) (0x23400u + 0x4000u * (n) + 4u * (i))
++
++/* Context words. */
++#define CX_CONFIG     0x00u
++#define CX_LENGTH     0x04u
++#define CX_BASE_LSB   0x08u
++#define CX_BASE_MSB   0x0cu
++#define CX_RP_LSB     0x10u
++#define CX_INT_MOD    0x20u
++#define CX_MSI_LSB    0x28u
++#define CX_MSI_MSB    0x2cu
++#define CX_RPU_LSB    0x30u
++#define CX_RPU_MSB    0x34u
++
++/* Commands: opcode << 24 | channel. */
++#define OP_ALLOCATE   0u
++#define OP_START      1u
++#define OP_STOP       2u
++#define OP_RESET      9u
++#define OP_DEALLOC    10u
++#define ST_NOT_ALLOC  0u
++#define ST_ALLOCATED  1u
++#define ST_STARTED    2u
++#define ST_STOPPED    3u
++
++/* Memory: TX ring, RX ring (64 TREs each), event ring (128 events, ev-factor 1), bounce buffers.
++ * Each ring sits at a multiple of its own (power of two) length, as gpi_alloc_ring aligns them. */
++#define RING_LEN      (64u * PGPI_EL_SIZE)
++#define EV_LEN        (128u * PGPI_EL_SIZE)
++#define TX_RING       0x0000u
++#define RX_RING       0x0400u
++#define EV_RING       0x0800u
++#define TX_BUF        0x1000u
++#define RX_BUF        0x1800u
++#define BUF_MAX       0x800u
++#define MEM_LEN       0x2000u
++
++#define PROTO_GPI     2u      /* channel context protocol: GPI */
++#define CMD_TIMEOUT_MS 250u
++#define XFER_TIMEOUT_MS 100u
++
++static uint32_t
++rd(const PandoraGpi *g, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(g->regs + off - g->ee_offset);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++wr(const PandoraGpi *g, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(g->regs + off - g->ee_offset) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++/* A command, then its channel (or the event ring) in STATE; the control interrupt status cleared. */
++static int
++command(PandoraGpi *g, bool ev, uint32_t op, uint32_t chid, uint32_t state)
++{
++	const uint32_t n = g->gpii, cx = ev ? EV_CNTXT(n) : CH_CNTXT(n, chid);
++	wr(g, ev ? EV_CMD(n) : CH_CMD(n), op << 24 | (ev ? 0u : chid));
++	uint32_t now = 0;
++	for (unsigned t = 0; t < CMD_TIMEOUT_MS * 10u; t++) {
++		now = (rd(g, cx + CX_CONFIG) >> 20) & 0xfu;
++		if (now == state) {
++			break;
++		}
++		delay(100);
++	}
++	wr(g, ev ? SRC_EV_IRQ_CLR(n) : SRC_CH_IRQ_CLR(n), ev ? 1u : 1u << chid);
++	if (now != state) {
++		printf("PANDORA GPI: gpii %u %s %u opcode %u: state %u, wanted %u (type irq %#x glob %#x gpii %#x log %#x)\n", n,
++		    ev ? "event ring" : "channel", chid, op, now, state, rd(g, TYPE_IRQ(n)), rd(g, GLOB_IRQ_STTS(n)),
++		    rd(g, GPII_IRQ_STTS(n)), rd(g, ERROR_LOG(n)));
++		return ETIMEDOUT;
++	}
++	return 0;
++}
++
++static void
++put_tre(PandoraGpi *g, bool rx, const PgpiTre *t)
++{
++	uint32_t *wp = rx ? &g->rx_wp : &g->tx_wp;
++	memcpy((void *)(g->mem + (rx ? RX_RING : TX_RING) + *wp), t, sizeof(*t));
++	*wp = (*wp + PGPI_EL_SIZE) % RING_LEN;
++}
++
++static void
++doorbell(PandoraGpi *g, bool rx)
++{
++	const uint32_t base = rx ? RX_RING : TX_RING, wp = rx ? g->rx_wp : g->tx_wp;
++	clean_dcache64((addr64_t)(g->mem_pa + base), RING_LEN, TRUE);
++	wr(g, CH_DB(g->gpii, rx ? 1u : 0u), (uint32_t)(g->mem_pa + base + wp));
++}
++
++/* Events until one completes channel CHID's transfer (IEOT); 0, EIO on an error code, ETIMEDOUT. */
++static int
++wait_done(PandoraGpi *g, uint32_t chid, uint32_t *len)
++{
++	const uint32_t n = g->gpii;
++	for (unsigned t = 0; t < XFER_TIMEOUT_MS * 10u; t++) {
++		const uint32_t hw = (uint32_t)(rd(g, EV_CNTXT(n) + CX_RP_LSB) - (uint32_t)(g->mem_pa + EV_RING));
++		if (hw == g->ev_rp) {
++			delay(100);
++			continue;
++		}
++		flush_dcache64((addr64_t)(g->mem_pa + EV_RING), EV_LEN, TRUE);
++		int result = -1;
++		while (g->ev_rp != hw) {
++			const PgpiEvent e = pgpi_event((const uint32_t *)(g->mem + EV_RING + g->ev_rp));
++			if (!g->quiet || e.type != PGPI_EV_XFER_DONE || e.code == PGPI_CODE_ERROR) {
++				printf("PANDORA GPI: event type %#x channel %u code %u status %#x length %u tre %#llx\n", e.type,
++				    e.chid, e.code, e.status, e.length, e.tre);
++			}
++			if (e.type == PGPI_EV_XFER_DONE && e.chid == chid && result < 0) {
++				result = e.code == PGPI_CODE_ERROR ? EIO : 0;
++				*len = e.length;
++			}
++			g->ev_rp = (g->ev_rp + PGPI_EL_SIZE) % EV_LEN;
++			g->ev_wp = (g->ev_wp + PGPI_EL_SIZE) % EV_LEN;
++		}
++		wr(g, EV_DB(n), (uint32_t)(g->mem_pa + EV_RING + g->ev_wp));
++		wr(g, IEOB_IRQ_CLR(n), 1);
++		if (result >= 0) {
++			return result;
++		}
++	}
++	printf("PANDORA GPI: gpii %u channel %u: no completion in %u ms (type irq %#x glob %#x gpii %#x log %#x, "
++	    "tx state %u rx state %u)\n", n, chid, XFER_TIMEOUT_MS, rd(g, TYPE_IRQ(n)), rd(g, GLOB_IRQ_STTS(n)),
++	    rd(g, GPII_IRQ_STTS(n)), rd(g, ERROR_LOG(n)), (rd(g, CH_CNTXT(n, 0)) >> 20) & 0xfu,
++	    (rd(g, CH_CNTXT(n, 1)) >> 20) & 0xfu);
++	return ETIMEDOUT;
++}
++
++int
++pandora_gpi_open(PandoraGpi *g, uint64_t block_pa, uint32_t block_len, uint32_t ee_offset, uint32_t gpii,
++    uint32_t seid, uint32_t proto)
++{
++	const vm_offset_t regs = g->regs, mem = g->mem;
++	const uint64_t mem_pa = g->mem_pa;
++	const bool quiet = g->quiet;
++	bzero(g, sizeof(*g));
++	g->ee_offset = ee_offset;
++	g->gpii = gpii;
++	g->seid = seid;
++	g->proto = proto;
++	g->quiet = quiet;
++	g->regs = regs ? regs : ml_io_map_unmappable((vm_offset_t)block_pa, block_len, VM_WIMG_IO);
++	if (!g->regs) {
++		return ENOMEM;
++	}
++	g->mem = mem;
++	g->mem_pa = mem_pa;
++	const uint32_t n = gpii;
++	if (!quiet) {
++		printf("PANDORA GPI: gpii %u before: tx %#x rx %#x event %#x, type irq %#x, masks %#x/%#x/%#x\n", n,
++		    rd(g, CH_CNTXT(n, 0)), rd(g, CH_CNTXT(n, 1)), rd(g, EV_CNTXT(n)), rd(g, TYPE_IRQ(n)),
++		    rd(g, TYPE_IRQ_MSK(n)), rd(g, SRC_CH_IRQ_MSK(n)), rd(g, IEOB_IRQ_MSK(n)));
++	}
++	if (((rd(g, CH_CNTXT(n, 0)) | rd(g, CH_CNTXT(n, 1)) | rd(g, EV_CNTXT(n))) >> 20) & 0xfu) {
++		if (!quiet) {
++			printf("PANDORA GPI: gpii %u is in use; left alone\n", n);
++		}
++		return EBUSY;
++	}
++	g->owned = true;
++	if (!g->mem) {
++		if (kmem_alloc_contig(kernel_map, &g->mem, MEM_LEN, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			g->mem = 0;
++			return ENOMEM;
++		}
++		g->mem_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)g->mem));
++	}
++	bzero((void *)g->mem, MEM_LEN);
++	clean_dcache64((addr64_t)g->mem_pa, MEM_LEN, TRUE);
++
++	/* interrupts as gpi_config_interrupts; nothing takes them, the status is polled */
++	wr(g, TYPE_IRQ_MSK(n), 0x4fu);          /* general, IEOB, global, event and channel control */
++	wr(g, IEOB_IRQ_MSK(n), 1);
++	wr(g, SRC_CH_IRQ_MSK(n), 3);
++	wr(g, SRC_EV_IRQ_MSK(n), 1);
++	wr(g, GLOB_IRQ_EN(n), 0xf);
++	wr(g, GPII_IRQ_EN(n), 0xf);
++	wr(g, MSI_LSB(n), 0);
++	wr(g, MSI_MSB(n), 0);
++	wr(g, CNTXT_SCRATCH(n, 0), 0);
++	wr(g, CNTXT_SCRATCH(n, 1), 0);
++	wr(g, INTSET(n), 1);
++	wr(g, ERROR_LOG(n), 0);
++
++	/* event ring (gpi_alloc_ev_chan) */
++	int e = command(g, true, OP_ALLOCATE, 0, ST_ALLOCATED);
++	if (e) {
++		return e;
++	}
++	const uint64_t ev = g->mem_pa + EV_RING;
++	wr(g, EV_CNTXT(n) + CX_CONFIG, PGPI_EL_SIZE << 24 | 1u << 16 | 2u);   /* IRQ interrupt type, GPI event ring */
++	wr(g, EV_CNTXT(n) + CX_LENGTH, EV_LEN);
++	wr(g, EV_CNTXT(n) + CX_BASE_LSB, (uint32_t)ev);
++	wr(g, EV_CNTXT(n) + CX_BASE_MSB, (uint32_t)(ev >> 32));
++	wr(g, EV_DB(n) + 4, (uint32_t)(ev >> 32));
++	wr(g, EV_CNTXT(n) + CX_INT_MOD, 0);
++	wr(g, EV_CNTXT(n) + CX_MSI_LSB, 0);
++	wr(g, EV_CNTXT(n) + CX_MSI_MSB, 0);
++	wr(g, EV_CNTXT(n) + CX_RPU_LSB, 0);
++	wr(g, EV_CNTXT(n) + CX_RPU_MSB, 0);
++	g->ev_wp = EV_LEN - PGPI_EL_SIZE;   /* every element handed to the hardware */
++	wr(g, EV_DB(n), (uint32_t)(ev + g->ev_wp));
++
++	/* channels (gpi_alloc_chan): 0 = TX (direction out), 1 = RX */
++	for (uint32_t k = 0; k < 2 && !e; k++) {
++		const uint64_t ring = g->mem_pa + (k ? RX_RING : TX_RING);
++		e = command(g, false, OP_ALLOCATE, k, ST_ALLOCATED);
++		if (e) {
++			break;
++		}
++		wr(g, CH_CNTXT(n, k) + CX_CONFIG, PGPI_EL_SIZE << 24 | 0u << 14 | (k ? 0u : 1u) << 3 | PROTO_GPI);
++		wr(g, CH_CNTXT(n, k) + CX_LENGTH, RING_LEN);
++		wr(g, CH_CNTXT(n, k) + CX_BASE_LSB, (uint32_t)ring);
++		wr(g, CH_CNTXT(n, k) + CX_BASE_MSB, (uint32_t)(ring >> 32));
++		wr(g, CH_DB(n, k) + 4, (uint32_t)(ring >> 32));
++		wr(g, CH_SCRATCH(n, k, 0), (1u - k) << 16 | (proto & 0xfu) << 4 | (seid & 7u));
++		wr(g, CH_SCRATCH(n, k, 1), 0);
++		wr(g, CH_SCRATCH(n, k, 2), 0);
++		wr(g, CH_SCRATCH(n, k, 3), 0);
++		wr(g, CH_QOS(n, k), 1);
++	}
++	for (uint32_t k = 0; k < 2 && !e; k++) {
++		e = command(g, false, OP_START, k, ST_STARTED);
++	}
++	if (!quiet || e) {
++		printf("PANDORA GPI: gpii %u for SE %u: rings at %#llx, tx %#x rx %#x event %#x, err %d\n", n, seid,
++		    g->mem_pa, rd(g, CH_CNTXT(n, 0)), rd(g, CH_CNTXT(n, 1)), rd(g, EV_CNTXT(n)), e);
++	}
++	g->open = e == 0;
++	return e;
++}
++
++int
++pandora_gpi_i2c(PandoraGpi *g, const PgpiI2cClock *clk, uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r,
++    unsigned nr)
++{
++	if (!g->open || nw > BUF_MAX || nr > BUF_MAX || (!nw && !nr)) {
++		return EINVAL;
++	}
++	uint32_t len = 0;
++	int e = 0;
++	bool config = true;
++	if (nw) {
++		/* the write: config, GO (write, no STOP when a read follows), the bytes; up to 8 go in an
++		 * immediate TRE as Android sends them, longer writes as DMA from the TX buffer */
++		PgpiTre t = pgpi_i2c_config0(clk);
++		put_tre(g, false, &t);
++		t = pgpi_i2c_go(PGPI_I2C_WRITE, addr, nr != 0, 0, 0);
++		put_tre(g, false, &t);
++		if (nw <= 8) {
++			t = pgpi_imm(w, nw);
++		} else {
++			memcpy((void *)(g->mem + TX_BUF), w, nw);
++			clean_dcache64((addr64_t)(g->mem_pa + TX_BUF), BUF_MAX, TRUE);
++			t = pgpi_dma(g->mem_pa + TX_BUF, nw);
++		}
++		put_tre(g, false, &t);
++		doorbell(g, false);
++		e = wait_done(g, 0, &len);
++		config = false;
++	}
++	if (!e && nr) {
++		/* the read: (config,) GO (read, linked to RX) on TX, DMA into the RX buffer on RX; RX first */
++		flush_dcache64((addr64_t)(g->mem_pa + RX_BUF), BUF_MAX, TRUE);
++		PgpiTre t = pgpi_dma(g->mem_pa + RX_BUF, nr);
++		put_tre(g, true, &t);
++		if (config) {
++			t = pgpi_i2c_config0(clk);
++			put_tre(g, false, &t);
++		}
++		t = pgpi_i2c_go(PGPI_I2C_READ, addr, 0, nr, 1);
++		put_tre(g, false, &t);
++		doorbell(g, true);
++		doorbell(g, false);
++		e = wait_done(g, 1, &len);
++		flush_dcache64((addr64_t)(g->mem_pa + RX_BUF), BUF_MAX, TRUE);
++		memcpy(r, (const void *)(g->mem + RX_BUF), nr);
++	}
++	return e;
++}
++
++void
++pandora_gpi_close(PandoraGpi *g)
++{
++	if (!g->regs || !g->owned) {
++		return;
++	}
++	const uint32_t n = g->gpii;
++	if (g->open) {
++		for (uint32_t k = 0; k < 2; k++) {
++			(void)command(g, false, OP_STOP, k, ST_STOPPED);
++			(void)command(g, false, OP_RESET, k, ST_ALLOCATED);
++		}
++	}
++	for (uint32_t k = 0; k < 2; k++) {
++		wr(g, CH_CMD(n), OP_DEALLOC << 24 | k);   /* always succeeds; the state is not updated */
++		delay(1000);
++		wr(g, SRC_CH_IRQ_CLR(n), 1u << k);
++	}
++	(void)command(g, true, OP_RESET, 0, ST_ALLOCATED);
++	wr(g, EV_CMD(n), OP_DEALLOC << 24);
++	delay(1000);
++	wr(g, SRC_EV_IRQ_CLR(n), 1);
++	wr(g, TYPE_IRQ_MSK(n), 0);
++	wr(g, IEOB_IRQ_MSK(n), 0);
++	wr(g, SRC_CH_IRQ_MSK(n), 0);
++	wr(g, SRC_EV_IRQ_MSK(n), 0);
++	wr(g, GLOB_IRQ_EN(n), 0);
++	wr(g, GPII_IRQ_EN(n), 0);
++	wr(g, INTSET(n), 0);
++	if (!g->quiet) {
++		printf("PANDORA GPI: gpii %u closed: tx %#x rx %#x event %#x\n", n, rd(g, CH_CNTXT(n, 0)),
++		    rd(g, CH_CNTXT(n, 1)), rd(g, EV_CNTXT(n)));
++	}
++	g->open = g->owned = false;
++}
++#endif /* PANDORA */
+diff --git a/bsd/dev/pandora_gpi.h b/bsd/dev/pandora_gpi.h
+new file mode 100644
+index 0000000..d371051
+--- /dev/null
++++ b/bsd/dev/pandora_gpi.h
+@@ -0,0 +1,145 @@
++/*
++ * Qualcomm GPI DMA (the QUP wrappers' GSI engine) for an I2C serial engine that runs in GSI-only mode.
++ * PANDORA's fuel gauge bus (wrapper 1 SE5, 0xa94000) has FIFO_IF_DISABLE set: transfers go as
++ * transfer ring elements (TREs) through one GPII's TX and RX channels, completions come back on its
++ * event ring. Register map, ring contexts, commands and TRE formats as Linux 6.6
++ * drivers/dma/qcom/gpi.c and drivers/i2c/busses/i2c-qcom-geni.c (GPI mode); polled, no interrupts.
++ * The TRE and event encoders here are pure (host-tested, tools/hosttest); the engine is pandora_gpi.c.
++ */
++#ifndef PANDORA_GPI_H
++#define PANDORA_GPI_H
++
++#include <stdint.h>
++
++/* Ring elements: TREs and events are four 32-bit words. */
++#define PGPI_EL_SIZE       16u
++
++/* dword 3 of a TRE */
++#define PGPI_TRE_CHAIN     (1u << 0)
++#define PGPI_TRE_IEOB      (1u << 8)
++#define PGPI_TRE_IEOT      (1u << 9)
++#define PGPI_TRE_BEI       (1u << 10)
++#define PGPI_TRE_LINK      (1u << 11)
++#define PGPI_TRE_DMA       0x10u
++#define PGPI_TRE_IMM       0x11u   /* up to 8 bytes carried in dwords 0-1 (Android's i2c-5 writes, gpicheck) */
++#define PGPI_TRE_GO        0x20u
++#define PGPI_TRE_CONFIG0   0x22u
++
++#define PGPI_I2C_WRITE     1u
++#define PGPI_I2C_READ      2u
++
++/* Events: type in dword 3 bits 23..16, channel in 31..24; code in dword 2 bits 31..24. */
++#define PGPI_EV_XFER_DONE  0x22u
++#define PGPI_EV_IMMEDIATE  0x30u
++#define PGPI_EV_QUP_NOTIF  0x31u
++#define PGPI_CODE_SUCCESS  1u
++#define PGPI_CODE_EOT      2u
++#define PGPI_CODE_EOB      4u
++#define PGPI_CODE_ERROR    16u
++
++typedef struct {
++	uint32_t w[4];
++} PgpiTre;
++
++/* SCL timing in serial-engine clocks after the divider (i2c-qcom-geni's clock table). */
++typedef struct {
++	uint8_t clk_div, t_high, t_low, t_cycle;
++} PgpiI2cClock;
++
++static inline PgpiTre
++pgpi_i2c_config0(const PgpiI2cClock *c)
++{
++	PgpiTre t;
++	t.w[0] = (uint32_t)c->t_low | (uint32_t)c->t_high << 8 | (uint32_t)c->t_cycle << 16 | 3u << 24;   /* TX, RX pack */
++	t.w[1] = 0;
++	t.w[2] = c->clk_div & 0xfffu;
++	t.w[3] = PGPI_TRE_CONFIG0 << 16 | PGPI_TRE_CHAIN;
++	return t;
++}
++
++/* GO: OP to 7-bit ADDR; STRETCH keeps the bus (no STOP, a repeated start follows); RX_LEN bytes for
++ * a read. LINK hands the transfer to the RX channel's DMA TRE, CHAIN to the next TRE on this ring. */
++static inline PgpiTre
++pgpi_i2c_go(uint32_t op, uint8_t addr, int stretch, uint32_t rx_len, int link)
++{
++	PgpiTre t;
++	t.w[0] = (op & 0x1fu) | (uint32_t)(addr & 0x7fu) << 8 | (stretch ? 1u << 26 : 0u);
++	t.w[1] = 0;
++	t.w[2] = rx_len & 0xffffffu;
++	t.w[3] = PGPI_TRE_GO << 16 | (link ? PGPI_TRE_LINK : PGPI_TRE_CHAIN);
++	return t;
++}
++
++static inline PgpiTre
++pgpi_dma(uint64_t pa, uint32_t len)
++{
++	PgpiTre t;
++	t.w[0] = (uint32_t)pa;
++	t.w[1] = (uint32_t)(pa >> 32);
++	t.w[2] = len & 0xffffffu;
++	t.w[3] = PGPI_TRE_DMA << 16 | PGPI_TRE_IEOT;
++	return t;
++}
++
++/* LEN (1-8) bytes in the TRE itself, as Android's i2c_msm_geni sends a gauge command byte:
++ * gpicheck's live log "tx_tre 0x70 0x0 0x1 0x110200" for command 0x70. */
++static inline PgpiTre
++pgpi_imm(const uint8_t *data, uint32_t len)
++{
++	PgpiTre t = {{0, 0, len & 0xffffffu, PGPI_TRE_IMM << 16 | PGPI_TRE_IEOT}};
++	for (uint32_t i = 0; i < len && i < 8; i++) {
++		t.w[i / 4] |= (uint32_t)data[i] << (8 * (i % 4));
++	}
++	return t;
++}
++
++typedef struct {
++	uint64_t tre;          /* the TRE the event is about (bus address) */
++	uint32_t length, code, status, type, chid;
++} PgpiEvent;
++
++static inline PgpiEvent
++pgpi_event(const uint32_t w[4])
++{
++	PgpiEvent e;
++	e.tre = (uint64_t)w[0] | (uint64_t)w[1] << 32;
++	e.length = w[2] & 0xffffffu;
++	e.code = w[2] >> 24;
++	e.status = w[3] & 0xffffu;
++	e.type = (w[3] >> 16) & 0xffu;
++	e.chid = w[3] >> 24;
++	return e;
++}
++
++#ifdef KERNEL
++#include <stdbool.h>
++#include <mach/vm_types.h>
++
++/* One GPII with a TX and an RX channel for one serial engine. */
++typedef struct {
++	vm_offset_t regs;      /* the mapped GPI block */
++	uint32_t ee_offset;    /* qcom,gpi-ee-offset: registers are at block - ee_offset + offset */
++	uint32_t gpii, seid, proto;
++	vm_offset_t mem;       /* rings and bounce buffers, physically contiguous */
++	uint64_t mem_pa;
++	uint32_t tx_wp, rx_wp; /* next free TRE, bytes into each ring */
++	uint32_t ev_rp;        /* next event to look at, bytes into the event ring */
++	uint32_t ev_wp;        /* last element handed to the hardware */
++	bool open;
++	bool owned;            /* this GPII was free and set up by us: close takes it down */
++	bool quiet;            /* log errors only (periodic users) */
++} PandoraGpi;
++
++/* Allocate and start the GPII's event ring and both channels; logs every step unless quiet. The
++ * register mapping and the ring memory stay with G after a close and are used again by the next
++ * open, so a G that is opened and closed repeatedly maps and allocates once. 0 or an errno. */
++int pandora_gpi_open(PandoraGpi *g, uint64_t block_pa, uint32_t block_len, uint32_t ee_offset, uint32_t gpii,
++    uint32_t seid, uint32_t proto);
++/* Write NW bytes (if any) to ADDR, then with a repeated start read NR bytes (if any). 0 or an errno. */
++int pandora_gpi_i2c(PandoraGpi *g, const PgpiI2cClock *clk, uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r,
++    unsigned nr);
++/* Stop, reset and free both channels and the event ring. */
++void pandora_gpi_close(PandoraGpi *g);
++#endif
++
++#endif
+diff --git a/bsd/dev/pandora_gpu.c b/bsd/dev/pandora_gpu.c
+index 0ba3d53..c4ed09b 100644
+--- a/bsd/dev/pandora_gpu.c
++++ b/bsd/dev/pandora_gpu.c
+@@ -702,7 +702,12 @@ smmu_ctx_up(const char *who, struct smmu_ctx *c, struct gmu_buf *bufs, unsigned
+ 	}
+ 	gpu_step("SMMU: ACTLR, then program and enable the context");
+ 	gpu_wr(smmu, (uint32_t)cb + 4, GMU_ACTLR);
+-	c->ctx = (ArmSmmu4KContextConfig){ &c->tcfg, NULL, &c->tables, NULL, id0, id2, asid, 0, 0, 0 };
++	/* 0316: faults terminate the faulting access only (SCTLR.HUPCF, continue_after_fault). With HUPCF 0 every
++	 * later access of the context was terminated too until the fault was cleared, which the watch thread does
++	 * every 5 s: the GPU could not even fetch commands and hung for good (post6, post9: a compute dispatch of the
++	 * Astronomy poster read address 0). Linux's arm-smmu-qcom sets HUPCF on the Adreno SMMU's contexts for the
++	 * same reason ("keep the GPU from hanging"). */
++	c->ctx = (ArmSmmu4KContextConfig){ &c->tcfg, NULL, &c->tables, NULL, id0, id2, asid, 0, 0, 1 };
+ 	st = ArmSmmu4KProgramDisabledContext(&smmu_io, bank, &c->ctx, 1000, &c->prog);
+ 	printf("PANDORA GPU: %s SMMU context: status %d phase %u writes %u enabled %u fsr %08x actlr %08x sctlr %08x "
+ 	    "tcr %08x ttbr0 %#llx mair0 %08x\n", who, st, c->prog.phase, c->prog.writes, c->prog.enabled,
+@@ -1743,12 +1748,99 @@ gpu_level12(void)
+ 
+ /* Map [iova, iova + bytes) to pa in a live context's tables, 4K leaves in the ArmSmmu4K format
+  * (normal non-cacheable, outer shareable, as NativeAdreno maps user buffers), table pages taken
+- * from the rest of the context's pool, then TLBIALL for the bank. Refuses pages already mapped. */
++ * from the rest of the context's pool. Refuses pages already mapped.
++ *
++ * 0224: TLB maintenance as Linux's arm-smmu driver with io-pgtable-arm does it. A map only fills
++ * leaves and table entries that were empty, and the SMMU caches no entry that faults, so a map
++ * invalidates nothing (arm-smmu has no iotlb_sync_map); its table writes are cleaned to memory
++ * and a dsb orders them before the GPU may walk them. An unmap invalidates each page it cleared
++ * by VA and ASID, leaf only (CB_TLBIVAL, arm_smmu_tlb_add_page_s1), then waits once for TLBSYNC
++ * (arm_smmu_tlb_sync_context); past SMMU_TLBI_PAGES pages the whole ASID instead (TLBIASID,
++ * arm_smmu_tlb_inv_context_s1). Before, each map and unmap took ArmSmmu4KInvalidateAllOwnedContext:
++ * TLBIALL with the bank's registers read back before and after (about 26 SMMU reads; r2k: read32
++ * under it was 29% of backboardd's kernel samples). Written leaves are cleaned a run at a time, and
++ * a run of pages in one 2 MiB block walks the tables once. Boot-arg pandora_smmu_legacy=1 keeps the
++ * earlier TLB maintenance, to measure the two under the same load. */
+ static bool
+ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
+     unsigned perm);
+ static void smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes);
+ 
++#define SMMU_TLBI_PAGES   512u      /* Linux arm-smmu-v3's CMDQ_MAX_TLBI_OPS: more pages, the whole ASID */
++#define SMMU_CB_TLBIVAL   0x620u
++#define SMMU_CB_TLBSYNC   0x7f0u
++#define SMMU_CB_TLBSTATUS 0x7f4u
++
++/* Table entries [lo, hi) (physical, within one page) to memory, for the SMMU's non-coherent walk. */
++static void
++smmu_clean_run(uint64_t lo, uint64_t hi)
++{
++	if (hi > lo) {
++		clean_dcache64((addr64_t)lo, (unsigned)(hi - lo), TRUE);
++	}
++}
++
++static int smmu_legacy = -1;            /* boot-arg pandora_smmu_legacy, read on first use */
++
++static bool
++smmu_legacy_on(void)
++{
++	if (smmu_legacy < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("pandora_smmu_legacy", &v, sizeof(v));
++		smmu_legacy = v != 0;
++		printf("PANDORA GPU: SMMU TLB maintenance %s\n", smmu_legacy ? "as before 0224 (legacy)" :
++		    "as Linux arm-smmu (0224)");
++	}
++	return smmu_legacy;
++}
++
++/* Before 0224: TLBIALL with the bank read back before and after. */
++static bool
++smmu_tlb_legacy(struct smmu_ctx *c)
++{
++	ArmSmmu4KProgramResult r;
++	ArmSmmu4KStatus st = ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
++	if (st != ArmSmmu4KSuccess) {
++		printf("PANDORA GPU: TLB invalidate for bank %u: status %d\n", c->bank, st);
++	}
++	return st == ArmSmmu4KSuccess;
++}
++
++/* Invalidate [iova, iova + bytes) of context C in the SMMU's TLB and wait for it. */
++static bool
++smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
++{
++	const uint64_t pages = bytes >> 12;
++	ArmSmmu4KProgramResult r;
++	if (smmu_legacy_on()) {
++		return smmu_tlb_legacy(c);
++	}
++	if (pages > SMMU_TLBI_PAGES) {
++		ArmSmmu4KStatus st = ArmSmmu4KSyncContextTlb(&smmu_io, c->cb, c->ctx.asid, 0, 1000, &r);
++		if (st != ArmSmmu4KSuccess) {
++			printf("PANDORA GPU: TLB invalidate (ASID %u) for bank %u: status %d\n", c->ctx.asid, c->bank, st);
++		}
++		return st == ArmSmmu4KSuccess;
++	}
++	const uint64_t asid = (uint64_t)c->ctx.asid << 48;
++	for (uint64_t p = 0; p < pages; p++) {
++		(void)smmu_io.write64(smmu_io.cookie, c->cb + SMMU_CB_TLBIVAL, asid | ((iova >> 12) + p));
++	}
++	(void)smmu_io.barrier(smmu_io.cookie);
++	(void)smmu_io.write32(smmu_io.cookie, c->cb + SMMU_CB_TLBSYNC, UINT32_MAX);
++	(void)smmu_io.barrier(smmu_io.cookie);
++	for (unsigned i = 0; i < 1000; i++) {
++		uint32_t status = 1;
++		if (smmu_io.read32(smmu_io.cookie, c->cb + SMMU_CB_TLBSTATUS, &status) == 0 && !(status & 1)) {
++			(void)smmu_io.barrier(smmu_io.cookie);
++			return true;
++		}
++	}
++	printf("PANDORA GPU: TLB sync for bank %u did not finish (%llu pages at %#llx)\n", c->bank, pages, iova);
++	return false;
++}
++
+ static bool
+ smmu_map(struct smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t bytes, unsigned perm)
+ {
+@@ -1773,23 +1865,28 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
+ 	if (!(perm & ArmSmmu4KWrite)) {
+ 		attr |= 1u << 7;
+ 	}
++	uint64_t *t = NULL, block = UINT64_MAX;  /* the leaf table of the 2 MiB block being filled */
++	uint64_t run = 0, run_end = 0;          /* leaves written, not yet cleaned (physical) */
+ 	for (uint64_t off = 0; off < bytes; off += 0x1000) {
+ 		uint64_t va = iova + off, page = pages ? pages[off >> 12] : pa + off;
+-		uint64_t *t = (uint64_t *)c->tva;      /* root page */
+ 		bool ok = (page & 0xfff) == 0;
+-		for (unsigned level = start; level < 3 && ok; level++) {
+-			unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
+-			uint64_t *e = &t[(va >> shift) & ((1u << width) - 1)];
+-			if (!*e) {
+-				if (c->tnext >= c->tpages) {
+-					printf("PANDORA GPU: SMMU table pool full at iova %#llx\n", va);
+-					ok = false;
+-					break;
++		if (ok && (va >> 21) != block) {
++			t = (uint64_t *)c->tva;          /* root page */
++			for (unsigned level = start; level < 3 && ok; level++) {
++				unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++				uint64_t *e = &t[(va >> shift) & ((1u << width) - 1)];
++				if (!*e) {
++					if (c->tnext >= c->tpages) {
++						printf("PANDORA GPU: SMMU table pool full at iova %#llx\n", va);
++						ok = false;
++						break;
++					}
++					*e = (pool + 0x1000ull * c->tnext++) | 3;
++					clean_dcache64((addr64_t)(pool + ((vm_offset_t)e - c->tva)), 8, TRUE);
+ 				}
+-				*e = (pool + 0x1000ull * c->tnext++) | 3;
+-				clean_dcache64((addr64_t)(pool + ((vm_offset_t)e - c->tva)), 8, TRUE);
++				t = (uint64_t *)(c->tva + ((*e & 0xfffffffff000ull) - pool));
+ 			}
+-			t = (uint64_t *)(c->tva + ((*e & 0xfffffffff000ull) - pool));
++			block = ok ? va >> 21 : UINT64_MAX;
+ 		}
+ 		uint64_t *leaf = ok ? &t[(va >> 12) & 511] : NULL;
+ 		if (leaf && *leaf) {
+@@ -1797,22 +1894,23 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
+ 			ok = false;
+ 		}
+ 		if (!ok) {
++			smmu_clean_run(run, run_end);
+ 			if (off) {
+ 				smmu_unmap(c, iova, off);
+ 			}
+ 			return false;
+ 		}
+ 		*leaf = page | attr;
+-		clean_dcache64((addr64_t)(pool + ((vm_offset_t)leaf - c->tva)), 8, TRUE);
++		const uint64_t lpa = pool + ((vm_offset_t)leaf - c->tva);
++		if (lpa != run_end || (lpa & 0xfff) == 0) {
++			smmu_clean_run(run, run_end);
++			run = lpa;
++		}
++		run_end = lpa + 8;
+ 	}
++	smmu_clean_run(run, run_end);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	ArmSmmu4KProgramResult r;
+-	ArmSmmu4KStatus st = ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
+-	if (st != ArmSmmu4KSuccess) {
+-		printf("PANDORA GPU: TLB invalidate for bank %u: status %d\n", c->bank, st);
+-		return false;
+-	}
+-	return true;
++	return !smmu_legacy_on() || smmu_tlb_legacy(c);
+ }
+ 
+ /* The buffer pool: physically contiguous, 1 GiB asked (myron: big, before anything else runs),
+@@ -2036,10 +2134,14 @@ static uint32_t gpu_seqno;
+ 
+ /* The last submissions, by fence (0193, gpu_hang_dump). */
+ #define GPU_HIST 16u
++#define GPU_HIST_IBS 64u        /* 0326: the IBs of a submission kept, the first this many */
+ struct gpu_hist {
+ 	uint32_t seq, thread, n, first, dw0, dwn;
+ 	int client;
+ 	uint64_t ib0, ibn;
++	uint32_t nibs;
++	uint64_t ibs[GPU_HIST_IBS];
++	uint32_t dws[GPU_HIST_IBS];
+ };
+ static struct gpu_hist gpu_hist[GPU_HIST];
+ 
+@@ -2209,6 +2311,7 @@ struct gpu_bo {
+ 	bool readonly;                  /* imported pages the caller may only read: the GPU maps them read-only */
+ 	uint32_t meta_len;
+ 	char meta[64];
++	uint32_t map_seq;               /* 0327: the last fence issued when it was mapped */
+ };
+ static struct gpu_bo gpu_bos[GPU_MAX_BOS];
+ 
+@@ -2292,28 +2395,40 @@ pandora_gpu_chip_id(void)
+ 	return gpu_chip_id;
+ }
+ 
+-/* Clear the leaves of [iova, iova + bytes) and TLBIALL; table pages stay. */
++/* Clear the leaves of [iova, iova + bytes), then invalidate them in the TLB (0224: smmu_tlb_inv);
++ * table pages stay. */
+ static void
+ smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
+ {
+ 	uint64_t pool = c->tables.root_physical;
+ 	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
++	uint64_t *t = NULL, block = UINT64_MAX;  /* the leaf table of the 2 MiB block (NULL: none) */
++	uint64_t run = 0, run_end = 0;          /* leaves cleared, not yet cleaned (physical) */
+ 	for (uint64_t off = 0; off < bytes; off += 0x1000) {
+-		uint64_t va = iova + off, *t = (uint64_t *)c->tva;
+-		for (unsigned level = start; level < 3 && t; level++) {
+-			unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
+-			uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
+-			t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
++		uint64_t va = iova + off;
++		if ((va >> 21) != block) {
++			t = (uint64_t *)c->tva;
++			for (unsigned level = start; level < 3 && t; level++) {
++				unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++				uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
++				t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
++			}
++			block = va >> 21;
+ 		}
+ 		if (t) {
+ 			uint64_t *leaf = &t[(va >> 12) & 511];
+ 			*leaf = 0;
+-			clean_dcache64((addr64_t)(pool + ((vm_offset_t)leaf - c->tva)), 8, TRUE);
++			const uint64_t lpa = pool + ((vm_offset_t)leaf - c->tva);
++			if (lpa != run_end || (lpa & 0xfff) == 0) {
++				smmu_clean_run(run, run_end);
++				run = lpa;
++			}
++			run_end = lpa + 8;
+ 		}
+ 	}
++	smmu_clean_run(run, run_end);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	ArmSmmu4KProgramResult r;
+-	(void)ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
++	(void)smmu_tlb_inv(c, iova, bytes);
+ }
+ 
+ static struct gpu_bo *
+@@ -2582,18 +2697,32 @@ pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
+ 	} else {
+ 		b->iova = iova;
+ 		b->perm = perm;
++		b->map_seq = gpu_seqno;
+ 		gpu_clients[client].maps++;
+ 	}
+ 	lck_mtx_unlock(&gpu_lock);
+ 	return err;
+ }
+ 
+-/* Refused while CPU views remain; waits for every submission so far, then unmaps and frees. */
++/* 0327: the last GPU_FREED buffers freed through pandora_gpu_bo_free, for pandora_gpu_check_handles. */
++#define GPU_FREED 256u
++static struct gpu_freed {
++	uint64_t handle, iova, bytes, abs;
++	int client;
++	uint32_t seq;
++} gpu_freed[GPU_FREED];
++static uint32_t gpu_freed_next;
++
++/* Refused while CPU views remain; waits for the client's own submissions so far, then unmaps and frees.
++ * 0318: a buffer is the client's alone, so only its own work can still use it. Before, every client's submissions
++ * were waited for: each of backboardd's frees (about 20 a second) waited for the posters' frames too, and Turnip
++ * makes the free while holding the lock its next allocation needs (post11). */
+ int pandora_gpu_bo_free(int client, uint64_t handle);
+ int
+ pandora_gpu_bo_free(int client, uint64_t handle)
+ {
+-	if (pandora_gpu_wait(gpu_seqno, 2000000000ull)) {
++	const uint32_t own = gpu_clients[client].fence;
++	if (own != 0 && pandora_gpu_wait(own, 2000000000ull)) {
+ 		return EBUSY;
+ 	}
+ 	int err = 0;
+@@ -2604,6 +2733,9 @@ pandora_gpu_bo_free(int client, uint64_t handle)
+ 	} else if (b->leases) {
+ 		err = EBUSY;
+ 	} else {
++		gpu_freed[gpu_freed_next++ % GPU_FREED] = (struct gpu_freed){ .handle = handle, .iova = b->iova,
++			                                                     .bytes = b->bytes, .client = client,
++			                                                     .seq = gpu_seqno, .abs = mach_absolute_time() };
+ 		gpu_bo_release(b);
+ 		gpu_clients[client].frees++;
+ 	}
+@@ -2739,6 +2871,113 @@ static int gpu_dcvs_chan;
+ static uint32_t gpu_dcvs_kick;
+ static uint64_t gpu_last_submit_abs;
+ 
++/*
++ * 0326: post20's hang dump found no IB call in the IB1 the BR was in, yet the BR was in an IB2 at 0: the
++ * memory of that IB1 no longer held what the CP had read. A submission whose IBs overlap an IB of a
++ * submission still pending, other than the very same IB again (same address and size), means its
++ * memory was written while the GPU could still read it: the first 40 such are logged. Under the lock.
++ */
++static uint32_t gpu_reuse_lines;
++static uint64_t gpu_reuse_count, gpu_resubmit_count;
++
++static void
++gpu_reuse_check(int client, const uint64_t *ib, const uint32_t *dw, unsigned n)
++{
++	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++	const uint32_t retired = mem[1];
++	for (uint32_t k = 0; k < GPU_HIST; k++) {
++		const struct gpu_hist *h = &gpu_hist[k];
++		if (!h->seq || (int32_t)(h->seq - retired) <= 0) {
++			continue;
++		}
++		for (unsigned i = 0; i < n; i++) {
++			const uint64_t a = ib[i], ae = a + (uint64_t)dw[i] * 4;
++			for (uint32_t j = 0; j < h->nibs; j++) {
++				const uint64_t b = h->ibs[j], be = b + (uint64_t)h->dws[j] * 4;
++				if (a >= be || b >= ae) {
++					continue;
++				}
++				if (a == b && dw[i] == h->dws[j]) {
++					gpu_resubmit_count++;
++					continue;
++				}
++				gpu_reuse_count++;
++				if (gpu_reuse_lines < 40) {
++					gpu_reuse_lines++;
++					printf("PANDORA GPU REUSE: fence %u client %d IB %u %llx+%u overlaps IB %u %llx+%u of fence %u "
++					    "client %d, pending (retired %u); %llu overlaps, %llu same IBs again\n", gpu_seqno + 1,
++					    client, i, (unsigned long long)a, dw[i], j, (unsigned long long)b, h->dws[j], h->seq,
++					    h->client, retired, gpu_reuse_count, gpu_resubmit_count);
++				}
++			}
++		}
++	}
++}
++
++/*
++ * 0327: post21: backboardd's submission was refused (an IB in no buffer of the client, kIOReturnBadArgument) and
++ * its Metal device was lost; the hangs before fit IBs in freed buffers whose addresses had been given to new
++ * ones, which the address check lets through. The user client hands over the handle Turnip has for each IB's
++ * buffer (NativeAdrenoAbiSubmitBuffer.handle): a handle no longer live, or whose buffer is not mapped where the
++ * IB is, is logged with what holds that address now and when the handle's buffer was freed. The first 24.
++ */
++static const struct gpu_bo *gpu_bo_at(uint64_t va, uint64_t len);
++static uint32_t gpu_stale_lines;
++static uint64_t gpu_stale_count;
++
++void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
++    unsigned n);
++void
++pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
++    unsigned n)
++{
++	lck_mtx_lock(&gpu_lock);
++	for (unsigned i = 0; i < n; i++) {
++		const struct gpu_bo *b = gpu_bo_get(client, handle[i]);
++		if (b && b->iova && iova[i] >= b->iova && iova[i] + bytes[i] <= b->iova + b->bytes) {
++			continue;
++		}
++		gpu_stale_count++;
++		if (gpu_stale_lines >= 24) {
++			continue;
++		}
++		gpu_stale_lines++;
++		char what[96], now[96], freed[96];
++		if (b) {
++			snprintf(what, sizeof(what), "live, mapped at %llx+%llx", (unsigned long long)b->iova,
++			    (unsigned long long)b->bytes);
++		} else {
++			snprintf(what, sizeof(what), "not live");
++		}
++		const struct gpu_bo *at = gpu_bo_at(iova[i], bytes[i]);
++		if (at) {
++			snprintf(now, sizeof(now), "handle %llx (%s) %llx+%llx of client %d, mapped at fence %u",
++			    (unsigned long long)(((uint64_t)at->gen << 32) | (uint64_t)(at - gpu_bos + 1)),
++			    at->pages ? "import" : "pool", (unsigned long long)at->iova, (unsigned long long)at->bytes,
++			    at->client, at->map_seq);
++		} else {
++			snprintf(now, sizeof(now), "no buffer");
++		}
++		snprintf(freed, sizeof(freed), "not among the last %u frees", GPU_FREED);
++		for (uint32_t k = 1; k <= GPU_FREED && k <= gpu_freed_next; k++) {
++			const struct gpu_freed *f = &gpu_freed[(gpu_freed_next - k) % GPU_FREED];
++			if (f->handle == handle[i] && f->client == client) {
++				uint64_t ns;
++				absolutetime_to_nanoseconds(mach_absolute_time() - f->abs, &ns);
++				snprintf(freed, sizeof(freed), "freed %llu ms ago at fence %u (%llx+%llx)",
++				    ns / NSEC_PER_MSEC, f->seq, (unsigned long long)f->iova, (unsigned long long)f->bytes);
++				break;
++			}
++		}
++		printf("PANDORA GPU STALE: client %d (%s) next fence %u IB %u of %u %llx+%llu: its handle %llx is %s; "
++		    "the address is in %s; the handle was %s; %llu such IBs\n", client, gpu_clients[client].name,
++		    gpu_seqno + 1, i, n, (unsigned long long)iova[i], (unsigned long long)bytes[i],
++		    (unsigned long long)handle[i], what, now, freed, gpu_stale_count);
++	}
++	lck_mtx_unlock(&gpu_lock);
++}
++
+ int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
+ int
+ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence)
+@@ -2810,11 +3049,29 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
+ 		}
+ 	}
+ 	if (!err) {
++		gpu_reuse_check(client, ib, dw, n);   /* 0326 */
+ 		uint32_t thread = first == 0x70970001u ? 3 : 1;
+-		*fence = gpu_submit(ib, dw, n, thread, gpu_clients[client].reset);
++		/* 0328: a change of submitting client is a context switch: as a6xx_set_pagetable() does whenever the
++		 * context differs from the ring's last one, the submission starts with the context entry (BR/BV
++		 * counters, on-chip timestamps, context state). Before, only a client's first submission had it, and
++		 * backboardd and the posters took turns on the ring with each other's state (UniXNU Adreno740 8ef8b84
++		 * found hangs from the same gap). Off with pandora_gpu_ctxsw=0. */
++		static int ctxsw = -1, last = -1;
++		if (ctxsw < 0) {
++			ctxsw = 1;
++			(void)PE_parse_boot_argn("pandora_gpu_ctxsw", &ctxsw, sizeof(ctxsw));
++		}
++		const bool reset = gpu_clients[client].reset || (ctxsw && last >= 0 && client != last);
++		last = client;
++		*fence = gpu_submit(ib, dw, n, thread, reset);
+ 		struct gpu_hist *h = &gpu_hist[(uint32_t)*fence % GPU_HIST];
+ 		*h = (struct gpu_hist){ .seq = (uint32_t)*fence, .client = client, .thread = thread, .n = n,
+ 			                .first = first, .ib0 = ib[0], .dw0 = dw[0], .ibn = ib[n - 1], .dwn = dw[n - 1] };
++		h->nibs = MIN(n, GPU_HIST_IBS);
++		for (unsigned i = 0; i < h->nibs; i++) {
++			h->ibs[i] = ib[i];
++			h->dws[i] = dw[i];
++		}
+ 		gpu_clients[client].submits++;
+ 		gpu_clients[client].fence = (uint32_t)*fence;
+ 		gpu_clients[client].reset = false;
+@@ -3168,12 +3425,150 @@ gpu_hang_ib(const char *tag, uint64_t base, uint32_t init, uint32_t rem)
+ 	printf("PANDORA GPU HANG: %s %llx not in a pool buffer\n", tag, (unsigned long long)base);
+ }
+ 
++/* 0325: the GPU page table's leaf for VA, 0 when there is none. */
++static uint64_t
++smmu_leaf(struct smmu_ctx *c, uint64_t va)
++{
++	uint64_t pool = c->tables.root_physical;
++	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
++	if (va >= (1ull << in)) {
++		return 0;
++	}
++	uint64_t *t = (uint64_t *)c->tva;
++	for (unsigned level = start; level < 3 && t; level++) {
++		unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++		uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
++		t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
++	}
++	return t ? t[(va >> 12) & 511] : 0;
++}
++
++/* 0325: the mapped buffer that holds [va, va + len), NULL when none does. */
++static const struct gpu_bo *
++gpu_bo_at(uint64_t va, uint64_t len)
++{
++	for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
++		const struct gpu_bo *b = &gpu_bos[j];
++		if (b->used && b->iova && va >= b->iova && va + len <= b->iova + b->bytes) {
++			return b;
++		}
++	}
++	return NULL;
++}
++
++/*
++ * 0325: post15, post18 and post19 hung the same way: the BR in an IB2 at an address without its upper
++ * half (0xed42000, 0, 0x5362000; the client windows start at 4 GiB), an SMMU fault on it, then an opcode
++ * error (CP_INTERRUPT_STATUS_PIPE bit 8). This walks the whole IB1 as it is in memory now and lists its
++ * CP_INDIRECT_BUFFER (0x3f) and CP_INDIRECT_BUFFER_CHAIN (0x57) packets, and the CP_SET_DRAW_STATE
++ * (0x43) groups whose address is in no buffer or has the low half the CP took. If the packet there has
++ * the address the CP took, its writer put it there; if it has the full address, the CP read something
++ * else than what the memory holds now. Also the GPU page table's leaf for the IB1 next to the pool page
++ * its buffer has, and the first dwords at the CP's IB2 address with the IB1's upper half.
++ * QUIET (0326, the IBs of the stuck submission): only the calls in no buffer or at the CP's IB2, and the
++ * summary only when there are some. Returns how many such there were.
++ */
++static uint32_t
++gpu_hang_walk(const char *name, uint64_t base, uint32_t init, uint64_t cp_ib2, bool quiet)
++{
++	const struct gpu_bo *b = base && init ? gpu_bo_at(base, (uint64_t)init * 4) : NULL;
++	if (!b || b->pages || init > (1u << 20)) {
++		printf("PANDORA GPU HANG: %s IB1 walk: %llx+%u is in no pool buffer\n", name, (unsigned long long)base, init);
++		return 1;
++	}
++	const uint64_t off = b->off + (base - b->iova), len = (uint64_t)init * 4;
++	if (!quiet) {
++		printf("PANDORA GPU HANG: %s IB1 walk: %llx+%u in buffer %llx+%llx of client %d mapped at fence %u; "
++		    "page table %llx, pool page %llx\n", name, (unsigned long long)base, init, (unsigned long long)b->iova,
++		    (unsigned long long)b->bytes, b->client, b->map_seq,
++		    (unsigned long long)(smmu_leaf(&gpu_smmu, base) & 0xfffffffff000ull),
++		    (unsigned long long)((gpu_pool_pa + off) & ~0xfffull));
++	}
++	gpu_pool_sync(off, len, true);
++	vm_offset_t va = gpu_pool_map(off, len);
++	if (!va) {
++		return 0;
++	}
++	const volatile uint32_t *p = (const volatile uint32_t *)va;
++	uint32_t calls = 0, groups = 0, outside = 0, hits = 0, lines = 0, i = 0;
++	while (i < init) {
++		const uint32_t h = p[i], type = h >> 28, op = (h >> 16) & 0x7f;
++		const uint32_t cnt = type == 7 ? (h & 0x3fff) : type == 4 ? (h & 0x7f) : UINT32_MAX;
++		if (cnt == UINT32_MAX || i + 1 + cnt > init) {
++			printf("PANDORA GPU HANG: %s IB1 walk: no packet at +%u (%08x)\n", name, i, h);
++			break;
++		}
++		if (type == 7 && (op == 0x3f || op == 0x57) && cnt >= 3) {
++			const uint64_t a = p[i + 1] | ((uint64_t)p[i + 2] << 32);
++			const uint32_t sz = p[i + 3] & 0xfffff;
++			const bool in = gpu_bo_at(a, (uint64_t)MAX(sz, 1u) * 4) != NULL, hit = (uint32_t)a == (uint32_t)cp_ib2;
++			calls++;
++			outside += !in;
++			hits += hit;
++			if (lines < 32 && ((!quiet && lines < 16) || !in || hit)) {
++				lines++;
++				printf("PANDORA GPU HANG: %s IB1 +%u: %s %llx+%u%s%s\n", name, i, op == 0x3f ? "IB" : "IB chain",
++				    (unsigned long long)a, sz, in ? "" : " in no buffer", hit ? " <- the CP's IB2" : "");
++			}
++		} else if (type == 7 && op == 0x43) {
++			for (uint32_t g = 0; g + 3 <= cnt; g += 3) {
++				const uint32_t d = p[i + 1 + g];
++				const uint64_t a = p[i + 2 + g] | ((uint64_t)p[i + 3 + g] << 32);
++				if ((d & 0xffff) == 0 || (d & (3u << 17))) {   /* empty, DISABLE, DISABLE_ALL_GROUPS */
++					continue;
++				}
++				const bool in = gpu_bo_at(a, (uint64_t)(d & 0xffff) * 4) != NULL, hit = (uint32_t)a == (uint32_t)cp_ib2;
++				groups++;
++				outside += !in;
++				hits += hit;
++				if (lines < 32 && (!in || hit)) {
++					lines++;
++					printf("PANDORA GPU HANG: %s IB1 +%u: draw state group %u %llx+%u flags %x%s%s\n", name, i,
++					    (d >> 24) & 0x3f, (unsigned long long)a, d & 0xffff, (d >> 16) & 0xff,
++					    in ? "" : " in no buffer", hit ? " <- the CP's IB2" : "");
++				}
++			}
++		}
++		i += 1 + cnt;
++	}
++	gpu_pool_unmap(va, off, len);
++	if (quiet && !outside && !hits && i == init) {
++		return 0;
++	}
++	printf("PANDORA GPU HANG: %s IB1 walk: %u dwords read, %u IB calls, %u draw state groups, %u in no buffer\n",
++	    name, i, calls, groups, outside);
++	if (quiet) {
++		return outside + hits + (i != init);
++	}
++	const uint64_t full = (base & ~0xffffffffull) | (uint32_t)cp_ib2;
++	const struct gpu_bo *t = cp_ib2 >> 32 ? NULL : gpu_bo_at(full, 32);
++	if (t && !t->pages) {
++		const uint64_t toff = t->off + (full - t->iova);
++		gpu_pool_sync(toff, 32, true);
++		vm_offset_t tva = gpu_pool_map(toff, 32);
++		if (tva) {
++			const volatile uint32_t *q = (const volatile uint32_t *)tva;
++			printf("PANDORA GPU HANG: %s IB2 %llx with the IB1's upper half, in buffer %llx+%llx of client %d: "
++			    "%08x %08x %08x %08x %08x %08x %08x %08x\n", name, (unsigned long long)full,
++			    (unsigned long long)t->iova, (unsigned long long)t->bytes, t->client, q[0], q[1], q[2], q[3], q[4],
++			    q[5], q[6], q[7]);
++			gpu_pool_unmap(tva, toff, 32);
++		}
++	} else if (cp_ib2 && !(cp_ib2 >> 32)) {
++		printf("PANDORA GPU HANG: %s IB2 %llx with the IB1's upper half is in no pool buffer\n", name,
++		    (unsigned long long)full);
++	}
++	return outside + hits;
++}
++
+ static void
+ gpu_hang_dump(uint32_t ring)
+ {
+ 	printf("PANDORA GPU HANG: ring timestamp %u, issued %u, rbbm %08x int0 %08x cp int %08x "
+ 	    "rptr %u rptr bv %u wptr %u\n", ring, gpu_seqno, gr(RBBM_STATUS_A8XX), gr(RBBM_INT_0_STATUS),
+ 	    gr(CP_INTERRUPT_STATUS_GLOBAL), gr(CP_RB_RPTR), gr(CP_RB_RPTR_BV), ring_wptr);
++	uint64_t br_ib1 = 0, br_ib2 = 0;
++	uint32_t br_ib1_dw = 0;
+ 	for (uint32_t pipe = 1; pipe <= 2; pipe++) {
+ 		gw(CP_APERTURE_CNTL_HOST, CP_APERTURE_PIPE(pipe));
+ 		printf("PANDORA GPU HANG: %s IB1 base %08x%08x rem %08x init %08x hw fault %08x int %08x sqe %08x\n",
+@@ -3188,15 +3583,48 @@ gpu_hang_dump(uint32_t ring)
+ 		const uint32_t r1 = gr(CP_IB1_REM_SIZE_PIPE), i1 = gr(CP_IB1_INIT_SIZE_PIPE);
+ 		const uint32_t r2 = gr(CP_IB2_REM_SIZE_PIPE), i2 = gr(CP_IB2_INIT_SIZE_PIPE);
+ 		const char *name = pipe == 1 ? "BR" : "BV";
+-		printf("PANDORA GPU HANG: %s IB2 base %llx rem %08x init %08x IB3 base %llx\n", name,
+-		    (unsigned long long)ib2, r2, i2, (unsigned long long)ib3);
++		/* 0326: draw state (SDS) execution, CP_SDS_BASE 0x90c, REM 0x90e, INIT 0x90f (a6xx.xml A8XX). */
++		const uint64_t sds = ((uint64_t)gr(0x90d) << 32) | gr(0x90c);
++		printf("PANDORA GPU HANG: %s IB2 base %llx rem %08x init %08x IB3 base %llx SDS base %llx rem %08x init %08x\n",
++		    name, (unsigned long long)ib2, r2, i2, (unsigned long long)ib3, (unsigned long long)sds, gr(0x90e),
++		    gr(0x90f));
++		if (pipe == 1) {
++			br_ib1 = ib1;
++			br_ib1_dw = i1;
++			br_ib2 = ib2;
++		}
+ 		char tag[16];
+ 		snprintf(tag, sizeof(tag), "%s IB1", name);
+ 		gpu_hang_ib(tag, ib1, i1, r1);
+ 		snprintf(tag, sizeof(tag), "%s IB2", name);
+ 		gpu_hang_ib(tag, ib2, i2, r2);
++		(void)gpu_hang_walk(name, ib1, i1, ib2, false);   /* 0325 */
+ 	}
+ 	gw(CP_APERTURE_CNTL_HOST, 0);
++	/* 0326: the submissions that had the BR's IB1 among their IBs, and every IB of the first one pending
++	 * walked for calls in no buffer or at the BR's IB2. */
++	for (uint32_t k = 0; k < GPU_HIST; k++) {
++		const struct gpu_hist *h = &gpu_hist[(gpu_seqno + 1 + k) % GPU_HIST];
++		for (uint32_t j = 0; h->seq && br_ib1 && j < h->nibs; j++) {
++			if (br_ib1 < h->ibs[j] + (uint64_t)h->dws[j] * 4 && h->ibs[j] < br_ib1 + (uint64_t)br_ib1_dw * 4) {
++				printf("PANDORA GPU HANG: BR IB1 %llx+%u is IB %u %llx+%u of fence %u%s client %d\n",
++				    (unsigned long long)br_ib1, br_ib1_dw, j, (unsigned long long)h->ibs[j], h->dws[j], h->seq,
++				    (int32_t)(h->seq - ring) > 0 ? " (pending)" : "", h->client);
++			}
++		}
++	}
++	const struct gpu_hist *stuck = &gpu_hist[(ring + 1) % GPU_HIST];
++	if (stuck->seq == ring + 1) {
++		uint32_t found = 0;
++		for (uint32_t j = 0; j < stuck->nibs; j++) {
++			char tag[32];
++			snprintf(tag, sizeof(tag), "fence %u IB %u", stuck->seq, j);
++			found += gpu_hang_walk(tag, stuck->ibs[j], stuck->dws[j], br_ib2, true);
++		}
++		printf("PANDORA GPU HANG: fence %u: %u of %u IBs walked, %u calls in no buffer or at the BR's IB2; "
++		    "%llu overlaps with pending IBs, %llu same IBs again since boot\n", stuck->seq, stuck->nibs, stuck->n,
++		    found, gpu_reuse_count, gpu_resubmit_count);
++	}
+ 	for (uint32_t k = 0; k < GPU_HIST; k++) {
+ 		const struct gpu_hist *h = &gpu_hist[(gpu_seqno + 1 + k) % GPU_HIST];
+ 		if (h->seq) {
+@@ -3314,6 +3742,42 @@ const uint32_t pandora_gpu_level_count = NGPU - 1;   /* levels 1 .. this */
+ /* qcom,gpu-pwrlevels-1 qcom,bus-freq per level, in gpu_opps order (160 .. 1200 MHz). */
+ static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
+ 
++/*
++ * 0324: a context fault as it happens. The DCVS thread wakes every 16 ms; the watch looks every 5 s, when the job
++ * that faulted has long retired (post18: two reads of address 0, then a hang, and no way to tell whose). Each new
++ * fault: its address and syndromes, UCHE_CLIENT_PF (the part of the GPU behind a UCHE fault, as Linux's
++ * a6xx_fault_handler reads it), and the job then on the GPU, the first one not retired. The watch still clears
++ * the status. FSR bit 10 stays set from boot on (the watch's note), so only the other bits count.
++ */
++#define UCHE_CLIENT_PF_A8XX 0x0e11u
++static uint32_t gpu_fault_fsr, gpu_fault_far;
++
++static void
++gpu_fault_check(void)
++{
++	const uint32_t fsr = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x58);
++	if ((fsr & ~0x400u) == 0) {
++		gpu_fault_fsr = fsr;
++		return;
++	}
++	const uint32_t far_lo = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x60);
++	if (fsr == gpu_fault_fsr && far_lo == gpu_fault_far) {
++		return;
++	}
++	gpu_fault_fsr = fsr;
++	gpu_fault_far = far_lo;
++	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++	const uint32_t ring = mem[1];
++	const struct gpu_hist *h = &gpu_hist[(ring + 1) % GPU_HIST];
++	const bool known = h->seq == ring + 1 && h->client >= 0 && h->client < (int)GPU_MAX_CLIENTS;
++	printf("PANDORA GPU FAULT: fsr %08x far %08x%08x fsynr0 %08x fsynr1 %08x uche client pf %08x; retired %u issued %u; "
++	    "next fence %u client %d (%s) thread %u ibs %u ib0 %llx+%u\n", fsr,
++	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x64), far_lo, gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x68),
++	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x6c), gr(UCHE_CLIENT_PF_A8XX), ring, gpu_seqno, h->seq, h->client,
++	    known ? gpu_clients[h->client].name : "?", h->thread, h->n, (unsigned long long)h->ib0, h->dw0);
++}
++
+ static uint64_t
+ gpu_busy_ticks(void)
+ {
+@@ -3382,6 +3846,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
+ 		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
+ 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
+ 		thread_block(THREAD_CONTINUE_NULL);
++		gpu_fault_check();   /* 0324 */
+ 		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
+ 		uint64_t ns, since;
+ 		absolutetime_to_nanoseconds(t - last_t, &ns);
+diff --git a/bsd/dev/pandora_usb.c b/bsd/dev/pandora_usb.c
+index be66898..ada9ffa 100644
+--- a/bsd/dev/pandora_usb.c
++++ b/bsd/dev/pandora_usb.c
+@@ -39,6 +39,7 @@
+ 
+ extern kern_return_t thread_terminate(thread_t);
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern uint32_t sweet_log_copy_any(uint64_t *pos, char *out, uint32_t max);   /* 0258: unfinished bytes too */
+ /* osfmk's, not in the headers BSD code sees (kern/processor.h, kern/sched_prim.h); master_processor
+  * itself is a per-CPU macro there */
+ extern processor_t cpu_to_processor(int cpu);
+@@ -201,7 +202,9 @@ pu_serial(void)
+  * the reset. The thread is stopped once its current pass ends (up to 20 ms; a panic can have stopped it
+  * inside one, and then only what the module already holds goes out), the rest of the console ring goes
+  * into the module, and the module sends it from this CPU (qcom_usb_debug_final_drain), for at most 2 s:
+- * as long as a reset waits when nothing on the PC reads the port.
++ * as long as a reset waits when nothing on the PC reads the port. The rest is every byte taken, stored
++ * or not (sweet_log_copy_any): a CPU a panic stopped inside sweet_log_put must not hold back the lines
++ * after it.
+  */
+ void pandora_usb_final(void);
+ void
+@@ -221,7 +224,7 @@ pandora_usb_final(void)
+ 	if (owned) {
+ 		for (unsigned k = 0; k < 2048; k++) {    /* 8 MiB at most, twice the ring */
+ 			if (pu_held == pu_sent) {
+-				pu_held = sweet_log_copy(&pu_pos, pu_chunk, PU_CHUNK);
++				pu_held = sweet_log_copy_any(&pu_pos, pu_chunk, PU_CHUNK);
+ 				pu_sent = 0;
+ 				if (!pu_held) {
+ 					break;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index cbf29f8..8a5aa78 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1746,6 +1746,7 @@ void fuxi_storage_probe(void)
+ 
+ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
++static uint64_t _Atomic sweet_log_done;     /* 0258: bytes whose writer has stored them (sweet_log_copy) */
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ 
+@@ -1772,6 +1773,7 @@ sweet_log_put(const char *c, int size)
+     __asm__ volatile("dc cvac, %0" :: "r"(&sweet_log_total) : "memory");
+     __asm__ volatile("dsb sy" ::: "memory");
+ #endif
++	os_atomic_add(&sweet_log_done, (uint64_t)size, release);
+ }
+ 
+ /* 0208: each line starts with "[ssssss.mmm] ", the time since the first log byte. */
+@@ -1830,16 +1832,22 @@ sweet_log_append(const char *c, int size)
+ }
+ 
+ /*
+- * Copy console bytes [*pos, total) (at most max) for live log streaming
+- * (sweet_usb.c). A reader that fell more than the ring behind skips ahead.
++ * Copy console bytes [*pos, end) (at most max) for live log streaming
++ * (sweet_usb.c, pandora_usb.c). A reader that fell more than the ring behind skips ahead.
+  * Returns the byte count; *pos advances.
++ * 0258: end is the last moment seen when every byte taken had been stored (sweet_log_done
++ * == sweet_log_total): sweet_log_put takes its place before it stores the bytes, and usb9's
++ * serial log got 13 NULs where a timestamp was still to come. sweet_log_copy_any goes up to
++ * every byte taken, for the last copy before a reset.
+  */
+-uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++static uint64_t sweet_log_safe;
+ 
+-uint32_t
+-sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
++static uint32_t
++sweet_log_copy_to(uint64_t *pos, char *out, uint32_t max, uint64_t total)
+ {
+-	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	if (total < *pos) {
++		return 0;
++	}
+ 	if (total - *pos > SWEET_LOG_SIZE) {
+ 		*pos = total - SWEET_LOG_SIZE;
+ 	}
+@@ -1851,6 +1859,28 @@ sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
+ 	return n;
+ }
+ 
++uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++
++uint32_t
++sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
++{
++	const uint64_t done = os_atomic_load(&sweet_log_done, acquire);
++	const uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	uint64_t safe = __atomic_load_n(&sweet_log_safe, __ATOMIC_RELAXED);
++	while (done == total && safe < total &&
++	    !__atomic_compare_exchange_n(&sweet_log_safe, &safe, total, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++	}
++	return sweet_log_copy_to(pos, out, max, __atomic_load_n(&sweet_log_safe, __ATOMIC_RELAXED));
++}
++
++uint32_t sweet_log_copy_any(uint64_t *pos, char *out, uint32_t max);
++
++uint32_t
++sweet_log_copy_any(uint64_t *pos, char *out, uint32_t max)
++{
++	return sweet_log_copy_to(pos, out, max, os_atomic_load(&sweet_log_total, relaxed));
++}
++
+ uint64_t sweet_log_position(void);
+ 
+ uint64_t
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index b544bf3..dd3f537 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -37,9 +37,14 @@
+ #include <kern/work_interval.h>
+ 
+ #include <libkern/libkern.h>
+-
+-int
+-work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
++#if defined(PANDORA)
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <os/atomic_private.h>
++#endif
++
++static int
++work_interval_ctl_inner(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+ {
+ 	uint32_t        operation = uap->operation;
+@@ -265,9 +270,83 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		break;
+ 
++#if defined(PANDORA)
++	case WORK_INTERVAL_OPERATION_INSTANCE_START:
++	case WORK_INTERVAL_OPERATION_INSTANCE_UPDATE:
++	case WORK_INTERVAL_OPERATION_INSTANCE_FINISH: {
++		/* 0322: as the 20H392 kernelcache: an update or finish of an instance never started is a no-op; a start
++		 * copies the instance back with the ID the performance controller gave it. */
++		struct work_interval_instance_params instance;
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 || uap->len < sizeof(instance)) {
++			return EINVAL;
++		}
++		if ((error = copyin(uap->arg, &instance, sizeof(instance)))) {
++			return error;
++		}
++		const bool start = operation == WORK_INTERVAL_OPERATION_INSTANCE_START;
++		if (!start && instance.wiip_instance_id == 0) {
++			break;
++		}
++		struct kern_work_interval_instance_args instance_args = {
++			.work_interval_id = uap->work_interval_id,
++			.instance_id = instance.wiip_instance_id,
++			.start = instance.wiip_start,
++			.finish = instance.wiip_finish,
++			.deadline = instance.wiip_deadline,
++			.complexity = instance.wiip_complexity,
++			.create_flags = instance.wiip_create_flags,
++		};
++		kret = kern_work_interval_instance_ctl(current_thread(),
++		    operation - WORK_INTERVAL_OPERATION_INSTANCE_START, &instance_args);
++		if (kret != KERN_SUCCESS) {
++			return EINVAL;
++		}
++		if (start) {
++			instance.wiip_instance_id = instance_args.instance_id;
++			error = copyout(&instance, uap->arg, sizeof(instance));
++		}
++		break;
++	}
++#endif /* PANDORA */
++
+ 	default:
+ 		return ENOTSUP;
+ 	}
+ 
+ 	return error;
+ }
++
++#if defined(PANDORA)
++/*
++ * 0321: which processes create work intervals, with what flags, and what they get: every create, the first 200;
++ * other operations only when they fail, the first 100. CoreAnimation's render server should create one per display
++ * (CA_RENDER_SERVER with a thread group, 0x20000002) and report each frame through it.
++ */
++static uint32_t pandora_wi_creates, pandora_wi_fails;
++#endif
++
++int
++work_interval_ctl(proc_t p, struct work_interval_ctl_args *uap, int32_t *retval)
++{
++	const int error = work_interval_ctl_inner(p, uap, retval);
++#if defined(PANDORA)
++	char name[32];
++	if (uap->operation == WORK_INTERVAL_OPERATION_CREATE2 || uap->operation == WORK_INTERVAL_OPERATION_CREATE) {
++		if (os_atomic_inc(&pandora_wi_creates, relaxed) <= 200) {
++			struct work_interval_create_params params = {};
++			if (uap->arg != USER_ADDR_NULL && uap->len >= sizeof(params)) {
++				(void)copyin(uap->arg, &params, sizeof(params));
++			}
++			proc_selfname(name, sizeof(name));
++			printf("PANDORA WI: %s[%d] tid %llu create op %u flags %#x -> %d (id %llu port %#x)\n", name,
++			    proc_selfpid(), thread_tid(current_thread()), uap->operation, params.wicp_create_flags, error,
++			    params.wicp_id, params.wicp_port);
++		}
++	} else if (error != 0 && os_atomic_inc(&pandora_wi_fails, relaxed) <= 100) {
++		proc_selfname(name, sizeof(name));
++		printf("PANDORA WI: %s[%d] op %u id %#llx -> %d\n", name, proc_selfpid(), uap->operation,
++		    uap->work_interval_id, error);
++	}
++#endif
++	return error;
++}
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 8e0137d..3a54491 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4595,6 +4595,36 @@ reconstitute_code_signature(
+ 	return 0;
+ }
+ 
++#include <pexpert/pexpert.h>
++
++/*
++ * PANDORA (0284): boot-arg pandora_cslog=NAME logs each code signature a process of that name adds (the images
++ * dyld maps outside the shared cache: plug-ins, bundles), with the result.
++ */
++static void
++pandora_cslog(struct vnode *vp, int error)
++{
++	static int state;                       /* 0 not read yet, 1 off, 2 on */
++	static char want[32];
++	if (state == 0) {
++		state = PE_parse_boot_arg_str("pandora_cslog", want, sizeof(want)) && want[0] ? 2 : 1;
++	}
++	if (state != 2) {
++		return;
++	}
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	if (strncmp(name, want, sizeof(name)) != 0) {
++		return;
++	}
++	char path[256];
++	int len = sizeof(path);
++	if (vn_getpath(vp, path, &len) != 0) {
++		strlcpy(path, "?", sizeof(path));
++	}
++	printf("PANDORA CS: %s adds the signature of %s: %d\n", name, path, error);
++}
++
+ int
+ ubc_cs_blob_add(
+ 	struct vnode    *vp,
+@@ -5019,6 +5049,7 @@ ubc_cs_blob_add(
+ 	error = 0;      /* success ! */
+ 
+ out:
++	pandora_cslog(vp, error);
+ 	if (error) {
+ 		if (error != EAGAIN) {
+ 			printf("check_signature[pid: %d]: error = %d\n", proc_getpid(current_proc()), error);
+diff --git a/bsd/sys/work_interval.h b/bsd/sys/work_interval.h
+index 940c2f5..15d96ff 100644
+--- a/bsd/sys/work_interval.h
++++ b/bsd/sys/work_interval.h
+@@ -293,6 +293,13 @@ int     work_interval_leave(void);
+ #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
+ #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
+ #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
++#if defined(PANDORA)
++/* 0322: the instance operations of iOS 16 (libsystem_kernel work_interval_instance_*), arg a
++ * work_interval_instance_params; left out of the open-source release. */
++#define WORK_INTERVAL_OPERATION_INSTANCE_START   0x00000006
++#define WORK_INTERVAL_OPERATION_INSTANCE_UPDATE  0x00000007
++#define WORK_INTERVAL_OPERATION_INSTANCE_FINISH  0x00000008
++#endif
+ 
+ #define WORK_INTERVAL_NAME_MAX  32
+ #define WORK_INTERVAL_WORKLOAD_ID_NAME_MAX  64
+@@ -324,6 +331,20 @@ struct work_interval_notification {
+ };
+ typedef struct work_interval_notification *work_interval_notification_t;
+ 
++#if defined(PANDORA)
++/* 0322: libsystem_kernel's 56-byte instance (work_interval_instance_alloc), passed whole to operations 6-8. */
++struct work_interval_instance_params {
++	uint64_t        wiip_work_interval_id;
++	uint64_t        wiip_instance_id;       /* out at start; update and finish need it */
++	uint64_t        wiip_start;
++	uint64_t        wiip_finish;
++	uint64_t        wiip_deadline;
++	uint64_t        wiip_complexity;
++	uint32_t        wiip_create_flags;
++	uint32_t        wiip_reserved;
++};
++#endif
++
+ struct work_interval_create_params {
+ 	uint64_t        wicp_id;          /* in/out param */
+ 	mach_port_name_t wicp_port;       /* in/out param */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 6699698..5fe5b8c 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4940,13 +4940,78 @@ open_extended(proc_t p, struct open_extended_args *uap, int32_t *retval)
+ 	return ciferror;
+ }
+ 
++#if defined(PANDORA)
++/*
++ * PANDORA (0323): boot-arg pandora_pathlog=NAME:TEXT logs each open (plain or data-protected) or mkdir of a
++ * process named NAME that fails on a path containing TEXT, or on a name relative to a directory whose path
++ * contains it, with the directory, the flags, the protection class and the error; the first 400. (Without
++ * ":TEXT" pandora_pathlog keeps 0285's meaning below.) A mkdir of something that exists is not logged.
++ */
++static void
++pandora_pathlog_failed(vfs_context_t ctx, const char *op, int fd, user_addr_t path, enum uio_seg segflg,
++    int flags, int class, int error)
++{
++	static int state;                       /* 0 not read yet, 1 off, 2 on */
++	static char want[32], text[32];
++	static uint32_t lines;
++	if (error == 0) {
++		return;
++	}
++	if (state == 0) {
++		char arg[64];
++		state = 1;
++		if (PE_parse_boot_arg_str("pandora_pathlog", arg, sizeof(arg))) {
++			for (size_t i = 0; arg[i] != 0 && i < sizeof(want) - 1; i++) {
++				if (arg[i] == ':') {
++					memcpy(want, arg, i);
++					strlcpy(text, arg + i + 1, sizeof(text));
++					state = want[0] && text[0] ? 2 : 1;
++					break;
++				}
++			}
++		}
++	}
++	if (state != 2 || lines >= 400) {
++		return;
++	}
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	if (strncmp(name, want, sizeof(name)) != 0) {
++		return;
++	}
++	char p[256];
++	size_t len = 0;
++	if ((segflg == UIO_SYSSPACE ? copystr(CAST_DOWN(void *, path), p, sizeof(p), &len) :
++	    copyinstr(path, p, sizeof(p), &len)) != 0) {
++		return;
++	}
++	char dir[256] = "";
++	if (p[0] != '/' && fd != AT_FDCWD) {
++		vnode_t dvp = NULLVP;
++		if (vnode_getfromfd(ctx, fd, &dvp) == 0) {
++			int dlen = sizeof(dir);
++			if (vn_getpath(dvp, dir, &dlen) != 0) {
++				dir[0] = 0;
++			}
++			vnode_put(dvp);
++		}
++	}
++	if (strnstr(p, text, sizeof(p)) == NULL && strnstr(dir, text, sizeof(dir)) == NULL) {
++		return;
++	}
++	lines++;
++	printf("PANDORA PATH: %s %s %s%s%s flags %#x class %d -> %d\n", name, op, dir, dir[0] ? "/" : "", p,
++	    flags, class, error);
++}
++#endif /* PANDORA */
++
+ /*
+  * Go through the data-protected atomically controlled open (2)
+  *
+  * int open_dprotected_np(user_addr_t path, int flags, int class, int dpflags, int mode)
+  */
+ static int
+-openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
++openat_dprotected_internal1(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+     int class, int dpflags, int fd, int authfd, enum uio_seg segflg, int *retval)
+ {
+ 	/*
+@@ -5008,6 +5073,17 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
+ 	return error;
+ }
+ 
++static int
++openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
++    int class, int dpflags, int fd, int authfd, enum uio_seg segflg, int *retval)
++{
++	int error = openat_dprotected_internal1(ctx, path, flags, mode, class, dpflags, fd, authfd, segflg, retval);
++#if defined(PANDORA)
++	pandora_pathlog_failed(ctx, "open_dprotected", fd, path, segflg, flags, class, error);
++#endif
++	return error;
++}
++
+ int
+ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, int32_t *retval)
+ {
+@@ -5030,10 +5106,45 @@ open_dprotected_np(__unused proc_t p, struct open_dprotected_np_args *uap, int32
+ 	           uap->class, uap->dpflags, AT_FDCWD, AUTH_OPEN_NOAUTHFD, UIO_USERSPACE, retval);
+ }
+ 
++#if defined(PANDORA)
++/*
++ * PANDORA (0285): boot-arg pandora_pathlog=NAME logs each open, access or stat by a process of that name of a path
++ * containing "Plug-Ins" or "VirtualAudio" (which audio plug-ins mediaserverd looks at).
++ */
++static void
++pandora_pathlog(const char *op, user_addr_t path, enum uio_seg segflg)
++{
++	static int state;                       /* 0 not read yet, 1 off, 2 on */
++	static char want[32];
++	if (state == 0) {
++		state = PE_parse_boot_arg_str("pandora_pathlog", want, sizeof(want)) && want[0] ? 2 : 1;
++	}
++	if (state != 2) {
++		return;
++	}
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	if (strncmp(name, want, sizeof(name)) != 0) {
++		return;
++	}
++	char p[256];
++	size_t len = 0;
++	int e = segflg == UIO_SYSSPACE ? copystr(CAST_DOWN(void *, path), p, sizeof(p), &len) :
++	    copyinstr(path, p, sizeof(p), &len);
++	if (e != 0 || (strnstr(p, "Plug-Ins", sizeof(p)) == NULL && strnstr(p, "VirtualAudio", sizeof(p)) == NULL)) {
++		return;
++	}
++	printf("PANDORA PATH: %s %s %s\n", name, op, p);
++}
++#endif /* PANDORA */
++
+ static int
+-openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
++openat_internal1(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+     int fd, enum uio_seg segflg, int *retval)
+ {
++#if defined(PANDORA)
++	pandora_pathlog("open", path, segflg);
++#endif
+ 	struct filedesc *fdp = &vfs_context_proc(ctx)->p_fd;
+ 	struct {
+ 		struct vnode_attr va;
+@@ -5063,6 +5174,17 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+ 	return error;
+ }
+ 
++static int
++openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
++    int fd, enum uio_seg segflg, int *retval)
++{
++	int error = openat_internal1(ctx, path, flags, mode, fd, segflg, retval);
++#if defined(PANDORA)
++	pandora_pathlog_failed(ctx, "open", fd, path, segflg, flags, -1, error);
++#endif
++	return error;
++}
++
+ int
+ open(proc_t p, struct open_args *uap, int32_t *retval)
+ {
+@@ -6776,6 +6898,9 @@ static int
+ faccessat_internal(vfs_context_t ctx, int fd, user_addr_t path, int amode,
+     int flag, enum uio_seg segflg)
+ {
++#if defined(PANDORA)
++	pandora_pathlog("access", path, segflg);
++#endif
+ 	int error;
+ 	struct nameidata nd;
+ 	int niopts;
+@@ -6885,6 +7010,9 @@ fstatat_internal(vfs_context_t ctx, user_addr_t path, user_addr_t ub,
+     user_addr_t xsecurity, user_addr_t xsecurity_size, int isstat64,
+     enum uio_seg segflg, int fd, int flag)
+ {
++#if defined(PANDORA)
++	pandora_pathlog("stat", path, segflg);
++#endif
+ 	struct nameidata nd;
+ 	int follow;
+ 	union {
+@@ -9716,7 +9844,7 @@ renameat(__unused proc_t p, struct renameat_args *uap, __unused int32_t *retval)
+  */
+ /* ARGSUSED */
+ static int
+-mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
++mkdir1at1(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
+     enum uio_seg segflg)
+ {
+ 	vnode_t vp, dvp;
+@@ -9831,6 +9959,19 @@ out:
+ 	return error;
+ }
+ 
++static int
++mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
++    enum uio_seg segflg)
++{
++	int error = mkdir1at1(ctx, path, vap, fd, segflg);
++#if defined(PANDORA)
++	if (error != EEXIST) {
++		pandora_pathlog_failed(ctx, "mkdir", fd, path, segflg, 0, -1, error);
++	}
++#endif
++	return error;
++}
++
+ /*
+  * mkdir_extended: Create a directory; with extended security (ACL).
+  *
+diff --git a/iokit/Kernel/arm/PandoraAdrenoGpu.cpp b/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
+index 6bb5fa6..427db6d 100644
+--- a/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
++++ b/iokit/Kernel/arm/PandoraAdrenoGpu.cpp
+@@ -42,6 +42,8 @@ int pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token
+ int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
+ int pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
+ int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
++void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
++    unsigned n);
+ int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
+ uint64_t pandora_gpu_timestamp(void);
+ uint32_t pandora_gpu_chip_id(void);
+@@ -223,15 +225,18 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
+ 		}
+ 		const vm_size_t list = a.buffer_count * sizeof(uint64_t);
+ 		uint64_t *iova = (uint64_t *)IOMallocData(list), *bytes = (uint64_t *)IOMallocData(list);
++		uint64_t *handle = (uint64_t *)IOMallocData(list);     /* 0327 */
+ 		int err = ENOMEM;
+ 		NativeAdrenoAbiSubmitReply r = { 0 };
+-		if (iova != nullptr && bytes != nullptr) {
++		if (iova != nullptr && bytes != nullptr && handle != nullptr) {
+ 			for (unsigned i = 0; i < a.buffer_count; i++) {
+ 				NativeAdrenoAbiSubmitBuffer b;
+ 				memcpy(&b, in + head + i * sizeof(b), sizeof(b));
+ 				iova[i] = b.iova;
+ 				bytes[i] = b.bytes;
++				handle[i] = b.handle;
+ 			}
++			pandora_gpu_check_handles(client_, handle, iova, bytes, a.buffer_count);
+ 			err = pandora_gpu_submit(client_, iova, bytes, a.buffer_count, &r.fence);
+ 		}
+ 		if (iova != nullptr) {
+@@ -240,6 +245,9 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
+ 		if (bytes != nullptr) {
+ 			IOFreeData(bytes, list);
+ 		}
++		if (handle != nullptr) {
++			IOFreeData(handle, list);
++		}
+ 		memcpy(out, &r, sizeof(r));
+ 		return pandora_gpu_ret(err);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 0adc798..e5eb05e 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -46,10 +46,35 @@ private:
+ 	static unsigned estimatePercent(unsigned mv);
+ #if defined(PANDORA)
+ 	void publishPandora(const struct pandora_battery &b);
++public:
++	void pollNow(void);
+ #endif
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
++#if defined(PANDORA)
++/* The running instance, for pandora_battery_changed (bsd/dev: charger plugged, gauge read changed). */
++static SweetBattery *gPandoraBattery;
++
++/* The timer fires now instead of at its next 20 s; it rearms itself after the poll. */
++void
++SweetBattery::pollNow(void)
++{
++	if (fRunning && fTimer) {
++		fTimer->setTimeoutMS(1);
++	}
++}
++
++extern "C" void
++pandora_battery_changed(void)
++{
++	SweetBattery *battery = gPandoraBattery;
++	if (battery) {
++		battery->pollNow();
++	}
++}
++#endif
++
+ bool
+ SweetBattery::init(OSDictionary *dictionary)
+ {
+@@ -368,6 +393,9 @@ SweetBattery::start(IOService *provider)
+ 			fTimerAdded = true;
+ 			fRunning = true;
+ 			fTimer->setTimeoutMS(SWEET_BATTERY_POLL_MS);
++#if defined(PANDORA)
++			gPandoraBattery = this;
++#endif
+ 		} else {
+ 			fReal = false;
+ 			poll();
+@@ -397,6 +425,9 @@ SweetBattery::stopPolling(OSObject *owner, void *, void *, void *, void *)
+ 	if (!self) {
+ 		return kIOReturnBadArgument;
+ 	}
++#if defined(PANDORA)
++	gPandoraBattery = NULL;
++#endif
+ 	self->fRunning = false;
+ 	self->fTimer->cancelTimeout();
+ 	self->fTimer->disable();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bdeaa33..b8e20ec 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -58,6 +58,81 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #if defined(PANDORA)
+ extern "C" uint8_t *pandora_fbdump_begin(uint32_t *cap);       /* bsd/dev/sweet_ufs.c */
+ extern "C" void pandora_fbdump_commit(uint32_t len);
++
++/*
++ * 0308: screen shots (bsd/dev/pandora_files.c, on volume up + volume down). The frame the pipes were last given
++ * (scanPresent; held here until the next one), or the panel memory while the pipes read that, copied whole.
++ */
++static IOLock *pandora_shot_lock;
++static SweetSurface *pandora_shot_surface;      /* retained; NULL: the panel memory is on screen */
++static uintptr_t pandora_shot_panel;
++static uint32_t pandora_shot_panel_w, pandora_shot_panel_h, pandora_shot_panel_rb;
++
++static void
++pandora_shot_note(SweetSurface *s)
++{
++	if (pandora_shot_lock == NULL) {
++		return;
++	}
++	if (s != NULL) {
++		s->retain();
++	}
++	IOLockLock(pandora_shot_lock);
++	SweetSurface *old = pandora_shot_surface;
++	pandora_shot_surface = s;
++	IOLockUnlock(pandora_shot_lock);
++	if (old != NULL) {
++		old->release();
++	}
++}
++
++extern "C" void *pandora_shot_take(uint32_t *len, uint32_t *w, uint32_t *h);
++extern "C" void pandora_shot_free(void *p, uint32_t len);
++
++/* What is on screen as tightly packed BGRA (free it with pandora_shot_free), or NULL. */
++void *
++pandora_shot_take(uint32_t *len, uint32_t *w, uint32_t *h)
++{
++	if (pandora_shot_lock == NULL) {
++		return NULL;
++	}
++	IOLockLock(pandora_shot_lock);
++	SweetSurface *s = pandora_shot_surface;
++	if (s != NULL) {
++		s->retain();
++	}
++	IOLockUnlock(pandora_shot_lock);
++	uintptr_t base = pandora_shot_panel;
++	uint32_t width = pandora_shot_panel_w, height = pandora_shot_panel_h, rowBytes = pandora_shot_panel_rb;
++	if (s != NULL) {
++		base = s->kernelAddress();
++		base = base != 0 ? base + s->offset : 0;
++		width = s->width;
++		height = s->height;
++		rowBytes = s->bytesPerRow;
++	}
++	const uint64_t n = (uint64_t)width * height * 4;
++	uint8_t *out = NULL;
++	if (base != 0 && width != 0 && height != 0 && rowBytes >= width * 4 && n <= (64u << 20)) {
++		out = (uint8_t *)IOMallocData((vm_size_t)n);
++	}
++	for (uint32_t y = 0; out != NULL && y < height; y++) {
++		memcpy(out + (uint64_t)y * width * 4, (const void *)(base + (uint64_t)y * rowBytes), (size_t)width * 4);
++	}
++	OSSafeReleaseNULL(s);
++	if (out != NULL) {
++		*len = (uint32_t)n;
++		*w = width;
++		*h = height;
++	}
++	return out;
++}
++
++void
++pandora_shot_free(void *p, uint32_t len)
++{
++	IOFreeData(p, len);
++}
+ extern "C" void pandora_dpu_probe(uint64_t fb);                 /* bsd/dev/pandora_dpu.c (0215) */
+ /* bsd/dev/pandora_dpu.c (0217): the pipes scan out a surface themselves. */
+ extern "C" int pandora_scanout_init(void);
+@@ -69,6 +144,10 @@ extern "C" bool pandora_scanout_current(uint32_t addr);
+ extern "C" bool pandora_scanout_ready(void);
+ extern "C" void pandora_scanout_counts(uint64_t *shows, uint64_t *faults);
+ extern "C" bool pandora_scanout_flushed(void);
++extern "C" int pandora_scanout_irq(void);                        /* 0221 */
++extern "C" void pandora_scanout_irq_attach(void (*enable)(void));
++extern "C" bool pandora_scanout_wait(uint32_t want, uint64_t limit_ns);
++extern "C" void pandora_scanout_irq_counts(uint64_t out[5]);
+ #define SWEET_SCAN_MAPS 6
+ 
+ /* Dump header (block 0 of the dump area); frames follow at 4096, BGRA, tightly packed. */
+@@ -206,6 +285,7 @@ sweet_fb_over(uint32_t s, uint32_t d)
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOFilterInterruptEventSource.h>
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+@@ -354,6 +434,8 @@ public:
+ 	void scanPanel(void);
+ 	void scanTick(void);
+ 	bool scanSettle(void);
++	bool scanIrqFilter(IOFilterInterruptEventSource *source);
++	void scanIrqAction(IOInterruptEventSource *source, int count);
+ 	void presentLoop(void);
+ 	void displayOff(void);
+ 	bool swapDone(uint32_t id, uint32_t type);
+@@ -787,6 +869,31 @@ sweet_fb_present_thread(void *arg, wait_result_t)
+ {
+ 	static_cast<AppleCLCD *>(arg)->presentLoop();
+ }
++
++/* 0221: the display's interrupt (CTL0 frame start); bsd/dev/pandora_dpu.c enables it once the pipes are ours. */
++static IOFilterInterruptEventSource *gSweetScanIrq;
++
++static void
++sweet_scan_irq_enable(void)
++{
++	if (gSweetScanIrq != NULL) {
++		gSweetScanIrq->enable();
++	}
++}
++
++bool
++AppleCLCD::scanIrqFilter(IOFilterInterruptEventSource *source)
++{
++	if (pandora_scanout_irq() != 0) {
++		source->disable();   /* the line stayed up for another MDSS block: polling from now on */
++	}
++	return false;
++}
++
++void
++AppleCLCD::scanIrqAction(IOInterruptEventSource *, int)
++{
++}
+ #endif
+ 
+ bool
+@@ -850,6 +957,13 @@ AppleCLCD::start(IOService *provider)
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++#if defined(PANDORA)
++	pandora_shot_lock = IOLockAlloc();
++	pandora_shot_panel = fPixels;
++	pandora_shot_panel_w = fWidth;
++	pandora_shot_panel_h = fHeight;
++	pandora_shot_panel_rb = fRowBytes;
++#endif
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -880,6 +994,21 @@ AppleCLCD::start(IOService *provider)
+ #endif
+ 
+ #if defined(PANDORA)
++	if (provider->getProperty("IOInterruptSpecifiers") != NULL) {
++		IOFilterInterruptEventSource *irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
++		    OSMemberFunctionCast(IOInterruptEventSource::Action, this, &AppleCLCD::scanIrqAction),
++		    OSMemberFunctionCast(IOFilterInterruptEventSource::Filter, this, &AppleCLCD::scanIrqFilter), provider, 0);
++		if (irq != NULL && fWorkLoop->addEventSource(irq) == kIOReturnSuccess) {
++			irq->disable();
++			gSweetScanIrq = irq;
++			pandora_scanout_irq_attach(sweet_scan_irq_enable);
++		} else {
++			IOLog("SWEET FB: display interrupt source refused: frame starts by polling\n");
++			OSSafeReleaseNULL(irq);
++		}
++	} else {
++		IOLog("SWEET FB: no display interrupt in the device tree: frame starts by polling\n");
++	}
+ 	{
+ 		thread_t t;
+ 		if (kernel_thread_start(sweet_fb_present_thread, this, &t) != KERN_SUCCESS) {
+@@ -1336,6 +1465,9 @@ AppleCLCD::scanPresent(const uint8_t *rec, uint32_t mask)
+ 	sweet_scan_hold(s);
+ 	fScanQueued = s;
+ 	fScanQueuedAddr = iova + s->offset;
++#if defined(PANDORA)
++	pandora_shot_note(s);
++#endif
+ 	fScanToPanel = false;
+ 	s->release();
+ 	return true;
+@@ -1362,6 +1494,9 @@ AppleCLCD::scanTick(void)
+ 			sweet_scan_drop(&fScanShown);
+ 			sweet_scan_drop(&fScanQueued);
+ 			fScanToPanel = false;
++#if defined(PANDORA)
++			pandora_shot_note(NULL);
++#endif
+ 		}
+ 		return;
+ 	}
+@@ -1385,12 +1520,8 @@ AppleCLCD::scanSettle(void)
+ 	}
+ 	const uint32_t want = fScanToPanel ? 0 : fScanQueuedAddr;
+ 	const uint64_t t0 = mach_absolute_time();
+-	uint64_t limit;
+-	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &limit);
+-	bool on;
+-	while (!(on = pandora_scanout_flushed() && pandora_scanout_current(want)) && mach_absolute_time() - t0 < limit) {
+-		delay(250);     /* a sleep, not a spin */
+-	}
++	/* 0221: asleep until the frame start that takes it (an interrupt), polling every 250 us without one. */
++	const bool on = pandora_scanout_wait(want, 50 * NSEC_PER_MSEC);
+ 	const uint64_t took = mach_absolute_time() - t0;
+ 	fLatchTime += took;
+ 	fLatchMax = MAX(fLatchMax, took);
+@@ -1941,6 +2072,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    screenAvg / 1000, screenMax / 1000);
+ 		fScreenSum = fScreenMax = 0;
+ 		fScreenCount = 0;
++		uint64_t irq[5];
++		pandora_scanout_irq_counts(irq);
++		IOLog("SWEET FB: display interrupts %llu (%llu frame starts); frame waits slept %llu, taken without the "
++		    "interrupt %llu, polled %llu\n", irq[0], irq[1], irq[2], irq[3], irq[4]);
+ #endif
+ 		uint64_t gpu_ns, cpu_ns;
+ 		absolutetime_to_nanoseconds(fGpuTime, &gpu_ns);
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index efdec4c..fb9a36a 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -9,6 +9,12 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#if defined(PANDORA)
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOKitKeys.h>
++#include <sys/proc.h>
++#endif
+ 
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+@@ -129,4 +135,70 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+  * "compatible" string and "model" (D22AP / iPhone10,3 in the ADT), which
+  * is what the iPhone userland (MobileGestalt) expects.
+  */
++#if defined(PANDORA)
++/*
++ * 0314: Apple's FairPlay driver by its class names, refusing every call. The real one
++ * (com.apple.driver.FairPlayIOKit) works with keys this SoC does not have; without any, fairplayd exits at
++ * start and the requests to its ports (locationd's FairPlay signer among them) wait for good. With this one
++ * fairplayd runs and answers them with its own errors. The first 64 calls are logged.
++ */
++class com_apple_driver_FairPlayIOKit : public IOService {
++	OSDeclareDefaultStructors(com_apple_driver_FairPlayIOKit);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(com_apple_driver_FairPlayIOKit, IOService);
++
++bool
++com_apple_driver_FairPlayIOKit::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "com_apple_driver_FairPlayIOKitUserClient");
++	registerService();
++	IOLog("PANDORA FAIRPLAY: driver registered (every call answers unsupported)\n");
++	return true;
++}
++
++class com_apple_driver_FairPlayIOKitUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(com_apple_driver_FairPlayIOKitUserClient);
++
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(com_apple_driver_FairPlayIOKitUserClient, IOUserClient);
++
++IOReturn
++com_apple_driver_FairPlayIOKitUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++com_apple_driver_FairPlayIOKitUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	static uint32_t logged;
++	if (logged < 64) {
++		logged++;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("PANDORA FAIRPLAY: %s sel %u in %u/%u out %u/%u -> unsupported\n", name, selector,
++		    args->scalarInputCount, args->structureInputDescriptor != NULL ?
++		    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputDescriptor != NULL ?
++		    (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize);
++	}
++	args->scalarOutputCount = 0;
++	return kIOReturnUnsupported;
++}
++#endif /* PANDORA */
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 69102d8..dffadb4 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -73,6 +73,46 @@ static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
++
++/* 0311: per-process counts of what is done with surfaces; a summary every 300 calls. */
++enum { SN_CREATE, SN_LOCK, SN_UNLOCK, SN_UNLOCK_RO, SN_USE_INC, SN_USE_DEC, SN_USE_MISSED, SN_KINDS };
++static IOLock *sweet_note_lock;
++
++/* Counts KIND for the calling process; true when the caller is Settings (Preferences). */
++static bool
++sweet_note(unsigned kind)
++{
++	static struct {
++		char name[20];
++		uint32_t n[SN_KINDS];
++	} who[10];
++	static uint32_t calls;
++	char name[20];
++	proc_selfname(name, sizeof(name));
++	if (sweet_note_lock == NULL) {
++		return false;
++	}
++	IOLockLock(sweet_note_lock);
++	unsigned i = 0;
++	while (i < 10 && who[i].name[0] != 0 && strncmp(who[i].name, name, sizeof(name)) != 0) {
++		i++;
++	}
++	if (i == 10) {
++		i = 9;                          /* the last row takes everyone else */
++	} else if (who[i].name[0] == 0) {
++		strlcpy(who[i].name, name, sizeof(who[i].name));
++	}
++	who[i].n[kind]++;
++	if (++calls % 300 == 0) {
++		for (unsigned k = 0; k < 10 && who[k].name[0] != 0; k++) {
++			IOLog("SWEET SURF: after %u: %s create %u lock %u unlock %u (read-only %u) use +%u -%u missed %u\n", calls,
++			    who[k].name, who[k].n[SN_CREATE], who[k].n[SN_LOCK], who[k].n[SN_UNLOCK], who[k].n[SN_UNLOCK_RO],
++			    who[k].n[SN_USE_INC], who[k].n[SN_USE_DEC], who[k].n[SN_USE_MISSED]);
++		}
++	}
++	IOLockUnlock(sweet_note_lock);
++	return strcmp(name, "Preferences") == 0;
++}
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+@@ -380,6 +420,12 @@ sweet_surface_init_lock(void)
+ 			IOLockFree(lock);
+ 		}
+ 	}
++	if (sweet_note_lock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_note_lock)) {
++			IOLockFree(lock);
++		}
++	}
+ }
+ 
+ static SweetSurface *
+@@ -921,10 +967,16 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			}
+ 		}
+ 	}
+-	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
++	static uint32_t prefsCreates;
++	const bool prefs = sweet_note(SN_CREATE) && prefsCreates < 40;
++	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64 || prefs) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+-		sweet_surface_creates_logged++;
++		if (prefs) {
++			prefsCreates++;
++		} else {
++			sweet_surface_creates_logged++;
++		}
+ 		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
+ 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+ 		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
+@@ -1016,6 +1068,15 @@ IOSurfaceRootUserClient::trapUnuseCount(void *id, __unused void *category, void
+ 	return useCount((uint32_t)(uintptr_t)id, -1);
+ }
+ 
++/* 0310: who calls traps 0/1. HOW: 0 not this client's surface, 1 counted, 2 a decrement with nothing to drop. */
++static void
++sweet_use_note(uint32_t id, int delta, int how, uint32_t uses)
++{
++	(void)id;
++	(void)uses;
++	(void)sweet_note(how != 1 ? SN_USE_MISSED : delta > 0 ? SN_USE_INC : SN_USE_DEC);
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::useCount(uint32_t id, int delta)
+ {
+@@ -1023,15 +1084,19 @@ IOSurfaceRootUserClient::useCount(uint32_t id, int delta)
+ 	SweetSurfaceRef *ref = findRef(id, NULL);
+ 	if (ref == NULL) {
+ 		IOLockUnlock(fLock);
++		sweet_use_note(id, delta, 0, 0);
+ 		return kIOReturnNotFound;
+ 	}
+ 	if (delta < 0 && ref->uses == 0) {
+ 		IOLockUnlock(fLock);
++		sweet_use_note(id, delta, 2, 0);
+ 		return kIOReturnSuccess;   /* more decrements than increments: nothing of ours to drop */
+ 	}
+ 	ref->uses += delta;
+ 	sweet_surface_use(ref->surface, delta);
++	const uint32_t uses = ref->uses;
+ 	IOLockUnlock(fLock);
++	sweet_use_note(id, delta, 1, uses);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -1078,6 +1143,12 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+  }
+ #endif
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
++	static uint32_t prefsLocks;
++	if (sweet_note(SN_LOCK) && prefsLocks < 60) {
++		prefsLocks++;
++		IOLog("SWEET SURF: Preferences lock %u options %#lx seed %u\n", s->id, (unsigned long)(uintptr_t)options,
++		    *sweet_surface_seed(s));
++	}
+ 	s->release();
+ 	return ret;
+ }
+@@ -1095,6 +1166,12 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ #endif
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+ 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
++	static uint32_t prefsUnlocks;
++	if (sweet_note((uintptr_t)options & kIOSurfaceLockReadOnly ? SN_UNLOCK_RO : SN_UNLOCK) && prefsUnlocks < 60) {
++		prefsUnlocks++;
++		IOLog("SWEET SURF: Preferences unlock %u options %#lx seed %u\n", s->id, (unsigned long)(uintptr_t)options,
++		    *sweet_surface_seed(s));
++	}
+ 	s->release();
+ 	return ret;
+ }
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 52a0c24..9474c0f 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -65,6 +65,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = AppleKeyStore;"
+     "   },"
+     "   {"
++    "     'IOClass'         = 'com_apple_driver_FairPlayIOKit';"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = FairPlayIOKit;"
++    "   },"
++    "   {"
+     "     'IOClass'         = PandoraIpcc;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = PandoraIpcc;"
+diff --git a/osfmk/arm/pandora_perfctl.c b/osfmk/arm/pandora_perfctl.c
+index 9bd4c54..17fade8 100644
+--- a/osfmk/arm/pandora_perfctl.c
++++ b/osfmk/arm/pandora_perfctl.c
+@@ -1,6 +1,6 @@
+ /*
+- * PANDORA performance-controller signals (patch 0205), boot-arg pandora_perfctl (default 1; 0 = off). Read only:
+- * it counts and logs, nothing is changed.
++ * PANDORA performance-controller signals (patch 0205), boot-arg pandora_perfctl (default 1; 0 = off). It counts and
++ * logs; since 0320 it also places thread groups on the two clusters (P-spill, below).
+  *
+  * On an iPhone, Apple's performance controller (CLPC) sets the clocks and which cores each thread group may use.
+  * xnu tells it what runs through sched_perfcontrol_register_callbacks (osfmk/arm/machine_routines_common.c):
+@@ -20,6 +20,8 @@
+  * free again after a minute without time, the name taken again at every switch, 256 process names.
+  */
+ #include <kern/thread.h>
++#include <kern/thread_group.h>
++#include <kern/work_interval.h>
+ #include <kern/task.h>
+ #include <kern/processor.h>
+ #include <kern/cpu_number.h>
+@@ -168,17 +170,78 @@ pctl_work_interval_notify(__unused perfcontrol_state_t state, perfcontrol_work_i
+ 	pctl_frame(wi->start, wi->finish, wi->deadline);
+ }
+ 
++static uint64_t pctl_instance_ids;
++
+ static void
+ pctl_work_interval_ctl(__unused perfcontrol_state_t state, perfcontrol_work_interval_instance_t wi)
+ {
+ 	os_atomic_inc(&pctl_ctls, relaxed);
+-	if (wi->ctl == WORK_INTERVAL_FINISH) {
++	if (wi->ctl == WORK_INTERVAL_START) {
++		/* 0322: the performance controller names each instance (Apple's kernel copies it out after the callout);
++		 * libsystem_kernel skips update and finish while it is 0. */
++		wi->instance_id = os_atomic_inc(&pctl_instance_ids, relaxed);
++	} else if (wi->ctl == WORK_INTERVAL_FINISH) {
+ 		pctl_frame(wi->start, wi->finish, wi->deadline);
+ 	}
+ }
+ 
++/*
++ * 0322: the machine layer of work interval instances (osfmk/kern/work_interval.c kern_work_interval_instance_ctl),
++ * as the 20H392 iPhone10,3 kernelcache's: the instance with the thread's ID and thread group, handed to the
++ * performance controller's work_interval_ctl callout with the thread's perfcontrol state. A start goes in with no
++ * instance ID and no finish and comes back with the ID the controller gave it; an update has no finish.
++ */
++extern sched_perfcontrol_work_interval_ctl_t sched_perfcontrol_work_interval_ctl;   /* machine_routines_common.c */
++
++void
++machine_work_interval_instance_ctl(thread_t thread, uint32_t ctl, struct kern_work_interval_instance_args *args)
++{
++	struct thread_group *tg = thread_group_get(thread);
++	struct perfcontrol_work_interval_instance wi = {
++		.ctl = (work_interval_ctl_t)ctl,
++		.create_flags = args->create_flags,
++		.complexity = args->complexity,
++		.thread_id = thread_tid(thread),
++		.work_interval_id = args->work_interval_id,
++		.instance_id = ctl == WORK_INTERVAL_START ? 0 : args->instance_id,
++		.start = args->start,
++		.finish = ctl == WORK_INTERVAL_FINISH ? args->finish : 0,
++		.deadline = args->deadline,
++		.thread_group_id = tg ? thread_group_get_id(tg) : 0,
++		.thread_group_data = tg ? thread_group_get_machine_data(tg) : NULL,
++	};
++	sched_perfcontrol_work_interval_ctl(&thread->machine.perfctrl_state, &wi);
++	if (ctl == WORK_INTERVAL_START) {
++		args->instance_id = wi.instance_id;
++	}
++}
++
++/*
++ * 0320: P-spill. With two clusters (patch 0320's board config, a device tree from mkadt_pandora.py --amp: the six
++ * Oryon performance cores as the E cluster, the two prime cores as the P cluster) the scheduler is Apple's Edge
++ * scheduler, and its defaults leave placement to the performance controller: every thread group prefers the boot
++ * cluster (E) and E-to-P migration is off, so nothing would run on the prime cores. Without dynamic control
++ * Apple's CLPC recommends "P-spill" (osfmk/kern/thread_group.c, sched_perfcontrol_thread_group_recommend): each
++ * thread group prefers P for its fixed-priority, UI, user-initiated and default work and spills to E when P is busy
++ * and E has a CPU free (the P-to-E edge allows it); utility and background work stays on E
++ * (sched_edge_restrict_ut / _bg). This is that recommendation, made as each thread group is created; registering
++ * makes it for the groups that already exist (thread_group_resync). Boot-arg pandora_pspill=0 leaves the defaults.
++ */
++static bool pctl_pspill;
++static uint64_t pctl_recommended;
++
++static void
++pctl_tg_init(thread_group_data_t data)
++{
++	if (pctl_pspill && data->thread_group_data != NULL) {
++		sched_perfcontrol_thread_group_recommend(data->thread_group_data, CLUSTER_TYPE_P);
++		os_atomic_inc(&pctl_recommended, relaxed);
++	}
++}
++
+ static struct sched_perfcontrol_callbacks pctl_callbacks = {
+ 	.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8,   /* up to work_interval_ctl; 9 would hand us shared-resource flags */
++	.thread_group_init = pctl_tg_init,
+ 	.work_interval_notify = pctl_work_interval_notify,
+ 	.csw = pctl_csw,
+ 	.work_interval_ctl = pctl_work_interval_ctl,
+@@ -193,8 +256,18 @@ pandora_perfctl_start(void)
+ 	if (!on) {
+ 		return;
+ 	}
++	const ml_topology_info_t *t = ml_get_topology_info();
++	int pspill = 1;
++	(void)PE_parse_boot_argn("pandora_pspill", &pspill, sizeof(pspill));
++	pctl_pspill = pspill && t != NULL && t->num_clusters == 2 &&
++	    t->cluster_types == ((1u << CLUSTER_TYPE_E) | (1u << CLUSTER_TYPE_P));
+ 	sched_perfcontrol_register_callbacks(&pctl_callbacks, 0);
+-	printf("PANDORA PCTL: registered as the performance controller (counting only)\n");
++	printf("PANDORA PCTL: registered as the performance controller (%s)\n",
++	    pctl_pspill ? "P-spill thread group placement" : "counting only");
++	if (pctl_pspill) {
++		printf("PANDORA PCTL: P-spill: %llu thread groups so far prefer the P cluster\n",
++		    (unsigned long long)os_atomic_load(&pctl_recommended, relaxed));
++	}
+ }
+ 
+ static const char *const pctl_class_names[PERFCONTROL_CLASS_MAX] = {
+diff --git a/osfmk/arm/pandora_prof.c b/osfmk/arm/pandora_prof.c
+new file mode 100644
+index 0000000..8833293
+--- /dev/null
++++ b/osfmk/arm/pandora_prof.c
+@@ -0,0 +1,644 @@
++/*
++ * PANDORA sampling profiler (patch 0222, call stacks 0223): where one process's threads are, about 1000 times a second,
++ * as Apple's kperf samples on its timers. Boot-arg pandora_prof=NAME (the process, e.g. backboardd; off without it),
++ * pandora_prof_hz (default 1000), pandora_prof_secs (report period, default 10).
++ *
++ * A kernel thread wakes at that rate and sends an interrupt (cpu_xcall) to each other CPU running a thread of the task.
++ * The handler, in that CPU's interrupt context, takes the interrupted state: the user PC when the thread ran user
++ * code; else the kernel PC, LR and the return addresses of up to 5 kernel frame records (inside the thread's kernel
++ * stack). It also counts the sample for the thread and sets the thread's
++ * kperf AST, as kperf's samplers do: before the thread returns to user mode, ast_taken_user calls pandora_prof_ast in
++ * the thread's own context, which may fault, and that walks the user frame records (copyin) for the user call stack,
++ * up to 16 frames, weighted by the samples counted since (one, taken in user code; or those taken in the kernel
++ * before it returned).
++ *
++ * Each period the log gets every kernel chain ("PANDORA PROF KC <n> <pc> <lr> <return>..."), every user call stack
++ * ("PANDORA PROF S <user n> <kernel n> <lr> <pc> <return>...", hex; lr is the leaf's return when the first record
++ * does not hold it, else 0), and dyld's all-image info (each image outside
++ * the shared cache with its load address and path, the shared cache's slide, the kernel's slide), so tools/prof.py
++ * can name them and sum the stacks by function (own and inclusive time, callers). The PCs alone (0222's U/E/K lines)
++ * are in these: a user sample's stack starts at its PC, a kernel sample's at the user PC it entered from (the thread
++ * returns there), its chain at its kernel PC; the log keeps only the last 4 MiB (sweet_log_ring), so not twice.
++ */
++#include <kern/processor.h>
++#include <kern/thread.h>
++#include <kern/task.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/misc_protos.h>
++#include <kern/sched_prim.h>
++#include <kern/kalloc.h>
++#include <arm/cpu_data_internal.h>
++#include <arm/machine_routines.h>
++#include <mach/arm/thread_status.h>
++#include <arm64/proc_reg.h>
++#include <kdp/kdp_dyld.h>
++#include <vm/vm_map.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++extern char *proc_name_address(void *p);
++extern lck_mtx_t tasks_threads_lock;            /* kern/processor.c */
++extern vm_offset_t vm_kernel_slide;
++#define PPROF_NAME      16               /* MAXCOMLEN */
++
++#define PPROF_CPUS      8
++#define PPROF_RING      2048u            /* samples per CPU between two drains (1 s at 1000 Hz) */
++#define PPROF_KDEPTH    6u               /* kernel LR and return addresses of a kernel sample */
++#define PPROF_CHAINS    4096u            /* distinct kernel chains per period */
++#define PPROF_UDEPTH    16u              /* user PC and return addresses of a call stack */
++#define PPROF_STACKS    8192u            /* distinct user call stacks per period */
++#define PPROF_SRING     4096u            /* call stacks between two drains */
++#define PPROF_SLINES    6000u            /* call stacks logged per period */
++#define PPROF_KLINES    3000u            /* kernel chains logged per period */
++#define PPROF_PEND      512u             /* threads with samples awaiting their call stack */
++#define PPROF_PROBE     8u
++
++struct pprof_sample {
++	uint64_t pc;            /* user PC, or kernel PC when !user */
++	uint64_t kc[PPROF_KDEPTH];   /* in the kernel: LR, then the frame records' returns, 0 past the last */
++	bool user;
++};
++
++static struct pprof_ring {
++	volatile uint32_t head;         /* written by the CPU's handler */
++	uint32_t tail;                  /* read by the profiler thread */
++	struct pprof_sample s[PPROF_RING];
++} *pprof_rings;
++static task_t pprof_task;
++static char pprof_name[PPROF_NAME + 1];
++static uint64_t pprof_dropped, pprof_sent, pprof_refused, pprof_stacks_dropped, pprof_stacks_taken, pprof_unlogged;
++static int pprof_param = 1;              /* cpu_xcall wants a parameter */
++
++/* A thread's samples since its last call stack: set in the interrupt handler (the CPU the thread runs on), taken in
++ * the thread's AST with interrupts off, so the two never interleave for one thread. */
++static struct pprof_pend {
++	thread_t th;
++	uint32_t user, kernel;
++} pprof_pend[PPROF_PEND];
++
++static uint64_t pprof_user, pprof_kernel;       /* samples this period */
++
++struct pprof_chain {
++	uint64_t f[1 + PPROF_KDEPTH];
++	uint32_t n;
++};
++static struct pprof_chain *pprof_chains;
++
++struct pprof_stack {
++	uint64_t lr;
++	uint64_t f[PPROF_UDEPTH];
++	uint32_t depth;
++	uint32_t user, kernel;
++};
++static struct pprof_stack *pprof_stack_table;   /* aggregated, the profiler thread's */
++static struct pprof_stack *pprof_sring;         /* taken in ASTs, under pprof_slock */
++static uint32_t pprof_shead, pprof_stail;
++static LCK_GRP_DECLARE(pprof_lck_grp, "pandora_prof");
++static LCK_SPIN_DECLARE(pprof_slock, &pprof_lck_grp);
++
++static uint32_t
++pprof_thread_hash(thread_t th)
++{
++	return (uint32_t)(((uintptr_t)th >> 4) * 2654435761u);
++}
++
++/* In the CPU's interrupt context (the profiler's cpu_xcall). */
++static void
++pprof_sample_cpu(void *arg)
++{
++	(void)arg;
++	thread_t th = current_thread();
++	if (th == THREAD_NULL || get_threadtask(th) != pprof_task) {
++		return;
++	}
++	cpu_data_t *cd = getCpuDatap();
++	const arm_saved_state_t *st = (const arm_saved_state_t *)cd->cpu_int_state;
++	if (st == NULL || cd->cpu_number >= PPROF_CPUS) {
++		return;
++	}
++	struct pprof_ring *r = &pprof_rings[cd->cpu_number];
++	const uint32_t head = r->head;
++	if (head - r->tail >= PPROF_RING) {
++		pprof_dropped++;
++		return;
++	}
++	struct pprof_sample *s = &r->s[head % PPROF_RING];
++	const bool user = PSR64_IS_USER(get_saved_state_cpsr(st));
++	s->user = user;
++	s->pc = get_saved_state_pc(st);
++	bzero(s->kc, sizeof(s->kc));
++	if (!user) {
++		s->kc[0] = get_saved_state_lr(st);
++		/* The kernel frame records, inside the thread's kernel stack only. */
++		const uint64_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
++		uint64_t fp = get_saved_state_fp(st);
++		for (unsigned k = 1; k < PPROF_KDEPTH && lo && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; k++) {
++			const uint64_t *rec = (const uint64_t *)fp;
++			s->kc[k] = rec[1];
++			if (rec[0] <= fp) {
++				break;
++			}
++			fp = rec[0];
++		}
++	}
++	__atomic_store_n(&r->head, head + 1, __ATOMIC_RELEASE);
++
++	/* The user call stack, in the thread's context before it returns to user mode (pandora_prof_ast). */
++	const uint32_t h = pprof_thread_hash(th);
++	for (uint32_t i = 0; i < PPROF_PROBE; i++) {
++		struct pprof_pend *p = &pprof_pend[(h + i) % PPROF_PEND];
++		thread_t none = THREAD_NULL;
++		if (p->th == th || __atomic_compare_exchange_n(&p->th, &none, th, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			if (user) {
++				p->user++;
++			} else {
++				p->kernel++;
++			}
++			act_set_kperf(th);
++			return;
++		}
++	}
++	pprof_stacks_dropped++;
++}
++
++/* osfmk/kern/ast.c, AST_KPERF: in the thread's context, interrupts on, before it returns to user mode. */
++void pandora_prof_ast(thread_t th);
++void
++pandora_prof_ast(thread_t th)
++{
++	if (pprof_task == TASK_NULL || get_threadtask(th) != pprof_task) {
++		return;
++	}
++	const arm_saved_state_t *u = get_user_regs(th);
++	if (u == NULL) {
++		return;
++	}
++	struct pprof_stack s;
++	bzero(&s, sizeof(s));
++	s.f[s.depth++] = get_saved_state_pc(u);
++	const uint64_t lr = get_saved_state_lr(u);
++	uint64_t fp = get_saved_state_fp(u);
++	for (bool first = true; s.depth < PPROF_UDEPTH && fp != 0 && (fp & 7) == 0; first = false) {
++		uint64_t rec[2];
++		if (copyin((user_addr_t)fp, rec, sizeof(rec)) != 0 || rec[1] == 0) {
++			break;
++		}
++		/* A leaf that keeps no frame record returns to LR, which the first record does not hold (tools/prof.py
++		 * drops it when it is in the leaf's own function: a function past its first call). */
++		if (first && lr != rec[1]) {
++			s.lr = lr;
++		}
++		s.f[s.depth++] = rec[1];
++		if (rec[0] <= fp) {
++			break;
++		}
++		fp = rec[0];
++	}
++	if (s.depth == 1) {
++		s.lr = lr;
++	}
++
++	/* This thread's samples since its last call stack (in the slots its interrupts could have used). */
++	const uint32_t h = pprof_thread_hash(th);
++	const boolean_t ie = ml_set_interrupts_enabled(FALSE);
++	for (uint32_t i = 0; i < PPROF_PROBE; i++) {
++		struct pprof_pend *p = &pprof_pend[(h + i) % PPROF_PEND];
++		if (p->th == th) {
++			s.user += p->user;
++			s.kernel += p->kernel;
++			p->user = p->kernel = 0;
++			__atomic_store_n(&p->th, THREAD_NULL, __ATOMIC_RELEASE);
++		}
++	}
++	ml_set_interrupts_enabled(ie);
++	if (s.user + s.kernel == 0) {
++		return;
++	}
++	lck_spin_lock(&pprof_slock);
++	if (pprof_shead - pprof_stail < PPROF_SRING) {
++		pprof_sring[pprof_shead++ % PPROF_SRING] = s;
++		pprof_stacks_taken++;
++	} else {
++		pprof_stacks_dropped++;
++	}
++	lck_spin_unlock(&pprof_slock);
++}
++
++static uint32_t
++pprof_hash(const uint64_t *f, unsigned n)
++{
++	uint64_t h = 1469598103934665603ull;
++	for (unsigned i = 0; i < n; i++) {
++		h = (h ^ f[i]) * 1099511628211ull;
++	}
++	return (uint32_t)(h ^ (h >> 32));
++}
++
++static void
++pprof_count_chain(const struct pprof_sample *s)
++{
++	uint64_t f[1 + PPROF_KDEPTH];
++	f[0] = s->pc;
++	memcpy(&f[1], s->kc, sizeof(s->kc));
++	for (uint32_t i = 0, h = pprof_hash(f, 1 + PPROF_KDEPTH); i < PPROF_CHAINS; i++, h++) {
++		struct pprof_chain *c = &pprof_chains[h % PPROF_CHAINS];
++		if (c->n == 0 || memcmp(c->f, f, sizeof(f)) == 0) {
++			memcpy(c->f, f, sizeof(f));
++			c->n++;
++			return;
++		}
++	}
++}
++
++static void
++pprof_count_stack(const struct pprof_stack *s)
++{
++	for (uint32_t i = 0, h = pprof_hash(s->f, s->depth) ^ (uint32_t)s->lr; i < PPROF_STACKS; i++, h++) {
++		struct pprof_stack *c = &pprof_stack_table[h % PPROF_STACKS];
++		if (c->depth == 0) {
++			*c = *s;
++			return;
++		}
++		if (c->depth == s->depth && c->lr == s->lr && memcmp(c->f, s->f, s->depth * sizeof(uint64_t)) == 0) {
++			c->user += s->user;
++			c->kernel += s->kernel;
++			return;
++		}
++	}
++	pprof_stacks_dropped++;
++}
++
++static void
++pprof_drain(void)
++{
++	for (unsigned cpu = 0; cpu < PPROF_CPUS; cpu++) {
++		struct pprof_ring *r = &pprof_rings[cpu];
++		const uint32_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
++		for (; r->tail != head; r->tail++) {
++			const struct pprof_sample *s = &r->s[r->tail % PPROF_RING];
++			if (s->user) {
++				pprof_user++;
++			} else {
++				pprof_kernel++;
++				pprof_count_chain(s);
++			}
++		}
++	}
++	for (;;) {
++		struct pprof_stack s;
++		lck_spin_lock(&pprof_slock);
++		const bool any = pprof_stail != pprof_shead;
++		if (any) {
++			s = pprof_sring[pprof_stail++ % PPROF_SRING];
++		}
++		lck_spin_unlock(&pprof_slock);
++		if (!any) {
++			break;
++		}
++		pprof_count_stack(&s);
++	}
++}
++
++static void
++pprof_report(unsigned secs)
++{
++	printf("PANDORA PROF: %u s of %s: %llu in user code, %llu in the kernel (%llu interrupts sent, %llu refused, "
++	    "%llu samples dropped; %llu call stacks taken, %llu dropped, %llu lines not logged)\n", secs, pprof_name,
++	    pprof_user, pprof_kernel, pprof_sent, pprof_refused, pprof_dropped, pprof_stacks_taken, pprof_stacks_dropped,
++	    pprof_unlogged);
++	pprof_user = pprof_kernel = 0;
++	/* Every kernel chain and call stack counted (a hot function's samples spread over its instructions; tools/prof.py
++	 * sums them by function), at most PPROF_KLINES and PPROF_SLINES. */
++	char line[(PPROF_UDEPTH + 4) * 17 + 32];
++	unsigned lines = 0;
++	for (uint32_t i = 0; i < PPROF_CHAINS; i++) {
++		const struct pprof_chain *c = &pprof_chains[i];
++		if (c->n == 0) {
++			continue;
++		}
++		if (lines++ >= PPROF_KLINES) {
++			pprof_unlogged++;
++			continue;
++		}
++		int at = snprintf(line, sizeof(line), "PANDORA PROF KC %u", c->n);
++		for (uint32_t k = 0; k < 1 + PPROF_KDEPTH && at > 0 && at < (int)sizeof(line); k++) {
++			at += snprintf(line + at, sizeof(line) - at, " %llx", c->f[k]);
++		}
++		printf("%s\n", line);
++	}
++	bzero(pprof_chains, PPROF_CHAINS * sizeof(*pprof_chains));
++	lines = 0;
++	for (uint32_t i = 0; i < PPROF_STACKS; i++) {
++		const struct pprof_stack *c = &pprof_stack_table[i];
++		if (c->depth == 0) {
++			continue;
++		}
++		if (lines++ >= PPROF_SLINES) {
++			pprof_unlogged++;
++			continue;
++		}
++		int at = snprintf(line, sizeof(line), "PANDORA PROF S %u %u %llx", c->user, c->kernel, c->lr);
++		for (uint32_t k = 0; k < c->depth && at > 0 && at < (int)sizeof(line); k++) {
++			at += snprintf(line + at, sizeof(line) - at, " %llx", c->f[k]);
++		}
++		printf("%s\n", line);
++	}
++	bzero(pprof_stack_table, PPROF_STACKS * sizeof(*pprof_stack_table));
++}
++
++/* The task's images outside the shared cache (load address, path), from dyld's all-image info, with every report:
++ * the log keeps only its last 4 MiB, and r2l lost the one list a busy run logged first. */
++static void
++pprof_images(task_t task)
++{
++	struct user64_dyld_all_image_infos infos;
++	vm_map_t map = get_task_map_reference(task);
++	if (map == VM_MAP_NULL) {
++		return;
++	}
++	if (task->all_image_info_addr == 0 ||
++	    vm_map_read_user(map, task->all_image_info_addr, &infos, sizeof(infos)) != KERN_SUCCESS) {
++		vm_map_deallocate(map);
++		return;
++	}
++	const uint32_t count = infos.infoArrayCount;
++	if (infos.infoArray != 0) {
++		printf("PANDORA PROF IMAGES %u, shared cache base %#llx slide %#llx, kernel slide %#lx\n", count,
++		    infos.sharedCacheBaseAddress, infos.sharedCacheSlide, (unsigned long)vm_kernel_slide);
++		const uint64_t cache = infos.sharedCacheBaseAddress;
++		for (uint32_t i = 0; i < count && i < 2048; i++) {
++			struct user64_dyld_image_info img;
++			char path[200];
++			if (vm_map_read_user(map, infos.infoArray + i * sizeof(img), &img, sizeof(img)) != KERN_SUCCESS) {
++				break;
++			}
++			if (cache && img.imageLoadAddress >= cache && img.imageLoadAddress < cache + (8ULL << 30)) {
++				continue;
++			}
++			bzero(path, sizeof(path));
++			(void)vm_map_read_user(map, img.imageFilePath, path, sizeof(path) - 1);
++			printf("PANDORA PROF IMAGE %#llx %s\n", img.imageLoadAddress, path);
++		}
++	}
++	vm_map_deallocate(map);
++}
++
++static task_t
++pprof_find(void)
++{
++	task_t found = TASK_NULL, task;
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&tasks, task, task_t, tasks) {
++		void *p = get_bsdtask_info(task);
++		if (p != NULL && strncmp(proc_name_address(p), pprof_name, PPROF_NAME) == 0) {
++			task_reference(task);
++			found = task;
++			break;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	return found;
++}
++
++static void
++pprof_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t hz = 1000, secs = 10;
++	PE_parse_boot_argn("pandora_prof_hz", &hz, sizeof(hz));
++	PE_parse_boot_argn("pandora_prof_secs", &secs, sizeof(secs));
++	hz = hz < 10 ? 10 : (hz > 4000 ? 4000 : hz);
++	const uint32_t period_us = 1000000 / hz, per_drain = hz / 4, per_report = hz * secs;
++	printf("PANDORA PROF: sampling %s at %u Hz, reports every %u s\n", pprof_name, hz, secs);
++	for (uint64_t tick = 1;; tick++) {
++		delay(period_us);
++		if (pprof_task == TASK_NULL || !pprof_task->active) {
++			if (tick % hz == 0) {
++				if (pprof_task != TASK_NULL) {
++					task_t old = pprof_task;
++					pprof_task = TASK_NULL;
++					task_deallocate(old);
++				}
++				pprof_task = pprof_find();
++			}
++			continue;
++		}
++		const int self = cpu_number();
++		for (int cpu = 0; cpu < PPROF_CPUS && cpu <= ml_get_max_cpu_number(); cpu++) {
++			cpu_data_t *cd = cpu_datap(cpu);
++			thread_t t = cd != NULL ? cd->cpu_active_thread : THREAD_NULL;
++			if (cpu == self || t == THREAD_NULL || get_threadtask(t) != pprof_task) {
++				continue;
++			}
++			if (cpu_xcall(cpu, pprof_sample_cpu, &pprof_param) == KERN_SUCCESS) {
++				pprof_sent++;
++			} else {
++				pprof_refused++;
++			}
++		}
++		if (tick % per_drain == 0) {
++			pprof_drain();
++		}
++		if (tick % per_report == 0) {
++			pprof_images(pprof_task);
++			pprof_report(secs);
++		}
++	}
++}
++
++/*
++ * 0313: where every thread of a process stands, the user call stack of each, for a process that hangs. Boot-arg
++ * pandora_stacks=NAME[,NAME...] (up to 4 processes), pandora_stacks_at (seconds after boot, default 60),
++ * pandora_stacks_every (seconds between snapshots, default 0: one; 0319: also as pandora_stacks=NAME...:SECONDS, as the
++ * boot-args are near their 607 characters with the speaker's). The sampler above takes only threads on a CPU, so
++ * a queue stuck in a wait never shows there; a thread blocked in the kernel keeps its user registers (get_user_regs),
++ * and its frame records are read from the task's map. Per snapshot and per running process of each name: the task's
++ * images (pprof_images, for the addresses), then per thread "PANDORA STACKS NAME[pid] tid T st S hint H pc P lr L"
++ * (T as the unified log's thread_id; S the thread's state bits, H its block_hint: what it last blocked on) and its
++ * returns, 8 to a line: "PANDORA STACKS NAME[pid] tid T +D | returns..." (0317). On user code that runs on a CPU at
++ * that moment the registers are its last kernel entry's.
++ */
++#define PSTACKS_NAMES   4
++#define PSTACKS_THREADS 256
++#define PSTACKS_DEPTH   24
++
++static char pstacks_names[PSTACKS_NAMES][PPROF_NAME + 1];
++static unsigned pstacks_count;
++static uint32_t pstacks_every;                          /* from pandora_stacks=...:SECONDS (0319) */
++static thread_t pstacks_threads[PSTACKS_THREADS];       /* the snapshot thread's only */
++
++/* 0317: every running process of that name (up to max; the Astronomy poster runs as two, its preview and its editor). */
++static unsigned
++pstacks_find(const char *name, task_t *found, unsigned max)
++{
++	unsigned n = 0;
++	task_t task;
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&tasks, task, task_t, tasks) {
++		void *p = get_bsdtask_info(task);
++		if (n < max && p != NULL && task->active && strncmp(proc_name_address(p), name, PPROF_NAME) == 0) {
++			task_reference(task);
++			found[n++] = task;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	return n;
++}
++
++static void
++pstacks_dump(task_t task, const char *name)
++{
++	unsigned count = 0;
++	thread_t th;
++	task_lock(task);
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		if (count == PSTACKS_THREADS) {
++			break;
++		}
++		thread_reference(th);
++		pstacks_threads[count++] = th;
++	}
++	task_unlock(task);
++	vm_map_t map = get_task_map_reference(task);
++	const int pid = task_pid(task);
++	printf("PANDORA STACKS %s[%d]: %u threads, main binary at %#llx\n", name, pid, count,
++	    (unsigned long long)task->mach_header_vm_address);
++	pprof_images(task);
++	for (unsigned i = 0; i < count; i++) {
++		th = pstacks_threads[i];
++		const arm_saved_state_t *u = get_user_regs(th);
++		uint64_t pc = 0, lr = 0, fp = 0;
++		if (u != NULL && is_saved_state64(u)) {
++			pc = get_saved_state_pc(u);
++			lr = get_saved_state_lr(u);
++			fp = get_saved_state_fp(u);
++		}
++		/* 0317: the returns go 8 to a line ("... tid T +D |", D the depth of the first), so the console's line
++		 * length (about 256 characters, post3) no longer cuts the deeper frames, the app's own. */
++		char line[256];
++		printf("PANDORA STACKS %s[%d] tid %llu st %x hint %u pc %#llx lr %#llx\n", name, pid,
++		    thread_tid(th), th->state, (unsigned)th->block_hint, pc, lr);
++		int n = 0;
++		unsigned d = 0;
++		for (; map != VM_MAP_NULL && d < PSTACKS_DEPTH && fp != 0 && (fp & 7) == 0; d++) {
++			uint64_t rec[2];
++			if (vm_map_read_user(map, fp, rec, sizeof(rec)) != KERN_SUCCESS || rec[1] == 0) {
++				break;
++			}
++			if (d % 8 == 0) {
++				if (n != 0) {
++					printf("%s\n", line);
++				}
++				n = snprintf(line, sizeof(line), "PANDORA STACKS %s[%d] tid %llu +%u |", name, pid, thread_tid(th), d);
++			}
++			n += snprintf(line + n, sizeof(line) - n, " %llx", rec[1]);
++			if (rec[0] <= fp) {
++				d++;
++				break;
++			}
++			fp = rec[0];
++		}
++		if (n != 0) {
++			printf("%s\n", line);
++		}
++		thread_deallocate(th);
++	}
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
++	}
++}
++
++static void
++pstacks_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t at = 60, every = pstacks_every;
++	PE_parse_boot_argn("pandora_stacks_at", &at, sizeof(at));
++	PE_parse_boot_argn("pandora_stacks_every", &every, sizeof(every));
++	for (;;) {
++		uint64_t now, ns;
++		clock_get_uptime(&now);
++		absolutetime_to_nanoseconds(now, &ns);
++		if (ns / NSEC_PER_SEC >= at) {
++			break;
++		}
++		delay(500000);
++	}
++	for (;;) {
++		for (unsigned i = 0; i < pstacks_count; i++) {
++			task_t found[4];
++			const unsigned n = pstacks_find(pstacks_names[i], found, 4);
++			if (n == 0) {
++				printf("PANDORA STACKS %s: not running\n", pstacks_names[i]);
++			}
++			for (unsigned k = 0; k < n; k++) {
++				pstacks_dump(found[k], pstacks_names[i]);
++				task_deallocate(found[k]);
++			}
++		}
++		if (every == 0) {
++			return;
++		}
++		for (uint32_t s = 0; s < every; s++) {
++			delay(1000000);
++		}
++	}
++}
++
++static void
++pstacks_start(void)
++{
++	char list[PSTACKS_NAMES * (PPROF_NAME + 1)];
++	if (!PE_parse_boot_arg_str("pandora_stacks", list, sizeof(list)) || list[0] == 0) {
++		return;
++	}
++	for (char *c = list; *c != 0; c++) {
++		if (*c == ':') {
++			*c = 0;
++			for (c++; *c >= '0' && *c <= '9'; c++) {
++				pstacks_every = pstacks_every * 10 + (uint32_t)(*c - '0');
++			}
++			break;
++		}
++	}
++	for (char *at = list; *at != 0 && pstacks_count < PSTACKS_NAMES;) {
++		size_t len = 0;
++		while (at[len] != 0 && at[len] != ',') {
++			len++;
++		}
++		strlcpy(pstacks_names[pstacks_count], at, (len < PPROF_NAME ? len : PPROF_NAME) + 1);
++		if (pstacks_names[pstacks_count][0] != 0) {
++			pstacks_count++;
++		}
++		at += len;
++		if (*at == ',') {
++			at++;
++		}
++	}
++	thread_t thread;
++	if (pstacks_count != 0 && kernel_thread_start_priority(pstacks_thread, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++void pandora_prof_start(void);
++void
++pandora_prof_start(void)
++{
++	pstacks_start();
++	if (!PE_parse_boot_arg_str("pandora_prof", pprof_name, sizeof(pprof_name)) || pprof_name[0] == 0) {
++		return;
++	}
++	pprof_rings = kalloc_data(PPROF_CPUS * sizeof(*pprof_rings), Z_WAITOK | Z_ZERO);
++	pprof_chains = kalloc_data(PPROF_CHAINS * sizeof(struct pprof_chain), Z_WAITOK | Z_ZERO);
++	pprof_stack_table = kalloc_data(PPROF_STACKS * sizeof(struct pprof_stack), Z_WAITOK | Z_ZERO);
++	pprof_sring = kalloc_data(PPROF_SRING * sizeof(struct pprof_stack), Z_WAITOK | Z_ZERO);
++	if (pprof_rings == NULL || !pprof_chains || !pprof_stack_table || !pprof_sring) {
++		printf("PANDORA PROF: no memory\n");
++		return;
++	}
++	thread_t thread;
++	if (kernel_thread_start_priority(pprof_thread, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 45c034a..2f69b8c 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -6,6 +6,7 @@ osfmk/vm/vm_apple_protect.c	 standard
+ osfmk/arm/fuxi_adreno_host.c	standard
+ osfmk/arm/pandora_cpu_idle.c	standard
+ osfmk/arm/pandora_perfctl.c	standard
++osfmk/arm/pandora_prof.c	standard
+ osfmk/corecrypto/ccsha256_pandora_ce.c	standard
+ osfmk/vm/vm_fourk_pager.c	 standard
+ 
+diff --git a/osfmk/kern/ast.c b/osfmk/kern/ast.c
+index ba26da2..3f4487f 100644
+--- a/osfmk/kern/ast.c
++++ b/osfmk/kern/ast.c
+@@ -256,6 +256,10 @@ ast_taken_user(void)
+ 
+ 	if (reasons & AST_KPERF) {
+ 		thread_ast_clear(thread, AST_KPERF);
++#if defined(PANDORA)
++		extern void pandora_prof_ast(thread_t);
++		pandora_prof_ast(thread);
++#endif
+ 		kperf_kpc_thread_ast(thread);
+ 	}
+ 
+diff --git a/osfmk/kern/machine.h b/osfmk/kern/machine.h
+index 4dc023a..6ff4970 100644
+--- a/osfmk/kern/machine.h
++++ b/osfmk/kern/machine.h
+@@ -140,6 +140,11 @@ extern void machine_max_runnable_latency(uint64_t bg_max_latency,
+     uint64_t realtime_max_latency);
+ 
+ extern void machine_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
++#if defined(PANDORA)
++struct kern_work_interval_instance_args;
++extern void machine_work_interval_instance_ctl(thread_t thread, uint32_t ctl,
++    struct kern_work_interval_instance_args *args);   /* osfmk/arm/pandora_perfctl.c (0322) */
++#endif
+ 
+ 
+ extern void machine_perfcontrol_deadline_passed(uint64_t deadline);
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index f2b9ce2..2f1fa39 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1013,6 +1013,36 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(PANDORA)
++/*
++ * 0322: a work interval instance, as the 20H392 iPhone10,3 kernelcache does it: the calling thread must have
++ * joined the work interval; an ignored one (WORK_INTERVAL_FLAG_IGNORED) succeeds without a callout; a
++ * complexity is refused where the workload has an ID without WORK_INTERVAL_WORKLOAD_ID_COMPLEXITY_ALLOWED.
++ * (Apple's also fails on one thread flag this source does not show; not modeled.)
++ */
++kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t ctl, struct kern_work_interval_instance_args *args)
++{
++	assert(thread == current_thread());
++
++	struct work_interval *work_interval = thread->th_work_interval;
++	if (args->work_interval_id == 0 || work_interval == NULL ||
++	    work_interval->wi_id != args->work_interval_id) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (args->create_flags & WORK_INTERVAL_FLAG_IGNORED) {
++		return KERN_SUCCESS;
++	}
++	if (args->complexity != 0 &&
++	    (work_interval->wi_wlid_flags & (WORK_INTERVAL_WORKLOAD_ID_COMPLEXITY_ALLOWED | WORK_INTERVAL_WORKLOAD_ID_HAS_ID)) ==
++	    WORK_INTERVAL_WORKLOAD_ID_HAS_ID) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	machine_work_interval_instance_ctl(thread, ctl, args);
++	return KERN_SUCCESS;
++}
++#endif /* PANDORA */
++
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
+diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
+index 8b46efb..13d4f59 100644
+--- a/osfmk/kern/work_interval.h
++++ b/osfmk/kern/work_interval.h
+@@ -81,6 +81,20 @@ kern_work_interval_join(thread_t thread, mach_port_name_t port_name);
+ 
+ extern kern_return_t
+ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
++#if defined(PANDORA)
++/* 0322: an instance start (0), update (1) or finish (2), as work_interval_ctl_t. */
++struct kern_work_interval_instance_args {
++	uint64_t work_interval_id;
++	uint64_t instance_id;
++	uint64_t start;
++	uint64_t finish;
++	uint64_t deadline;
++	uint64_t complexity;
++	uint32_t create_flags;
++};
++extern kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t ctl, struct kern_work_interval_instance_args *args);
++#endif
+ extern kern_return_t
+ kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
+ extern kern_return_t
