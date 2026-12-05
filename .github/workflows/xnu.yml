@@ -276,11 +276,8 @@ jobs:
           # pandora_seam=1 (default off): the two scaled pipes share one step, the left one fetches across the seam, the right one starts at the matching phase.
           cp wsl/backports/pandora-seam-on-0220.patch dxb/patches/0243-pandora-seam.patch
           # Discovery batch: main-line 0221-0225, 0240-0246, 0258, 0284, 0285, 0297, 0308-0311, 0313-0328 as they apply on k18 (build lists by hand).
-          cp wsl/backports/pandora-main-batch1-on-0220.patch dxb/patches/0244-pandora-main-batch1.patch
-          # k27: the batch without jetsam (main 0315), to test whether jetsam causes the lsd/SpringBoard startup deadlock.
-          cp wsl/backports/pandora-no-jetsam-on-0220.patch dxb/patches/0245-pandora-no-jetsam.patch
-          # k27: read-only dump of DSC, pingpong, interface 1 and DSI0 at 2 s and 30 s (the middle-column hunt); pandora_dpu_regs=0 turns it off.
-          cp wsl/backports/pandora-dpu-regs-on-0220.patch dxb/patches/0246-pandora-dpu-regs.patch
+          # k28a bisect: the system half of batch 1 (prof/stacks, autoswipe, work intervals, perfctl, FairPlay stand-in, cs/path logs, frame-start IRQ, screenshots, surfaces, usb/ufs log), without jetsam.
+          cp wsl/backports/pandora-batch1-system-on-0220.patch dxb/patches/0244-pandora-batch1-system.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -350,7 +347,7 @@ jobs:
               raise SystemExit("No built kernels to verify")
           for kernel in kernels:
               binary = kernel.read_bytes()
-              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"pandora-boot-args", b"PANDORA DPU: seam fix %s", b"PANDORA FAIRPLAY: driver registered", b"PANDORA GPU HANG: BR IB1", b"PANDORA FILES: removed ", b"PANDORA DPU REGS %s: %s +%03x", b"PANDORA ADSP: no boot-arg pandora_slot: slot a assumed", b"PANDORA AMP: calibration file %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
+              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"pandora-boot-args", b"PANDORA DPU: seam fix %s", b"PANDORA FAIRPLAY: driver registered", b"PANDORA FILES: removed ", b"PANDORA ADSP: no boot-arg pandora_slot: slot a assumed", b"PANDORA AMP: calibration file %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
                   if marker not in binary:
                       raise SystemExit(f"{kernel}: diagnostic compiled out: {marker!r}")
           PY
