@@ -1,0 +1,150 @@
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -12,6 +12,7 @@
+ iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
++iokit/Kernel/arm/PandoraIPAppender.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/PandoraNetworkStack.cpp                          optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -65,6 +65,11 @@
+     "     'IOMatchCategory' = AppleKeyStore;"
+     "   },"
+     "   {"
++    "     'IOClass'         = AppleIPAppender;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleIPAppender;"
++    "   },"
++    "   {"
+     "     'IOClass'         = PandoraIpcc;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = PandoraIpcc;"
+diff --git a/iokit/Kernel/arm/PandoraIPAppender.cpp b/iokit/Kernel/arm/PandoraIPAppender.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/PandoraIPAppender.cpp
+@@ -0,0 +1,119 @@
++/*
++ * k40: AppleIPAppender for a phone whose modem iOS cannot use (yet).
++ *
++ * On an iPhone, AppleIPAppender is the kernel side of the cellular data path (PDP contexts, the pdp_ip
++ * interfaces' filters, dormancy, keepalive offload). ApplePDPHelper.framework, which CommCenter links,
++ * looks it up in ApplePDPHelperInterface::init: IOServiceGetMatchingService(IOServiceMatching(
++ * "AppleIPAppender")), IOServiceOpen type 0, an IOGeneralInterest notification. Here nothing published it,
++ * init failed ("Could not find AppleIPAppender service"), getInstance's object was freed, and CommCenter
++ * then called ApplePDPHelperInterface::callStructMethod on it: std::mutex::lock on NULL, sig 11, about
++ * every 20 s, each crash cutting Settings' CoreTelephony connection (Settings > General > About hangs,
++ * the Sounds page lags).
++ *
++ * This publishes the service so the helper finds and opens it, and answers every method honestly: there
++ * is no PDP context and no cellular data path, so each selector returns kIOReturnUnsupported (the helper
++ * logs "Performing '%s' failed" and returns false, a path CommCenter already handles for a modem that is
++ * down). Nothing is reported as succeeded. Every call is logged (the first 200, then a count every
++ * 100) with the selector and argument shapes, to see what CommCenter asks for next.
++ * Boot-arg pandora_ipappender=0: not published (as before).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <libkern/c++/OSString.h>
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++
++class AppleIPAppender : public IOService {
++	OSDeclareDefaultStructors(AppleIPAppender);
++
++public:
++	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleIPAppender, IOService);
++
++IOService *
++AppleIPAppender::probe(IOService *provider, SInt32 *score)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("pandora_ipappender", &on, sizeof(on));
++	if (!on) {
++		IOLog("PANDORA IPAPPENDER: off (pandora_ipappender=0)\n");
++		return nullptr;
++	}
++	return IOService::probe(provider, score);
++}
++
++bool
++AppleIPAppender::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleIPAppenderUserClient");
++	registerService();
++	IOLog("PANDORA IPAPPENDER: AppleIPAppender registered (no cellular data path: every method unsupported)\n");
++	return true;
++}
++
++class AppleIPAppenderUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleIPAppenderUserClient);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++
++private:
++	char name_[32];
++};
++
++OSDefineMetaClassAndStructors(AppleIPAppenderUserClient, IOUserClient);
++
++static uint32_t pandora_ipa_calls;
++
++bool
++AppleIPAppenderUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
++		return false;
++	}
++	proc_selfname(name_, sizeof(name_));
++	IOLog("PANDORA IPAPPENDER: opened by %s (pid %d) type %u\n", name_, proc_selfpid(), (unsigned)type);
++	return true;
++}
++
++IOReturn
++AppleIPAppenderUserClient::clientClose(void)
++{
++	IOLog("PANDORA IPAPPENDER: closed by %s\n", name_);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	const uint32_t n = __atomic_add_fetch(&pandora_ipa_calls, 1, __ATOMIC_RELAXED);
++	const uint32_t in_struct = args->structureInputDescriptor != NULL ?
++	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++	const uint32_t out_struct = args->structureOutputDescriptor != NULL ?
++	    (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
++	if (n <= 200 || n % 100 == 0) {
++		IOLog("PANDORA IPAPPENDER: call %u by %s: selector %u scalars in %u out %u, struct in %u out %u -> unsupported\n",
++		    n, name_, selector, args->scalarInputCount, args->scalarOutputCount, in_struct, out_struct);
++	}
++	args->scalarOutputCount = 0;
++	return kIOReturnUnsupported;
++}
++#endif /* SWEET */

@@ -279,6 +279,8 @@ jobs:
           cp wsl/backports/pandora-compose-centred-on-0220.patch dxb/patches/0244-pandora-compose-centred.patch
           # k39 calm GPU governor (pandora_gpu_gov=2 default, 1 = 0198): clock to keep the GPU ~70 % busy on averaged work, fewer level changes, no jump to 1200 MHz on one busy window.
           cp wsl/backports/pandora-gpu-calm-on-0220.patch dxb/patches/0245-pandora-gpu-calm.patch
+          # k40 AppleIPAppender (pandora_ipappender=0 to leave out): ApplePDPHelper finds its service, every method answers unsupported (no cellular data path), so CommCenter no longer crashes on a NULL helper.
+          cp wsl/backports/pandora-ipappender-on-0220.patch dxb/patches/0246-pandora-ipappender.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
