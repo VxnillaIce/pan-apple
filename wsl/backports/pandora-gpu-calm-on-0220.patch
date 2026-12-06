@@ -1,0 +1,84 @@
+diff --git a/bsd/dev/pandora_gpu.c b/bsd/dev/pandora_gpu.c
+--- a/bsd/dev/pandora_gpu.c
++++ b/bsd/dev/pandora_gpu.c
+@@ -3310,6 +3310,22 @@
+ #define DCVS_BOOST_NS       (50ull * NSEC_PER_MSEC)
+ #define DCVS_IDLE_NS        (80ull * NSEC_PER_MSEC)
+ #define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
++/*
++ * k39: the calm governor (pandora_gpu_gov=2, the default; 1 = 0198's as before). 0198 hunted: about 100
++ * level changes every 10 s at 33-65 % busy, and a single window over 85 % busy went straight to 1200 MHz,
++ * the hottest level; with the GPU pinned there (pandora_gpu_perf=18) the phone was laggy (63 fps) as the
++ * heat capped the CPU. Now the clock follows the work, averaged, with the GPU kept about 70 % busy:
++ *   - work = the frequency that would have kept a window 100 % busy; avg = 3/4 avg + 1/4 work over windows
++ *     with work (about 64 ms); target = avg / 0.7;
++ *   - up at once to the level for the larger of the target and this window's work / 0.85 (a frame that
++ *     would not fit in time at the current level); to the top only after 50 ms busy without a break;
++ *   - down only after 12 windows in a row (about 200 ms) with the target under 0.85 x the next lower level,
++ *     then straight to the level for 1.15 x the target (one change, not one level at a time);
++ *   - idle, the boost after a gap, the bandwidth and the temperature cap as 0198/0213.
++ */
++#define DCVS_CALM_BUSY_PCT  70u
++#define DCVS_CALM_FIT_PCT   85u
++#define DCVS_CALM_DOWN_WIN  12u
+ 
+ /* qcom,gpu-pwrlevels-1 qcom,bus-freq per level, in gpu_opps order (160 .. 1200 MHz). */
+ static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
+@@ -3367,12 +3383,17 @@
+ 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+ 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+ 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
++	int gov = 2;
++	(void)PE_parse_boot_argn("pandora_gpu_gov", &gov, sizeof(gov));
++	const bool calm = gov >= 2;
+ 	const uint32_t initial = MIN(DCVS_INITIAL, top);
+ 	if (gpu_vote(initial)) {
+ 		cur = initial;
+ 	}
+-	printf("PANDORA GPU DCVS: on, levels 1..%u (%u..%u MHz), every %u ms, from %u MHz\n", top,
+-	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000);
++	printf("PANDORA GPU DCVS: on, levels 1..%u (%u..%u MHz), every %u ms, from %u MHz, governor %s\n", top,
++	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000,
++	    calm ? "calm (k39, 70 % busy)" : "0198 (50 % busy)");
++	uint64_t avg_hz = 0;
+ 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
+ 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
+ 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = {};
+@@ -3409,7 +3430,36 @@
+ 		const uint64_t need = (uint64_t)busy_ns * gpu_opps[cur - 1].hz * 2 / ns;
+ 		run_ns = busy_ns * 100 >= ns * 95 ? run_ns + ns : 0;
+ 		uint32_t want = cur;
+-		if (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS) {
++		if (calm) {
++			/* k39: see DCVS_CALM_BUSY_PCT. */
++			const uint64_t work = (uint64_t)busy_ns * gpu_opps[cur - 1].hz / ns;
++			if (busy_ns > 0) {
++				avg_hz = avg_hz ? (avg_hz * 3 + work) / 4 : work;
++			}
++			const uint64_t target = avg_hz * 100 / DCVS_CALM_BUSY_PCT;
++			const uint64_t fit = work * 100 / DCVS_CALM_FIT_PCT;
++			const uint32_t up = gpu_level_for(MAX(target, fit), top);
++			if (run_ns >= DCVS_CEILING_NS) {
++				want = top;
++			} else if (up > cur) {
++				want = up;
++			} else if (active) {
++				if (cur > 1 && target * 100 <= (uint64_t)gpu_opps[cur - 2].hz * 85) {
++					if (++down >= DCVS_CALM_DOWN_WIN) {
++						want = MIN(cur - 1, gpu_level_for(target * 115 / 100, top));
++					}
++				} else {
++					down = 0;
++				}
++			} else {
++				uint64_t idle;
++				absolutetime_to_nanoseconds(t - idle_since, &idle);
++				if (idle >= DCVS_IDLE_NS && cur != initial) {
++					want = initial;
++					avg_hz = 0;
++				}
++			}
++		} else if (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS) {
+ 			want = top;
+ 		} else if (gpu_level_for(need * 11 / 10, top) > cur) {
+ 			want = gpu_level_for(need * 11 / 10, top);

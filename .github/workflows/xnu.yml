@@ -277,6 +277,8 @@ jobs:
           cp wsl/backports/pandora-seam-on-0220.patch dxb/patches/0243-pandora-seam.patch
           # Layer compose (0237) in centred mode too, the default since the seam fix: Photos' two layers no longer drawn one by one into the panel memory on screen.
           cp wsl/backports/pandora-compose-centred-on-0220.patch dxb/patches/0244-pandora-compose-centred.patch
+          # k39 calm GPU governor (pandora_gpu_gov=2 default, 1 = 0198): clock to keep the GPU ~70 % busy on averaged work, fewer level changes, no jump to 1200 MHz on one busy window.
+          cp wsl/backports/pandora-gpu-calm-on-0220.patch dxb/patches/0245-pandora-gpu-calm.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
