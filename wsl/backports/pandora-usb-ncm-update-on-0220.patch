@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.h b/bsd/dev/qcomusb/usb/Dwc3.h
+--- a/bsd/dev/qcomusb/usb/Dwc3.h
++++ b/bsd/dev/qcomusb/usb/Dwc3.h
+@@ -95,6 +95,7 @@
+     uint32_t notify_trb_ctrl, notify_trb_size, dalepena, txfifo[5];
+     /* k45: the 0x83 transfer sat with HWO set after one XferNotReady; restart it when the host asks */
+     uint32_t notify_kicks, notify_nr_status, notify_nr_active;
++    uint32_t notify_updates, notify_update_failed, notify_resource;   /* k47 */
+ };
+ /* 1 with a copy of the counters when the function is present, else 0. */
+ int dwc3_ncm_snapshot(const struct dwc3 *dev, struct dwc3_ncm_stats *stats);
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -638,7 +638,19 @@
+     if (d->ncm && ep == NCM_NOTIFY && type == DWC3_DEPEVT_XFERNOTREADY) {
+         d->ncm_stats.notify_nr_status = status;
+         /* k46: record only. k45 ended and reposted here and the controller stopped (serial silent). */
+-        if (d->active[NCM_NOTIFY]) d->ncm_stats.notify_nr_active++;
++        if (d->active[NCM_NOTIFY]) {
++            d->ncm_stats.notify_nr_active++;
++            /* k47: k46 saw status 9 (transfer active, no ready TRB) with our TRB at HWO=1. Clean the TRB
++             * again and issue UPDATE TRANSFER on the same resource so the core fetches it again (as Linux
++             * does for TRBs added to an active transfer). No end/restart; bounded; errors only counted. */
++            if ((status & DEPEVT_STATUS_TRANSFER_ACTIVE) && d->ncm_stats.notify_updates < 64) {
++                d->ncm_stats.notify_updates++;
++                sync(d, trb(d, NCM_NOTIFY), 64, DWC3_TO_DEVICE);
++                if (ep_command(d, NCM_NOTIFY, DWC3_DEPCMD_UPDATETRANSFER |
++                               DWC3_DEPCMD_PARAM(d->resource[NCM_NOTIFY]), 0, 0, 0))
++                    d->ncm_stats.notify_update_failed++;
++            }
++        }
+         return 0;
+     }
+     if (ep >= EP_COUNT || ep == 2 || ep == 6 || (!d->ncm && ep >= NCM_NOTIFY)) {
+@@ -840,6 +852,7 @@
+     s->notify_trb_ctrl = trb(w, NCM_NOTIFY)->ctrl;
+     s->notify_trb_size = trb(w, NCM_NOTIFY)->size;
+     s->dalepena = rd(w, DWC3_DALEPENA);
++    s->notify_resource = d->resource[NCM_NOTIFY];
+     for (i = 0; i < 5; i++) s->txfifo[i] = rd(w, DWC3_GTXFIFOSIZ(i));
+     s->alt = d->ncm_alt;
+     s->in_size = d->ncm_in_size;
+diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+--- a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
++++ b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+@@ -1574,4 +1574,6 @@
+            st.txfifo[0], st.txfifo[1], st.txfifo[2], st.txfifo[3], st.txfifo[4]);
+     printf("PANDORA USB NCM: NCM start failures %u, not-ready while posted %u, last not-ready status %x\n",
+            st.notify_kicks, st.notify_nr_active, st.notify_nr_status);
++    printf("PANDORA USB NCM: notify update-transfers %u (failed %u), resource %u\n",
++           st.notify_updates, st.notify_update_failed, st.notify_resource);
+ }
