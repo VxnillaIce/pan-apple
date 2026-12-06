@@ -281,6 +281,8 @@ jobs:
           cp wsl/backports/pandora-dpu-regs-on-0220.patch dxb/patches/0245-pandora-dpu-regs.patch
           # pandora_seam=2: 0243's split plus overfetch across it (pandora_seam_ftch columns, default 4) in the pipes' pixel extension, so neither scaler repeats its edge pixel at x 610.
           cp wsl/backports/pandora-seam-ftch-on-0220.patch dxb/patches/0246-pandora-seam-ftch.patch
+          # pandora_seam=3: as 2, with the fetch rectangle widened by the overfetch (left pipe wider, right pipe starting that many columns earlier); the scaler's source size stays the visible part.
+          cp wsl/backports/pandora-seam-fetchrect-on-0220.patch dxb/patches/0247-pandora-seam-fetchrect.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
