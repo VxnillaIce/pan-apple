@@ -5,7 +5,7 @@ diff --git a/iokit/Kernel/arm/PandoraAudio.cpp b/iokit/Kernel/arm/PandoraAudio.c
  	}
  	d->rp_ += frames;
  	/*
-+	 * k41: a fixed cut on the speaker, pandora_spk_cut_db (default 12, 0..40). iOS lowers its samples with the volume
++	 * k41: a fixed cut on the speaker, pandora_spk_cut_db (default 22, user-tuned, 0..40). iOS lowers its samples with the volume
 +	 * (k39 log: about 20-25 dB from the top step to 5 %), but this phone's two speakers on CS35L43 amps at Android's
 +	 * gains are much louder than an iPhone X's, so the user hears 5 % as too loud (and the top step a little
 +	 * distorted). Every step is cut by the same amount; the top step is that much quieter too. Applied before the
@@ -18,7 +18,7 @@ diff --git a/iokit/Kernel/arm/PandoraAudio.cpp b/iokit/Kernel/arm/PandoraAudio.c
 +	};
 +	static int pa_cut_db = -1;
 +	if (pa_cut_db < 0) {
-+		int cut = 12;
++		int cut = 22;
 +		(void)PE_parse_boot_argn("pandora_spk_cut_db", &cut, sizeof(cut));
 +		pa_cut_db = cut < 0 ? 0 : cut > 40 ? 40 : cut;
 +		IOLog("PANDORA AUDIO: speaker cut %d dB (gain %u/65536)\n", pa_cut_db, pa_cut_q16[pa_cut_db]);
