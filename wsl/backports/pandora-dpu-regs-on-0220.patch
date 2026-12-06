@@ -1,0 +1,137 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,3 +112,4 @@
+ bsd/dev/pandora_touch.c			standard
++bsd/dev/pandora_dpu_regs.c		standard
+ bsd/dev/pandora_csfw.c			standard
+ bsd/dev/qcom/QcomSmem.c			standard
+diff --git a/bsd/dev/pandora_dpu_regs.c b/bsd/dev/pandora_dpu_regs.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/pandora_dpu_regs.c
+@@ -0,0 +1,124 @@
++/*
++ * PANDORA (k27 0246): a read-only dump of the main screen's display path after the pipes, to find where the
++ * column at panel x 610 is lost (user: a 1-px column missing at the middle on every screen and on the loader's
++ * logo, while Android, which sets the path up again, is clean). Blocks and offsets from Android's device tree
++ * (qcom,mdss_mdp@9800000: sde-dsc-off 0x182000 with encoders at +0x100/+0x200 and controls at +0xf00/+0xf80,
++ * sde-pp-off 0x109000/0x111000, interface 1 = DSI0's mdp_intf_base 0x998f000; DSI0 at 0x9ac0000). Only reads,
++ * twice: 2 s after boot (the ABL's setup) and 30 s (after iOS took the screen). Lines that are all zero are left
++ * out. pandora_dpu_regs=0 turns it off.
++ */
++#if defined(PANDORA)
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <kern/startup.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <mach/clock_types.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define PDR_MDSS_PA   0x09800000u
++#define PDR_MDSS_LEN  0x001c8800u
++#define PDR_DSI0_PA   0x09ac0000u
++#define PDR_DSI0_LEN  0x00001000u
++
++static volatile uint32_t *pdr_mdss;
++static volatile uint32_t *pdr_dsi0;
++static thread_call_t pdr_call;
++static int pdr_round;
++
++static const struct {
++	const char *name;
++	int dsi;
++	uint32_t off;
++	uint32_t len;
++} pdr_blocks[] = {
++	{ "mdp-top", 0, 0x001000u, 0x400u },
++	{ "pp0", 0, 0x109000u, 0x2cu },
++	{ "pp1", 0, 0x111000u, 0x2cu },
++	{ "dsc-common", 0, 0x182000u, 0x100u },
++	{ "dsc0-enc", 0, 0x182100u, 0x100u },
++	{ "dsc1-enc", 0, 0x182200u, 0x100u },
++	{ "dsc0-ctl", 0, 0x182f00u, 0x24u },
++	{ "dsc1-ctl", 0, 0x182f80u, 0x24u },
++	{ "intf1", 0, 0x18f000u, 0x2c0u },
++	{ "dsi0", 1, 0x000000u, 0x400u },
++	/* k34: the scanout path (pandora_dpu.c 0217: VIG0/VIG1 at DPU_MDP + 0x2b000/0x34000, REC0 at +0x1000,
++	 * QSEED3 at +0x2000; mixers DPU_LM(n) = DPU_MDP + 0x103000 + 0x8000 n; CTL0 DPU_MDP + 0x1f000). */
++	{ "ctl0", 0, 0x020000u, 0x100u },
++	{ "vig0", 0, 0x02c000u, 0x100u },
++	{ "vig0-rec0", 0, 0x02d000u, 0x100u },
++	{ "vig0-qseed", 0, 0x02e000u, 0x100u },
++	{ "vig1", 0, 0x035000u, 0x100u },
++	{ "vig1-rec0", 0, 0x036000u, 0x100u },
++	{ "vig1-qseed", 0, 0x037000u, 0x100u },
++	{ "lm0", 0, 0x104000u, 0x100u },
++	{ "lm1", 0, 0x10c000u, 0x100u },
++};
++
++static void
++pdr_dump(const char *when)
++{
++	if (pdr_mdss == NULL) {
++		pdr_mdss = (volatile uint32_t *)ml_io_map(PDR_MDSS_PA, PDR_MDSS_LEN);
++	}
++	if (pdr_dsi0 == NULL) {
++		pdr_dsi0 = (volatile uint32_t *)ml_io_map(PDR_DSI0_PA, PDR_DSI0_LEN);
++	}
++	if (pdr_mdss == NULL || pdr_dsi0 == NULL) {
++		printf("PANDORA DPU REGS %s: not mapped\n", when);
++		return;
++	}
++	for (unsigned b = 0; b < sizeof(pdr_blocks) / sizeof(pdr_blocks[0]); b++) {
++		volatile uint32_t *base = (pdr_blocks[b].dsi ? pdr_dsi0 : pdr_mdss) + pdr_blocks[b].off / 4;
++		const uint32_t len = pdr_blocks[b].len;
++		for (uint32_t o = 0; o < len; o += 32) {
++			uint32_t v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++			int any = 0;
++			for (unsigned i = 0; i < 8; i++) {
++				if (o + 4 * i < len) {
++					v[i] = base[o / 4 + i];
++					any |= v[i] != 0;
++				}
++			}
++			if (any) {
++				printf("PANDORA DPU REGS %s: %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", when,
++				    pdr_blocks[b].name, o, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++			}
++		}
++	}
++	printf("PANDORA DPU REGS %s: done\n", when);
++}
++
++static void
++pdr_fire(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	uint64_t deadline;
++	if (pdr_round++ == 0) {
++		pdr_dump("2s");
++		clock_interval_to_deadline(28, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(pdr_call, deadline);
++	} else {
++		pdr_dump("30s");
++	}
++}
++
++static void
++pdr_start(void)
++{
++	int on = 1;
++	uint64_t deadline;
++	(void)PE_parse_boot_argn("pandora_dpu_regs", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	pdr_call = thread_call_allocate(pdr_fire, NULL);
++	if (pdr_call == NULL) {
++		return;
++	}
++	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(pdr_call, deadline);
++}
++STARTUP(LOCKDOWN, STARTUP_RANK_LAST, pdr_start);
++#endif /* PANDORA */

@@ -277,6 +277,8 @@ jobs:
           cp wsl/backports/pandora-seam-on-0220.patch dxb/patches/0243-pandora-seam.patch
           # pandora_seamtest=1 (default off): a staircase of 1-px ticks over source columns 552-572 painted into each scanned-out frame (finding the column the scaled split loses).
           cp wsl/backports/pandora-seamtest-on-0220.patch dxb/patches/0244-pandora-seamtest.patch
+          # Read-only dump of the display registers at 2 s and 30 s (pandora_dpu_regs=0 turns it off): DSC, DSI, interface, and (k34) CTL0, both scanout pipes with their scalers, both mixers.
+          cp wsl/backports/pandora-dpu-regs-on-0220.patch dxb/patches/0245-pandora-dpu-regs.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -346,7 +348,7 @@ jobs:
               raise SystemExit("No built kernels to verify")
           for kernel in kernels:
               binary = kernel.read_bytes()
-              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"pandora-boot-args", b"PANDORA DPU: seam fix %s", b"SWEET FB: seam test %s", b"PANDORA ADSP: no boot-arg pandora_slot: slot a assumed", b"PANDORA AMP: calibration file %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
+              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"pandora-boot-args", b"PANDORA DPU: seam fix %s", b"SWEET FB: seam test %s", b"PANDORA DPU REGS %s: %s +%03x", b"PANDORA ADSP: no boot-arg pandora_slot: slot a assumed", b"PANDORA AMP: calibration file %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
                   if marker not in binary:
                       raise SystemExit(f"{kernel}: diagnostic compiled out: {marker!r}")
           PY
