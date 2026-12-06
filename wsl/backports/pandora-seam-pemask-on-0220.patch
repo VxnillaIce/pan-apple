@@ -1,0 +1,38 @@
+diff --git a/bsd/dev/pandora_dpu.c b/bsd/dev/pandora_dpu.c
+--- a/bsd/dev/pandora_dpu.c
++++ b/bsd/dev/pandora_dpu.c
+@@ -663,2 +663,3 @@
+ 	static uint32_t seam_ftch;
++	static uint32_t seam_pe = 0xfu;
+ 	if (seam < 0) {
+@@ -672,5 +673,13 @@
+ 		int f = 4;
+ 		(void)PE_parse_boot_argn("pandora_seam_ftch", &f, sizeof(f));
+ 		seam_ftch = f < 0 ? 0u : f > 16 ? 16u : (uint32_t)f;
++		/* k38 probe, pandora_seam_pe (default 15 = modes 2/3 as booted in k35/k36): bit 0 the left pipe and bit 1
++		 * the right pipe get the overfetch, bit 2 writes it to LR and bit 3 to LR_ODX; mode 3 widens only the pipes
++		 * that get it. One setting changes per boot to find which part shears the picture. */
++		int m = 0xf;
++		(void)PE_parse_boot_argn("pandora_seam_pe", &m, sizeof(m));
++		seam_pe = (uint32_t)m & 0xfu;
++		printf("PANDORA DPU: seam pe mask %#x (left %u right %u, LR %u, LR_ODX %u)\n", seam_pe, seam_pe & 1u,
++		    (seam_pe >> 1) & 1u, (seam_pe >> 2) & 1u, (seam_pe >> 3) & 1u);
+ 		printf("PANDORA DPU: seam fix %s\n", seam ? "on" : "off");
+ 		printf("PANDORA DPU: seam mode %d, overfetch %u\n", seam, seam >= 2 ? seam_ftch : 0u);
+@@ -707,3 +716,4 @@
+ 		 * pixels a row while SRC_SIZE delivered the ROI); the scaler's own source size stays the ROI (sw). */
+-		const uint32_t xf = joined && seam >= 3 ? seam_ftch : 0u;
++		const bool pe_here = (seam_pe >> p) & 1u;
++		const uint32_t xf = joined && seam >= 3 && pe_here ? seam_ftch : 0u;
+ 		const uint32_t fsx = p ? sx - xf : sx, fsw = sw + xf;
+@@ -717,6 +727,7 @@
+ 			 * [7:0]); LR_ODX is the same for colours 1/2 (R and B of an RGB plane). Only the inner edges fetch. */
+-			const uint32_t pe = joined && seam >= 2 ? (p ? (seam_ftch & 0xffu) << 8 : (seam_ftch & 0xffu) << 24) : 0u;
++			const uint32_t pe = joined && seam >= 2 && ((seam_pe >> p) & 1u) ?
++			    (p ? (seam_ftch & 0xffu) << 8 : (seam_ftch & 0xffu) << 24) : 0u;
+-			dpu_wr(r + SC_PIX_EXT_LR, pe);
++			dpu_wr(r + SC_PIX_EXT_LR, (seam_pe & 4u) ? pe : 0u);
+ 			dpu_wr(r + SC_PIX_EXT_TB, 0);
+-			dpu_wr(r + SC_PIX_EXT_LR_ODX, pe);
++			dpu_wr(r + SC_PIX_EXT_LR_ODX, (seam_pe & 8u) ? pe : 0u);
+ 			dpu_wr(r + SC_PIX_EXT_TB_ODX, 0);

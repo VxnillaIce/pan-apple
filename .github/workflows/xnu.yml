@@ -283,6 +283,8 @@ jobs:
           cp wsl/backports/pandora-seam-ftch-on-0220.patch dxb/patches/0246-pandora-seam-ftch.patch
           # pandora_seam=3: as 2, with the fetch rectangle widened by the overfetch (left pipe wider, right pipe starting that many columns earlier); the scaler's source size stays the visible part.
           cp wsl/backports/pandora-seam-fetchrect-on-0220.patch dxb/patches/0247-pandora-seam-fetchrect.patch
+          # pandora_seam_pe (probe, default 15): which pipe (bits 0/1) and which pixel-extension word (bit 2 LR, bit 3 LR_ODX) get modes 2/3's overfetch.
+          cp wsl/backports/pandora-seam-pemask-on-0220.patch dxb/patches/0248-pandora-seam-pemask.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
@@ -352,7 +354,7 @@ jobs:
               raise SystemExit("No built kernels to verify")
           for kernel in kernels:
               binary = kernel.read_bytes()
-              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"pandora-boot-args", b"PANDORA DPU: seam fix %s", b"PANDORA DPU: seam mode %d, overfetch %u", b"SWEET FB: seam test %s", b"PANDORA DPU REGS %s: %s +%03x", b"PANDORA ADSP: no boot-arg pandora_slot: slot a assumed", b"PANDORA AMP: calibration file %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
+              for marker in (b"SWEET DSI: rear panel (DSI1 ctrl", b"client windows taken", b"PlaneBaseAlignmentLinear", b"alpha: %u%% clear", b"PANDORA AUDIO %s: ", b"PANDORA FILES: rename %s -> %s", b"pandora-boot-args", b"PANDORA DPU: seam fix %s", b"PANDORA DPU: seam mode %d, overfetch %u", b"PANDORA DPU: seam pe mask %#x", b"SWEET FB: seam test %s", b"PANDORA DPU REGS %s: %s +%03x", b"PANDORA ADSP: no boot-arg pandora_slot: slot a assumed", b"PANDORA AMP: calibration file %s", b"PANDORA IOKIT: daemon available", b"PANDORA IOKIT: waitQuiet", b"PANDORA USB: serial", b"PANDORA NETSTACK: InterfaceNamer service published", b"SWEET Sandbox: %s %s %s -> %d"):
                   if marker not in binary:
                       raise SystemExit(f"{kernel}: diagnostic compiled out: {marker!r}")
           PY
