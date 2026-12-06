@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.h b/bsd/dev/qcomusb/usb/Dwc3.h
+--- a/bsd/dev/qcomusb/usb/Dwc3.h
++++ b/bsd/dev/qcomusb/usb/Dwc3.h
+@@ -90,6 +90,9 @@
+     uint32_t requests, link_ups, notifications, ntbs_in, datagrams_in, bad_in;
+     uint32_t alt, in_size;
+     uint16_t last_ethertype;
++    /* k44: why the notification endpoint (0x83) never completes */
++    uint32_t notify_starts, notify_ev[4];   /* transfers started; events: complete, in progress, not ready, other */
++    uint32_t notify_trb_ctrl, notify_trb_size, dalepena, txfifo[5];
+ };
+ /* 1 with a copy of the counters when the function is present, else 0. */
+ int dwc3_ncm_snapshot(const struct dwc3 *dev, struct dwc3_ncm_stats *stats);
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -394,11 +394,13 @@
+             b[1] = 0x2a; b[6] = 8;
+             for (i = 0; i < 4; i++) { b[8 + i] = (uint8_t)(bps >> (8 * i)); b[12 + i] = (uint8_t)(bps >> (8 * i)); }
+             if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 16)) return -4;
++            d->ncm_stats.notify_starts++;
+             d->ncm_notify = 2;
+         } else {
+             /* NETWORK_CONNECTION: connected */
+             b[1] = 0x00; b[2] = 1;
+             if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 8)) return -4;
++            d->ncm_stats.notify_starts++;
+             d->ncm_notify = 0;
+         }
+     }
+@@ -630,6 +632,9 @@
+     ep = (event >> 1) & 31u;
+     type = (event >> 6) & 15u;
+     status = (event >> 12) & 15u;
++    if (d->ncm && ep == NCM_NOTIFY)
++        d->ncm_stats.notify_ev[type == DWC3_DEPEVT_XFERCOMPLETE ? 0 : type == DWC3_DEPEVT_XFERINPROGRESS ? 1 :
++                               type == DWC3_DEPEVT_XFERNOTREADY ? 2 : 3]++;
+     if (ep >= EP_COUNT || ep == 2 || ep == 6 || (!d->ncm && ep >= NCM_NOTIFY)) {
+         trace(d, DWC3_TRACE_BAD_EVENT, event, 1); return 0;
+     }
+@@ -822,7 +827,14 @@
+ int dwc3_ncm_snapshot(const struct dwc3 *d, struct dwc3_ncm_stats *s)
+ {
+     if (!d || !s || !d->ncm) return 0;
++    struct dwc3 *w = (struct dwc3 *)(uintptr_t)d;   /* read-only register and TRB reads */
++    unsigned i;
+     copy(s, &d->ncm_stats, sizeof(*s));
++    sync(w, trb(w, NCM_NOTIFY), 64, DWC3_FROM_DEVICE);
++    s->notify_trb_ctrl = trb(w, NCM_NOTIFY)->ctrl;
++    s->notify_trb_size = trb(w, NCM_NOTIFY)->size;
++    s->dalepena = rd(w, DWC3_DALEPENA);
++    for (i = 0; i < 5; i++) s->txfifo[i] = rd(w, DWC3_GTXFIFOSIZ(i));
+     s->alt = d->ncm_alt;
+     s->in_size = d->ncm_in_size;
+     return 1;
+diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+--- a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
++++ b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+@@ -1567,4 +1567,9 @@
+     printf("PANDORA USB NCM: alt %u, %u requests, %u link-ups, %u notifications, in: %u NTBs %u datagrams %llu bytes "
+            "%u bad, last EtherType %04x, NTB in size %u\n", st.alt, st.requests, st.link_ups, st.notifications, st.ntbs_in,
+            st.datagrams_in, (unsigned long long)st.bytes_in, st.bad_in, st.last_ethertype, st.in_size);
++    printf("PANDORA USB NCM: notify ep 0x83: %u started, events complete %u in-progress %u not-ready %u other %u, "
++           "TRB ctrl %08x size %08x (HWO %u), DALEPENA %08x, TxFIFO0-4 %08x %08x %08x %08x %08x\n",
++           st.notify_starts, st.notify_ev[0], st.notify_ev[1], st.notify_ev[2], st.notify_ev[3],
++           st.notify_trb_ctrl, st.notify_trb_size, st.notify_trb_ctrl & 1u, st.dalepena,
++           st.txfifo[0], st.txfifo[1], st.txfifo[2], st.txfifo[3], st.txfifo[4]);
+ }
