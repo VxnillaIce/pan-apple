@@ -1,0 +1,63 @@
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.h b/bsd/dev/qcomusb/usb/Dwc3.h
+--- a/bsd/dev/qcomusb/usb/Dwc3.h
++++ b/bsd/dev/qcomusb/usb/Dwc3.h
+@@ -5,7 +5,7 @@
+ #include <stdint.h>
+ 
+ /* One caller-owned, contiguous device-DMA mapping. Never assume DMA == PA. */
+-#define DWC3_DMA_BYTES 49152u      /* Pandora U1: buffers for the NCM endpoints 7-9 */
++#define DWC3_DMA_BYTES 32768u      /* the SMMU domain maps exactly 32 KiB (QUSB_DOMAIN_DMA_BYTES): keep every buffer inside */
+ #define DWC3_DMA_ALIGNMENT 4096u
+ #define DWC3_CONTEXT_ALIGNMENT 8u
+ #define DWC3_CONTEXT_BYTES 20480u
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -156,9 +156,27 @@
+     d->io.dma_sync(d->io.cookie, p, n, dir);
+     d->io.barrier(d->io.cookie);
+ }
++/* k49: the USB SMMU domain maps only the first 32 KiB (QUSB_DOMAIN_DMA_BYTES). k42-k48 put the NCM buffers at
++ * 8192 + ep * 4096 = 36 KiB..48 KiB, outside it: the core never fetched the 0x83 notification (XferNotReady
++ * status 9, TRB left HWO=1, UPDATE TRANSFER x64 no change). They now use unused space inside the window:
++ * the notification (16 bytes) after the TRBs, NTB OUT in endpoint 2's unused slot, NTB IN in endpoint 3's
++ * (the serial notification endpoint, never armed). */
++#define NCM_NOTIFY_OFFSET (TRB_OFFSET + 2048u)
++#define NCM_NOTIFY_BYTES 64u
++static uint32_t buffer_offset(unsigned ep)
++{
++    if (ep == NCM_NOTIFY) return NCM_NOTIFY_OFFSET;
++    if (ep == NCM_OUT) return BUFFER_OFFSET + 2u * EP_BUFFER_BYTES;
++    if (ep == NCM_IN) return BUFFER_OFFSET + EP_NOTIFY * EP_BUFFER_BYTES;
++    return BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
++}
++_Static_assert(TRB_OFFSET + EP_COUNT * 64u <= NCM_NOTIFY_OFFSET &&
++               NCM_NOTIFY_OFFSET + NCM_NOTIFY_BYTES <= BUFFER_OFFSET, "NCM notification buffer overlaps");
++_Static_assert(BUFFER_OFFSET + 6u * EP_BUFFER_BYTES <= DWC3_DMA_BYTES, "endpoint buffers past the DMA window");
++static uint32_t buffer_bytes(unsigned ep) { return ep == NCM_NOTIFY ? NCM_NOTIFY_BYTES : EP_BUFFER_BYTES; }
+ static uint8_t *buffer(struct dwc3 *d, unsigned ep)
+ {
+-    return d->dma_cpu + BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
++    return d->dma_cpu + buffer_offset(ep);
+ }
+ static struct dwc3_trb *trb(struct dwc3 *d, unsigned ep)
+ {
+@@ -258,15 +276,15 @@
+ static int transfer(struct dwc3 *d, unsigned ep, uint32_t type, unsigned bytes)
+ {
+     struct dwc3_trb *t = trb(d, ep);
+-    uint64_t data_dma = d->dma_device + BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
++    uint64_t data_dma = d->dma_device + buffer_offset(ep);
+     uint64_t trb_dma = d->dma_device + TRB_OFFSET + ep * 64u;
+-    if (d->active[ep] || bytes > EP_BUFFER_BYTES) return -5;
++    if (d->active[ep] || bytes > buffer_bytes(ep)) return -5;
+     t->bpl = (uint32_t)data_dma;
+     t->bph = (uint32_t)(data_dma >> 32);
+     t->size = bytes;
+     t->ctrl = type | DWC3_TRB_CTRL_HWO | DWC3_TRB_CTRL_LST |
+               DWC3_TRB_CTRL_ISP_IMI | DWC3_TRB_CTRL_IOC;
+-    sync(d, buffer(d, ep), EP_BUFFER_BYTES, DWC3_TO_DEVICE);
++    sync(d, buffer(d, ep), buffer_bytes(ep), DWC3_TO_DEVICE);
+     sync(d, t, 64, DWC3_TO_DEVICE);
+     if (ep_command(d, ep, DWC3_DEPCMD_STARTTRANSFER,
+                    (uint32_t)(trb_dma >> 32), (uint32_t)trb_dma, 0)) return -4;
