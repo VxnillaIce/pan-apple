@@ -1,0 +1,20 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1637,4 +1637,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 	/* 0237: several layers are composed in a cached frame, which then goes to the panel memory in one copy */
+-	const bool compose = shows && !scanned && fFill && (mask & (mask - 1)) != 0 &&
+-	    (fCompose != NULL || (fCompose = (uint8_t *)IOMallocData((vm_size_t)fRowBytes * fHeight)) != NULL);
++	/*
++	 * k37: centred mode too (sweetfb_fill=0, the default since the seam fix): without it, several layers were drawn
++	 * one by one straight into the panel memory on screen and Photos flickered. Zeroed once, so the borders the
++	 * layers never cover stay black in the copy.
++	 */
++	if (shows && !scanned && (mask & (mask - 1)) != 0 && fCompose == NULL) {
++		fCompose = (uint8_t *)IOMallocData((vm_size_t)fRowBytes * fHeight);
++		if (fCompose != NULL) {
++			bzero(fCompose, (size_t)fRowBytes * fHeight);
++		}
++	}
++	const bool compose = shows && !scanned && (mask & (mask - 1)) != 0 && fCompose != NULL;
+ 	uint8_t *const target = compose ? fCompose : (uint8_t *)fPixels;

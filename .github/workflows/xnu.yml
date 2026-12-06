@@ -275,6 +275,8 @@ jobs:
           cp wsl/backports/pandora-dt-boot-args-on-0220.patch dxb/patches/0242-pandora-dt-boot-args.patch
           # pandora_seam=1 (default off): the two scaled pipes share one step, the left one fetches across the seam, the right one starts at the matching phase.
           cp wsl/backports/pandora-seam-on-0220.patch dxb/patches/0243-pandora-seam.patch
+          # Layer compose (0237) in centred mode too, the default since the seam fix: Photos' two layers no longer drawn one by one into the panel memory on screen.
+          cp wsl/backports/pandora-compose-centred-on-0220.patch dxb/patches/0244-pandora-compose-centred.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh
