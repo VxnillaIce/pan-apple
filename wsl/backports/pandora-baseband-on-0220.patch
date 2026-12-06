@@ -1,0 +1,171 @@
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -13,6 +13,7 @@
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/PandoraIPAppender.cpp                           optional iokitcpp
++iokit/Kernel/arm/PandoraBaseband.cpp                             optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/PandoraNetworkStack.cpp                          optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -70,6 +70,11 @@
+     "     'IOMatchCategory' = AppleIPAppender;"
+     "   },"
+     "   {"
++    "     'IOClass'         = AppleBaseband;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleBaseband;"
++    "   },"
++    "   {"
+     "     'IOClass'         = PandoraIpcc;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = PandoraIpcc;"
+diff --git a/iokit/Kernel/arm/PandoraBaseband.cpp b/iokit/Kernel/arm/PandoraBaseband.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/PandoraBaseband.cpp
+@@ -0,0 +1,140 @@
++/*
++ * k43: AppleBaseband for a phone whose modem this port does not run (yet).
++ *
++ * iOS decides the radio from the product (libTelephonyUtilDynamic _TelephonyRadiosDetermineRadio: every iPhone
++ * ProductType maps to a modem), so CommCenter always takes the baseband path here. libTelephonyBasebandDynamic's
++ * TelephonyBasebandCreateController looks up IOServiceMatching("AppleBaseband"); with none published it threw
++ * std::runtime_error "Unable to communicate with AppleBaseband driver", CommCenter aborted (sig 6) about every
++ * 15 s, and every restart cut Settings' CoreTelephony connection (General > About slow or frozen, Sounds lag).
++ *
++ * On a real iPhone whose modem does not come up, the driver is there and the modem is reported as not running
++ * (No Service); CommCenter does not crash. This driver gives that state honestly:
++ *   - the service is published (class AppleBaseband) so the controller is created and opened (type 0);
++ *   - selector 15, the client's self-identification (a name string, "<process>: TelephonyBaseband"), is
++ *     recorded and accepted: it registers a name and claims nothing about the modem;
++ *   - every other method returns kIOReturnNotReady: the modem is not powered or booted here, and nothing that
++ *     would need it is reported as done.
++ * Every call is logged (the first 300, then a count every 100) with the selector, argument shapes and, for
++ * selector 15, the name, to see what CommCenter asks next. Boot-arg pandora_baseband=0: not published.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <libkern/c++/OSString.h>
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++
++#define PANDORA_BB_SELF_IDENTIFY 15u
++
++class AppleBaseband : public IOService {
++	OSDeclareDefaultStructors(AppleBaseband);
++
++public:
++	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleBaseband, IOService);
++
++IOService *
++AppleBaseband::probe(IOService *provider, SInt32 *score)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("pandora_baseband", &on, sizeof(on));
++	if (!on) {
++		IOLog("PANDORA BASEBAND: off (pandora_baseband=0)\n");
++		return nullptr;
++	}
++	return IOService::probe(provider, score);
++}
++
++bool
++AppleBaseband::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleBasebandUserClient");
++	registerService();
++	IOLog("PANDORA BASEBAND: AppleBaseband registered (modem not run by this port: methods answer not ready)\n");
++	return true;
++}
++
++class AppleBasebandUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleBasebandUserClient);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++
++private:
++	char name_[32];
++	char client_[64];
++};
++
++OSDefineMetaClassAndStructors(AppleBasebandUserClient, IOUserClient);
++
++static uint32_t pandora_bb_calls;
++
++bool
++AppleBasebandUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
++		return false;
++	}
++	proc_selfname(name_, sizeof(name_));
++	client_[0] = 0;
++	IOLog("PANDORA BASEBAND: opened by %s (pid %d) type %u\n", name_, proc_selfpid(), (unsigned)type);
++	return true;
++}
++
++IOReturn
++AppleBasebandUserClient::clientClose(void)
++{
++	IOLog("PANDORA BASEBAND: closed by %s (%s)\n", name_, client_[0] ? client_ : "no name given");
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	const uint32_t n = __atomic_add_fetch(&pandora_bb_calls, 1, __ATOMIC_RELAXED);
++	const uint32_t in_struct = args->structureInputDescriptor != NULL ?
++	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++	const uint32_t out_struct = args->structureOutputDescriptor != NULL ?
++	    (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
++	IOReturn ret = kIOReturnNotReady;
++	if (selector == PANDORA_BB_SELF_IDENTIFY && in_struct > 0 && in_struct <= 256) {
++		uint32_t len = in_struct < sizeof(client_) - 1 ? in_struct : (uint32_t)sizeof(client_) - 1;
++		if (args->structureInputDescriptor != NULL) {
++			(void)args->structureInputDescriptor->readBytes(0, client_, len);
++		} else if (args->structureInput != NULL) {
++			for (uint32_t i = 0; i < len; i++) {
++				client_[i] = ((const char *)args->structureInput)[i];
++			}
++		} else {
++			len = 0;
++		}
++		client_[len] = 0;
++		ret = kIOReturnSuccess;
++	}
++	if (n <= 300 || n % 100 == 0) {
++		IOLog("PANDORA BASEBAND: call %u by %s: selector %u scalars in %u out %u, struct in %u out %u%s%s -> %s\n",
++		    n, name_, selector, args->scalarInputCount, args->scalarOutputCount, in_struct, out_struct,
++		    selector == PANDORA_BB_SELF_IDENTIFY ? ", name " : "", selector == PANDORA_BB_SELF_IDENTIFY ? client_ : "",
++		    ret == kIOReturnSuccess ? "accepted" : "not ready");
++	}
++	args->scalarOutputCount = 0;
++	return ret;
++}
++#endif /* SWEET */
