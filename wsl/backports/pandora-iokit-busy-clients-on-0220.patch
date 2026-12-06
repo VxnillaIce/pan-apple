@@ -1,0 +1,29 @@
+diff --git a/iokit/Kernel/arm/PandoraBusy.cpp b/iokit/Kernel/arm/PandoraBusy.cpp
+--- a/iokit/Kernel/arm/PandoraBusy.cpp
++++ b/iokit/Kernel/arm/PandoraBusy.cpp
+@@ -50,6 +50,25 @@
+ 		    (unsigned)state, (state & kIOServiceRegisteredState) ? 1u : 0u, (state & kIOServiceMatchedState) ? 1u : 0u,
+ 		    provider ? provider->getName() : "-");
+ 		shown++;
++		/* k51: what is attached to it (a driver whose start has not returned stays here, unregistered). */
++		OSIterator *kids = service->getClientIterator();
++		if (kids != NULL) {
++			OSObject *o;
++			unsigned k = 0;
++			while ((o = kids->getNextObject()) != NULL && k++ < 8) {
++				IOService *c = OSDynamicCast(IOService, o);
++				if (c == NULL) {
++					continue;
++				}
++				const IOOptionBits cs = c->getState();
++				IOLog("PANDORA IOKIT BUSY:   client %s class %s busy %u state %x (registered %u matched %u inactive %u)
++",
++				    c->getName(), c->getMetaClass()->getClassName(), (unsigned)c->getBusyState(), (unsigned)cs,
++				    (cs & kIOServiceRegisteredState) ? 1u : 0u, (cs & kIOServiceMatchedState) ? 1u : 0u,
++				    (cs & kIOServiceInactiveState) ? 1u : 0u);
++			}
++			kids->release();
++		}
+ 	}
+ 	it->release();
+ }
