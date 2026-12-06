@@ -1,0 +1,63 @@
+diff --git a/iokit/Kernel/arm/PandoraNetworkStack.cpp b/iokit/Kernel/arm/PandoraNetworkStack.cpp
+--- a/iokit/Kernel/arm/PandoraNetworkStack.cpp
++++ b/iokit/Kernel/arm/PandoraNetworkStack.cpp
+@@ -56,8 +56,21 @@
+ }
+ 
+ extern "C" void pandora_network_stack_start(void);
++/*
++ * k53: IOStartIOKit calls this at the end of StartIOKitMatching, before the platform expert's start has run
++ * setPlatform(), so IOResources was not yet attached to the registry root. registerService() then refused
++ * ("IONetworkStack: not registry member at registerService()", k52n) and InterfaceNamer never saw the service.
++ * The early call now waits; SweetPlatformExpert::processTopLevel calls again once IOResources is in the service
++ * plane. Published once.
++ */
++static bool pandora_network_stack_published;
+ void pandora_network_stack_start(void) {
++    if (pandora_network_stack_published) return;
+     IOService *resources = IOService::getResourceService();
++    if (resources && resources->getParentEntry(gIOServicePlane) == NULL) {
++        IOLog("PANDORA NETSTACK: IOResources not in the registry yet; publishing after setPlatform\n");
++        return;
++    }
+     IONetworkStack *stack = OSTypeAlloc(IONetworkStack);
+     if (!resources || !stack || !stack->init() || !stack->attach(resources)) {
+         OSSafeReleaseNULL(stack);
+@@ -68,6 +81,7 @@
+         stack->detach(resources);
+         IOLog("PANDORA NETSTACK: service start failed\n");
+     } else {
++        pandora_network_stack_published = true;
+         IOLog("PANDORA NETSTACK: InterfaceNamer service published\n");
+     }
+     stack->release();
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -88,6 +88,10 @@
+ extern bool sweet_gic_create(IOService *platform, IORegistryEntry *node);   /* SweetGIC.cpp (0216) */
+ #endif
+ 
++#if defined(PANDORA)
++extern "C" void pandora_network_stack_start(void);
++#endif
++
+ void
+ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+ {
+@@ -108,6 +112,15 @@
+ 	IODTPlatformExpert::processTopLevel(root);
+ 	publishResource("IONVRAM");
+ 	IOLog("PANDORA: boot NVRAM published (volatile, no flash controller)\n");
++	/* k53: setPlatform() has attached IOResources by now: publish the InterfaceNamer IONetworkStack stand-in here
++	 * (pandora_netstack=1, as before). */
++	{
++		int enableNetworkStack = 0;
++		PE_parse_boot_argn("pandora_netstack", &enableNetworkStack, sizeof(enableNetworkStack));
++		if (enableNetworkStack) {
++			pandora_network_stack_start();
++		}
++	}
+ #else
+ 	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
+ 	if (cpus != NULL) {
