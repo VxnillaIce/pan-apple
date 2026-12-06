@@ -1,0 +1,47 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1092,5 +1092,43 @@ AppleCLCD::scanPresent(const uint8_t *rec, uint32_t mask)
+ 	    get32(a, 0) == 0 && get32(a, 4) == 0 && get32(a, 8) == s->width && get32(a, 12) == s->height &&
+ 	    get32(b, 0) == 0 && get32(b, 4) == 0 && get32(b, 8) == fLogicalW && get32(b, 12) == fLogicalH;
++	/*
++	 * k33 diagnostic, boot-arg pandora_seamtest=1 (default 0): before the pipes take the frame, a staircase is
++	 * painted over the seam: source columns 552-572 (the split is at 562 for 1125), one 1-px tick each, tick i
++	 * 60 + 12 i px tall standing on row 1100, red/green/blue in turn, on black from column 540 to 584 with a white
++	 * baseline. A source column the scaled split loses shows as a doubled step and a break in the colour order.
++	 */
++	static int seamtest = -1;
++	if (seamtest < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("pandora_seamtest", &v, sizeof(v));
++		seamtest = v ? 1 : 0;
++		IOLog("SWEET FB: seam test %s\n", seamtest ? "on" : "off");
++	}
++	if (ok && seamtest && s->width > 584 && s->height > 1102) {
++		static const uint32_t rgb[3] = { 0xffff0000u, 0xff00ff00u, 0xff0000ffu };
++		uint32_t row[45];
++		for (uint32_t y = 1100u - 60u - 12u * 20u - 20u; y <= 1101u; y++) {
++			for (uint32_t c = 0; c < 45; c++) {
++				const uint32_t x = 540u + c;
++				uint32_t px = 0xff000000u;
++				if (y == 1101u) {
++					px = 0xffffffffu;
++				} else if (x >= 552u && x <= 572u && y + 60u + 12u * (x - 552u) >= 1100u) {
++					px = rgb[(x - 552u) % 3];
++				}
++				row[c] = px;
++			}
++			const IOByteCount at = (IOByteCount)s->offset + (IOByteCount)y * s->bytesPerRow + 540u * 4u;
++			s->memory->writeBytes(at, row, sizeof(row));
++			(void)s->memory->performOperation(kIOMemoryIncoherentIOStore, at, sizeof(row));
++		}
++		static bool told;
++		if (!told) {
++			told = true;
++			IOLog("SWEET FB: seam test painted on surface %u (%ux%u, bpr %u)\n", s->id, s->width, s->height,
++			    s->bytesPerRow);
++		}
++	}
+ 	const uint32_t iova = ok ? scanIova(s) : 0;
+ 	if (iova == 0 || !pandora_scanout_show(iova + s->offset, s->bytesPerRow, s->width, s->height, fFill)) {
+ 		if (ok && fScanRefused++ < 8) {
