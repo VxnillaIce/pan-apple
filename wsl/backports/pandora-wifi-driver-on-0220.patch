@@ -1,6 +1,6 @@
 # WCN7860 Wi-Fi driver (UniXNU Order 6), source from u0er/unixnu-wcn7860-wifidriver 0452 (Xiaomi 17 Ultra; GPL-2.0/MIT/APSL per file),
-# built from source only. Pandora: board check xiaomi,pandora; opt-in pandora_wifi=1; MAC from /chosen mac-address-wifi0 (the
-# address About shows); uses our IONetworkStack (PandoraNetworkStack.cpp); ADSP's SMMU free-group claim takes the apps-SMMU lock.
+# built from source only. Pandora: board check xiaomi,pandora; opt-in pandora_wifi=1 plus required pandora_wifi_bdf=<board file>
+# (Android loads peach/bd_q200.elf); MAC from /chosen mac-address-wifi0; our IONetworkStack; ADSP SMMU claim takes the apps-SMMU lock.
 diff --git a/bsd/conf/files b/bsd/conf/files
 index 69db982..419bf60 100644
 --- a/bsd/conf/files
@@ -60,10 +60,10 @@ index 5ad9612..e03805c 100644
  	(void)PE_parse_boot_argn("pandora_adsp", &on, sizeof(on));
 diff --git a/bsd/dev/pandora_wifi.c b/bsd/dev/pandora_wifi.c
 new file mode 100644
-index 0000000..0e4d03e
+index 0000000..0452c86
 --- /dev/null
 +++ b/bsd/dev/pandora_wifi.c
-@@ -0,0 +1,1619 @@
+@@ -0,0 +1,1627 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Nezha/SM8850 Peach: board power, CESTA v3, PCIe0 and isolated firmware DMA.
 + * Register sequences follow Qualcomm's pci-msm.c, crm-v2.c, clk-rpmh.c and
@@ -1666,6 +1666,14 @@ index 0000000..0e4d03e
 +    thread_t thread;
 +    (void)PE_parse_boot_argn("pandora_wifi", &on, sizeof(on));
 +    if (on != 1) return;
++    /* Board data: boot-arg pandora_wifi_bdf=bd_p11u.elf (a file in the firmware partition's image/peach/). */
++    char bdf[32] = {0};
++    if (!PE_parse_boot_arg_str("pandora_wifi_bdf", bdf, sizeof(bdf)) || !bdf[0] || strchr(bdf, '/') ||
++        strnstr(bdf, "..", sizeof(bdf))) {
++        printf("PANDORA WIFI: no boot-arg pandora_wifi_bdf=<board file>: not started (board data is not guessed)\n");
++        return;
++    }
++    snprintf(peach_wlfw_board_file, sizeof(peach_wlfw_board_file), "peach/%s", bdf);
 +    DTEntry root;
 +    const void *data;
 +    unsigned size = 0;
@@ -6011,10 +6019,10 @@ index 0000000..2dccab2
 +#endif
 diff --git a/bsd/dev/qcom/PeachWlfw.c b/bsd/dev/qcom/PeachWlfw.c
 new file mode 100644
-index 0000000..efe037b
+index 0000000..8f15cbb
 --- /dev/null
 +++ b/bsd/dev/qcom/PeachWlfw.c
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,562 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* QRTR and WLFW wire ABI from net/qrtr and Qualcomm's matching
 + * platform/cnss_utils/wlan_firmware_service_v01.{c,h}, cnss2/{qmi,main}.c.
@@ -6022,6 +6030,8 @@ index 0000000..efe037b
 +#include "PeachWlfw.h"
 +#include "PeachCe.h"
 +#include <string.h>
++
++char peach_wlfw_board_file[48];
 +
 +#define CTRL 0xfffffffeu
 +#define QRTR_TX_FLOW_LOW 5u
@@ -6492,7 +6502,11 @@ index 0000000..efe037b
 +    /* These are this phone's captured Android-selected files. Do not select
 +     * an unrelated board file from an older Snapdragon port. */
 +    WTRY(download_bdf(w, "peach/regdb_xiaomi.bin", 4));
-+    WTRY(download_bdf(w, "peach/bd_p1.elf", 1));
++    /* Pandora: the board data file (RF calibration, TX power and regulatory limits) is not guessed. The
++     * nezha port hard-coded its own Android-selected bd_p1.elf; this firmware partition also has bd_p11u.elf and
++     * bd_p11ugl.elf. pandora_wifi.c sets the name Android selects here from boot-arg pandora_wifi_bdf. */
++    if (!peach_wlfw_board_file[0]) return PeachWlfwUnsupported;
++    WTRY(download_bdf(w, peach_wlfw_board_file, 1));
 +    w->phase = 5;
 +    WTRY(download_dma_file(w, "peach/phy_ucode20.elf", 0x3c));
 +    WTRY(download_dma_file(w, "peach/aux_ucode20.elf", 0x5a));
@@ -6573,15 +6587,17 @@ index 0000000..efe037b
 +}
 diff --git a/bsd/dev/qcom/PeachWlfw.h b/bsd/dev/qcom/PeachWlfw.h
 new file mode 100644
-index 0000000..8500e68
+index 0000000..18b8db7
 --- /dev/null
 +++ b/bsd/dev/qcom/PeachWlfw.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,64 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef PEACH_WLFW_H
 +#define PEACH_WLFW_H
 +#include "PeachMhiHost.h"
 +
++/* Board data file under the firmware volume, e.g. "peach/bd_p11u.elf"; empty = not configured. */
++extern char peach_wlfw_board_file[48];
 +enum { PeachWlfwProtocol = -10, PeachWlfwRejected = -11,
 +       PeachWlfwStorage = -12, PeachWlfwUnsupported = -13 };
 +#define PEACH_WLFW_SEGMENTS 52u
