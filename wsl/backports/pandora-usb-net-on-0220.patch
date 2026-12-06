@@ -1,0 +1,572 @@
+# k60: en2, an iOS Ethernet interface on the USB CDC-NCM function (pandora_usb_net=1): NTB RX to ifnet_input, ifnet output to NTB16 IN, link from the data alt setting, IOEthernetInterface registry entry.
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c833a43..b7fb22c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -144,6 +144,7 @@ bsd/dev/qcomusb/soc/QcomUsbQualify.c			standard
+ bsd/dev/qcomusb/soc/QcomUsbDmaDomain.c			standard
+ bsd/dev/qcomusb/soc/QcomUsbBypass.c			standard
+ bsd/dev/qcomusb/soc/QcomUsbPrepare.c			standard
++bsd/dev/pandora_usbnet.c			standard
+ bsd/dev/pandora_cpu.c			standard
+ bsd/dev/pandora_dpu.c			standard
+ bsd/dev/adreno/ArmSmmu4K.c		standard
+diff --git a/bsd/dev/pandora_usbnet.c b/bsd/dev/pandora_usbnet.c
+new file mode 100644
+index 0000000..58abb4f
+--- /dev/null
++++ b/bsd/dev/pandora_usbnet.c
+@@ -0,0 +1,338 @@
++/*
++ * Pandora U2: an iOS Ethernet interface (en2) on the USB CDC-NCM function, so the iPhone side can use the
++ * computer's network over the cable (for example Windows Internet Connection Sharing on the "UniXNU" adapter).
++ *
++ * Boot-arg pandora_usb_net=1 (needs pandora_usb_ncm=1). Off: nothing here runs and NCM datagrams are only
++ * counted, as in U1.
++ *
++ * The DWC3 driver runs in the USB console's poll context: any CPU, interrupts masked, the console lock held.
++ * It must not allocate, block or call into the network stack, so it only touches two fixed rings:
++ *   rx: pandora_usbnet_rx() (poll) produces, the usbnet thread consumes and calls ifnet_input();
++ *   tx: output() produces under usbnet_tx_lock, pandora_usbnet_tx_peek()/_pop() (poll) consume into an NTB.
++ * Each ring has one consumer; indices are published with release stores and read with acquire loads.
++ * The thread also calls qcom_usb_debug_poll() every millisecond while the link is up, so NTBs go out without
++ * waiting for console output.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/socket.h>
++#include <sys/kern_event.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/sockio.h>
++#include <sys/vnode.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++#include <net/kpi_interface.h>
++#include <net/if.h>
++#include <net/if_media.h>
++#include <net/if_types.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/bpf.h>
++#include <pexpert/pexpert.h>
++
++#define USBNET_SLOTS 32u               /* power of two */
++#define USBNET_FRAME 1514u             /* Ethernet header + 1500, no FCS (NCM wMaxSegmentSize 1514) */
++
++struct usbnet_ring {
++	uint32_t head;                 /* producer index */
++	uint32_t tail;                 /* consumer index */
++	uint16_t len[USBNET_SLOTS];
++	uint8_t data[USBNET_SLOTS][USBNET_FRAME];
++};
++
++static struct usbnet_ring usbnet_rx, usbnet_tx;
++static LCK_GRP_DECLARE(usbnet_group, "pandora-usbnet");
++static LCK_SPIN_DECLARE(usbnet_tx_lock, &usbnet_group);
++static ifnet_t usbnet_if;
++static uint32_t usbnet_ready;          /* 1 once en2 is attached: the poll side starts using the rings */
++static uint32_t usbnet_link_req;       /* written by the poll side: host selected NCM data alt 1 */
++static unsigned usbnet_link_now;       /* thread-owned */
++static uint32_t usbnet_rx_drops, usbnet_tx_drops, usbnet_rx_frames, usbnet_tx_frames;
++
++static const unsigned char usbnet_mac[6] = { 0x02, 0x50, 0x41, 0xce, 0x44, 0x02 };   /* host side is ...:01 */
++
++extern void qcom_usb_debug_poll(void);
++extern vnode_t rootvnode;
++extern int pandora_usbnet_publish(const char *name, const unsigned char *mac);
++
++/* ---- poll side (interrupts masked: no allocation, no locks, no calls into the network stack) ---- */
++
++void pandora_usbnet_rx(const uint8_t *frame, uint32_t len);
++void
++pandora_usbnet_rx(const uint8_t *frame, uint32_t len)
++{
++	uint32_t head, tail, i;
++	if (!__atomic_load_n(&usbnet_ready, __ATOMIC_ACQUIRE) || len < 14 || len > USBNET_FRAME) {
++		return;
++	}
++	head = usbnet_rx.head;
++	tail = __atomic_load_n(&usbnet_rx.tail, __ATOMIC_ACQUIRE);
++	if (head - tail >= USBNET_SLOTS) {
++		usbnet_rx_drops++;
++		return;
++	}
++	for (i = 0; i < len; i++) {
++		usbnet_rx.data[head % USBNET_SLOTS][i] = frame[i];
++	}
++	usbnet_rx.len[head % USBNET_SLOTS] = (uint16_t)len;
++	__atomic_store_n(&usbnet_rx.head, head + 1, __ATOMIC_RELEASE);
++}
++
++int pandora_usbnet_tx_peek(const uint8_t **frame, uint32_t *len);
++int
++pandora_usbnet_tx_peek(const uint8_t **frame, uint32_t *len)
++{
++	uint32_t tail = usbnet_tx.tail;
++	if (!__atomic_load_n(&usbnet_ready, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&usbnet_tx.head, __ATOMIC_ACQUIRE) == tail) {
++		return 0;
++	}
++	*frame = usbnet_tx.data[tail % USBNET_SLOTS];
++	*len = usbnet_tx.len[tail % USBNET_SLOTS];
++	return 1;
++}
++
++void pandora_usbnet_tx_pop(void);
++void
++pandora_usbnet_tx_pop(void)
++{
++	__atomic_store_n(&usbnet_tx.tail, usbnet_tx.tail + 1, __ATOMIC_RELEASE);
++}
++
++void pandora_usbnet_link(int up);
++void
++pandora_usbnet_link(int up)
++{
++	__atomic_store_n(&usbnet_link_req, up ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
++/* ---- network side ---- */
++
++static errno_t
++usbnet_output(ifnet_t interface, mbuf_t m)
++{
++	uint32_t n = (uint32_t)mbuf_pkthdr_len(m), head, tail;
++	int err = 0;
++	if (n < 14 || n > USBNET_FRAME) {
++		err = EMSGSIZE;
++	} else if (!usbnet_link_now) {
++		err = ENETDOWN;
++	}
++	if (!err) {
++		bpf_tap_out(interface, DLT_EN10MB, m, NULL, 0);
++		lck_spin_lock(&usbnet_tx_lock);
++		head = usbnet_tx.head;
++		tail = __atomic_load_n(&usbnet_tx.tail, __ATOMIC_ACQUIRE);
++		if (head - tail >= USBNET_SLOTS) {
++			err = ENOBUFS;
++		} else if (mbuf_copydata(m, 0, n, usbnet_tx.data[head % USBNET_SLOTS])) {
++			err = EIO;
++		} else {
++			usbnet_tx.len[head % USBNET_SLOTS] = (uint16_t)n;
++			__atomic_store_n(&usbnet_tx.head, head + 1, __ATOMIC_RELEASE);
++		}
++		lck_spin_unlock(&usbnet_tx_lock);
++	}
++	if (err) {
++		usbnet_tx_drops++;
++	} else {
++		usbnet_tx_frames++;
++	}
++	ifnet_stat_increment_out(interface, err ? 0 : 1, err ? 0 : n, err ? 1 : 0);
++	mbuf_freem(m);
++	return err;
++}
++
++static errno_t
++usbnet_ioctl(ifnet_t p, u_long cmd, void *data)
++{
++	struct ifreq *r = data;
++	switch (cmd) {
++	case SIOCSIFADDR: return ifnet_set_flags(p, IFF_UP, IFF_UP);
++	case SIOCSIFFLAGS: return 0;    /* the USB host owns the link */
++	case SIOCADDMULTI: case SIOCDELMULTI: return 0;
++	case SIOCSIFMTU:
++		return r->ifr_mtu >= 576 && r->ifr_mtu <= 1500 ? ifnet_set_mtu(p, r->ifr_mtu) : EINVAL;
++	case SIOCGIFDEVMTU:
++		r->ifr_devmtu.ifdm_current = ifnet_mtu(p);
++		r->ifr_devmtu.ifdm_min = 576; r->ifr_devmtu.ifdm_max = 1500;
++		return 0;
++	case SIOCGIFMEDIA32: case SIOCGIFMEDIA64: {
++		struct ifmediareq *m = data;
++		int medium = IFM_ETHER | IFM_AUTO;
++		user_addr_t list = cmd == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)m)->ifmu_ulist :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)m)->ifmu_ulist);
++		int err = list && m->ifm_count > 0 ? copyout(&medium, list, sizeof(medium)) : 0;
++		m->ifm_current = m->ifm_active = medium;
++		m->ifm_mask = 0; m->ifm_count = 1;
++		m->ifm_status = IFM_AVALID | (usbnet_link_now ? IFM_ACTIVE : 0);
++		return err;
++	}
++	default: return EOPNOTSUPP;
++	}
++}
++
++static void
++usbnet_link_event(unsigned up)
++{
++	_Alignas(struct kern_event_msg) unsigned char message[KEV_MSG_HEADER_SIZE + sizeof(struct net_event_data)] = {0};
++	struct kern_event_msg *header = (void *)message;
++	struct net_event_data *ev = (void *)(message + KEV_MSG_HEADER_SIZE);
++	header->total_size = sizeof(message); header->vendor_code = KEV_VENDOR_APPLE;
++	header->kev_class = KEV_NETWORK_CLASS; header->kev_subclass = KEV_DL_SUBCLASS;
++	header->event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
++	ev->if_family = ifnet_family(usbnet_if); ev->if_unit = ifnet_unit(usbnet_if);
++	strlcpy(ev->if_name, ifnet_name(usbnet_if), sizeof(ev->if_name));
++	(void)ifnet_event(usbnet_if, header);
++}
++
++static int
++usbnet_attach(void)
++{
++	struct ifnet_init_eparams init = {0};
++	ifnet_t p;
++	int err;
++	init.ver = IFNET_INIT_CURRENT_VERSION; init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	init.name = "en"; init.unit = 2; init.family = IFNET_FAMILY_ETHERNET;
++	init.subfamily = IFNET_SUBFAMILY_USB; init.type = IFT_ETHER;
++	init.uniqueid = usbnet_mac; init.uniqueid_len = 6; init.output = usbnet_output;
++	init.demux = ether_demux; init.add_proto = ether_add_proto; init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi; init.framer_extended = ether_frameout_extended;
++	init.ioctl = usbnet_ioctl; init.broadcast_addr = etherbroadcastaddr; init.broadcast_len = 6;
++	err = ifnet_allocate_extended(&init, &p);
++	if (err) {
++		return err;
++	}
++	ifnet_set_addrlen(p, 6); ifnet_set_hdrlen(p, 14); ifnet_set_mtu(p, 1500);
++	ifnet_set_baudrate(p, 480000000);  /* USB 2.0 high speed signalling rate, not measured throughput */
++	ifnet_set_capabilities_enabled(p, 0, -1); ifnet_set_offload(p, 0);
++	ifnet_set_flags(p, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
++	err = ifnet_attach(p, NULL);
++	if (err) {
++		ifnet_release(p);
++		return err;
++	}
++	usbnet_if = p;                     /* kept until reboot */
++	err = ifnet_set_lladdr(p, usbnet_mac, 6);
++	if (err) {
++		return err;
++	}
++	bpfattach(p, DLT_EN10MB, 14);      /* IPConfiguration's DHCP client uses BPF */
++	ifnet_set_flags(p, IFF_UP, IFF_UP | IFF_RUNNING);
++	return pandora_usbnet_publish("en2", usbnet_mac);
++}
++
++static void
++usbnet_input_one(const uint8_t *frame, uint32_t len)
++{
++	mbuf_t m;
++	void *header;
++	struct ifnet_stat_increment_param stats = {0};
++	if (mbuf_getpacket(MBUF_WAITOK, &m)) {
++		usbnet_rx_drops++;
++		return;
++	}
++	if (mbuf_copyback(m, 0, len, frame, MBUF_WAITOK)) {
++		mbuf_freem(m);
++		usbnet_rx_drops++;
++		return;
++	}
++	mbuf_pkthdr_setrcvif(m, usbnet_if);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	header = mbuf_data(m);
++	mbuf_adj(m, 14);
++	bpf_tap_in(usbnet_if, DLT_EN10MB, m, header, 14);
++	stats.packets_in = 1; stats.bytes_in = len;
++	usbnet_rx_frames++;
++	(void)ifnet_input(usbnet_if, m, &stats);   /* the stack owns m from here, including on error */
++}
++
++static void
++usbnet_sleep_us(uint32_t us)
++{
++	assert_wait_timeout((event_t)&usbnet_rx, THREAD_UNINT, us, NSEC_PER_USEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint8_t usbnet_frame[USBNET_FRAME];   /* thread-owned copy, so a slot is freed before the stack runs */
++
++static void
++usbnet_thread(void *arg __unused, wait_result_t w __unused)
++{
++	uint64_t last_report = 0, now, report_every;
++	uint32_t reported_rx = 0, reported_tx = 0;
++	clock_interval_to_absolutetime_interval(30, NSEC_PER_SEC, &report_every);
++	int err;
++	/* ifnet_allocate needs DLIL, which bsd_init brings up before it mounts root. */
++	while (rootvnode == NULL) {
++		usbnet_sleep_us(100000);
++	}
++	usbnet_sleep_us(1000000);
++	err = usbnet_attach();
++	printf("PANDORA USB NET: en2 on the USB NCM function %s (%d), MAC 02:50:41:ce:44:02; host side 02:50:41:ce:44:01\n",
++	    err ? "failed" : "attached", err);
++	if (usbnet_if == NULL) {
++		return;
++	}
++	__atomic_store_n(&usbnet_ready, 1u, __ATOMIC_RELEASE);
++	for (;;) {
++		unsigned want = __atomic_load_n(&usbnet_link_req, __ATOMIC_ACQUIRE);
++		if (want != usbnet_link_now) {
++			usbnet_link_now = want;
++			ifnet_set_flags(usbnet_if, want ? IFF_RUNNING : 0, IFF_RUNNING);
++			usbnet_link_event(want);
++			printf("PANDORA USB NET: en2 link %s\n", want ? "up (host selected the NCM data interface)" : "down");
++		}
++		if (usbnet_link_now) {
++			qcom_usb_debug_poll();     /* sends queued NTBs and collects received ones */
++		}
++		for (;;) {
++			uint32_t tail = usbnet_rx.tail, len, i;
++			if (__atomic_load_n(&usbnet_rx.head, __ATOMIC_ACQUIRE) == tail) {
++				break;
++			}
++			len = usbnet_rx.len[tail % USBNET_SLOTS];
++			for (i = 0; i < len; i++) {
++				usbnet_frame[i] = usbnet_rx.data[tail % USBNET_SLOTS][i];
++			}
++			__atomic_store_n(&usbnet_rx.tail, tail + 1, __ATOMIC_RELEASE);
++			usbnet_input_one(usbnet_frame, len);
++		}
++		now = mach_absolute_time();
++		if (now - last_report > report_every &&
++		    (usbnet_rx_frames != reported_rx || usbnet_tx_frames != reported_tx)) {
++			last_report = now; reported_rx = usbnet_rx_frames; reported_tx = usbnet_tx_frames;
++			printf("PANDORA USB NET: en2 in %u frames (%u dropped), out %u frames (%u dropped)\n",
++			    usbnet_rx_frames, usbnet_rx_drops, usbnet_tx_frames, usbnet_tx_drops);
++		}
++		usbnet_sleep_us(usbnet_link_now ? 1000 : 100000);
++	}
++}
++
++void pandora_usbnet_start(void);
++void
++pandora_usbnet_start(void)
++{
++	int on = 0, ncm = 0;
++	thread_t t;
++	PE_parse_boot_argn("pandora_usb_net", &on, sizeof(on));
++	PE_parse_boot_argn("pandora_usb_ncm", &ncm, sizeof(ncm));
++	if (!on) {
++		return;
++	}
++	if (!ncm) {
++		printf("PANDORA USB NET: pandora_usb_net=1 needs pandora_usb_ncm=1; not started\n");
++		return;
++	}
++	if (kernel_thread_start(usbnet_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	} else {
++		printf("PANDORA USB NET: thread not started\n");
++	}
++}
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+index 8a81752..fffa1bf 100644
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -18,6 +18,12 @@
+ #define NCM_DATA_IF 3u
+ #define NCM_NTB_MAX 4096u
+ int dwc3_ncm_requested;
++/* U2 (bsd/dev/pandora_usbnet.c, pandora_usb_net=1): the en2 interface's rings. Called here in poll context;
++ * they neither block nor allocate, and do nothing until en2 is attached. */
++extern void pandora_usbnet_rx(const uint8_t *frame, uint32_t len);
++extern int pandora_usbnet_tx_peek(const uint8_t **frame, uint32_t *len);
++extern void pandora_usbnet_tx_pop(void);
++extern void pandora_usbnet_link(int up);
+ #define EVENT_BYTES 4096u
+ #define TRB_OFFSET 4096u
+ #define BUFFER_OFFSET 8192u
+@@ -350,6 +356,7 @@ static int set_configuration(struct dwc3 *d, unsigned value)
+     d->dtr = 0;
+     d->ncm_alt = 0;
+     d->ncm_notify = 0;
++    pandora_usbnet_link(0);
+     wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
+                                        (1u << EP_IN) |
+                                        (d->ncm ? (1u << NCM_NOTIFY) : 0u)) : 0u));
+@@ -364,6 +371,7 @@ static int ncm_set_alt(struct dwc3 *d, unsigned alt)
+         if (end_transfer(d, NCM_OUT) || end_transfer(d, NCM_IN)) return -4;
+     }
+     d->ncm_alt = (uint8_t)alt;
++    pandora_usbnet_link(alt != 0);
+     if (alt) {
+         en |= (1u << NCM_OUT) | (1u << NCM_IN);
+         d->ncm_notify = 1;      /* 1: speed change next, 2: connection next, 0: done */
+@@ -375,7 +383,7 @@ static int ncm_set_alt(struct dwc3 *d, unsigned alt)
+     return 0;
+ }
+ /* U1: one NTB from the host (NCM 1.0 3.2, 16-bit): NTH16 "NCMH", its NDP16 "NCM0" chain, each datagram
+- * counted and its EtherType kept. Nothing goes to an interface yet (U2). */
++ * counted and its EtherType kept. U2: each datagram is also handed to en2. */
+ static void ncm_receive(struct dwc3 *d, const uint8_t *p, uint32_t n)
+ {
+     uint32_t ndp, guard = 0;
+@@ -400,10 +408,43 @@ static void ncm_receive(struct dwc3 *d, const uint8_t *p, uint32_t n)
+             d->ncm_stats.datagrams_in++;
+             d->ncm_stats.bytes_in += dl;
+             d->ncm_stats.last_ethertype = (uint16_t)((p[off + 12] << 8) | p[off + 13]);
++            pandora_usbnet_rx(p + off, dl);     /* U2: to en2 (dropped there while en2 is not attached) */
+         }
+         ndp = le16(p + ndp + 6);
+     }
+ }
++/* U2: frames queued by en2 go to the host in one NTB16 (NCM 1.0 3.2): NTH16 at 0, one NDP16 at 12 with room for
++ * NCM_TX_DATAGRAMS entries and the terminator, datagrams after it on 4-byte boundaries (GET_NTB_PARAMETERS:
++ * wNdpInDivisor 4, remainder 0, alignment 4), at most the host's NTB input size. A block that is a whole
++ * number of max packets gets one pad byte so the transfer ends in a short packet. */
++#define NCM_TX_DATAGRAMS 8u
++static uint16_t ncm_tx_sequence;
++static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
++static void ncm_send(struct dwc3 *d)
++{
++    uint8_t *b = buffer(d, NCM_IN);
++    const uint8_t *frame;
++    uint32_t len, n = 0, at = 12u + 8u + 4u * (NCM_TX_DATAGRAMS + 1u);
++    uint32_t cap = d->ncm_in_size ? d->ncm_in_size : NCM_NTB_MAX;
++    if (cap > EP_BUFFER_BYTES) cap = EP_BUFFER_BYTES;
++    while (n < NCM_TX_DATAGRAMS && pandora_usbnet_tx_peek(&frame, &len)) {
++        at = (at + 3u) & ~3u;
++        if (at + len + 1u > cap) break;
++        copy(b + at, frame, len);
++        put16(b + 12u + 8u + 4u * n, at);
++        put16(b + 12u + 8u + 4u * n + 2u, len);
++        at += len; n++;
++        pandora_usbnet_tx_pop();
++    }
++    if (!n) return;
++    put16(b + 12u + 8u + 4u * n, 0); put16(b + 12u + 8u + 4u * n + 2u, 0);
++    if (d->packet_size && at % d->packet_size == 0) b[at++] = 0;
++    b[0] = 'N'; b[1] = 'C'; b[2] = 'M'; b[3] = 'H';
++    put16(b + 4, 12); put16(b + 6, ncm_tx_sequence++); put16(b + 8, at); put16(b + 10, 12);
++    b[12] = 'N'; b[13] = 'C'; b[14] = 'M'; b[15] = '0';
++    put16(b + 16, 8u + 4u * (n + 1u)); put16(b + 18, 0);
++    if (transfer(d, NCM_IN, DWC3_TRBCTL_NORMAL, at)) d->ncm_stats.bad_in++;
++}
+ static int ncm_pump(struct dwc3 *d)
+ {
+     uint8_t *b;
+@@ -431,6 +472,7 @@ static int ncm_pump(struct dwc3 *d)
+     }
+     if (d->ncm_alt && !d->active[NCM_OUT] &&
+         transfer(d, NCM_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) { if (++d->ncm_stats.notify_kicks >= 64) { d->ncm_notify = 0; d->ncm_alt = 0; } return 0; }
++    if (d->ncm_alt && !d->active[NCM_IN]) ncm_send(d);
+     return 0;
+ }
+ static int setup_request(struct dwc3 *d)
+diff --git a/iokit/Kernel/arm/PandoraUsbNet.cpp b/iokit/Kernel/arm/PandoraUsbNet.cpp
+new file mode 100644
+index 0000000..d86841d
+--- /dev/null
++++ b/iokit/Kernel/arm/PandoraUsbNet.cpp
+@@ -0,0 +1,82 @@
++/*
++ * Pandora U2: the registry side of en2 (bsd/dev/pandora_usbnet.c), so configd's InterfaceNamer and
++ * SCNetworkInterface see an Ethernet interface whose BSD name is already assigned. Same contract as the
++ * Wi-Fi interface (PeachWLAN.cpp), with the Ethernet classes instead of the 802.11 ones. Registry only:
++ * the data path is the BSD interface.
++ */
++#include <pexpert/arm64/board_config.h>
++#include <sys/errno.h>
++#if defined(PANDORA)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSData.h>
++
++/* Defined once in PeachWLAN.cpp; declared identically here. */
++class IONetworkController : public IOService {
++	OSDeclareDefaultStructors(IONetworkController);
++};
++class IONetworkInterface : public IOService {
++	OSDeclareDefaultStructors(IONetworkInterface);
++};
++class IOEthernetController : public IONetworkController {
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++class IOEthernetInterface : public IONetworkInterface {
++	OSDeclareDefaultStructors(IOEthernetInterface);
++};
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++OSDefineMetaClassAndStructors(IOEthernetInterface, IONetworkInterface);
++
++extern "C" int pandora_usbnet_publish(const char *, const unsigned char *);
++extern "C" int
++pandora_usbnet_publish(const char *name, const unsigned char *mac)
++{
++	IOService *provider = IOService::getPlatform();
++	IOEthernetController *controller = new IOEthernetController;
++	IOEthernetInterface *interface = new IOEthernetInterface;
++	OSData *address = OSData::withBytes(mac, 6);
++	int error = EIO;
++	if (!provider || !controller || !interface || !address || !controller->init() || !interface->init()) {
++		OSSafeReleaseNULL(controller); OSSafeReleaseNULL(interface); OSSafeReleaseNULL(address);
++		return ENOMEM;
++	}
++	controller->setName("PandoraUsbNcm");
++	controller->setProperty("IOMACAddress", address);
++	controller->setProperty("IOBuiltin", false);
++	address->release();
++	interface->setName("PandoraUsbNcmInterface");
++	interface->setProperty("IOInterfaceName", name);
++	interface->setProperty("BSD Name", name);
++	interface->setProperty("IOInterfaceNamePrefix", "en");
++	interface->setProperty("IOInterfaceType", 6ULL, 32);
++	interface->setProperty("IOInterfaceUnit", 2ULL, 32);
++	interface->setProperty("IOBuiltin", false);
++	interface->setProperty("IOPrimaryInterface", false);
++	if (controller->attach(provider)) {
++		if (controller->start(provider)) {
++			if (interface->attach(controller)) {
++				if (interface->start(controller)) {
++					controller->registerService();
++					interface->registerService();
++					IOLog("PANDORA USB NET: %s published as IOEthernetInterface\n", name);
++					error = 0;
++				} else {
++					interface->detach(controller);
++				}
++			}
++			if (error) {
++				controller->stop(provider);
++			}
++		}
++		if (error) {
++			controller->detach(provider);
++		}
++	}
++	interface->release();
++	controller->release();
++	return error;
++}
++#else
++extern "C" int pandora_usbnet_publish(const char *, const unsigned char *) { return EOPNOTSUPP; }
++#endif
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 8890128..f5f6ab9 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -90,6 +90,7 @@ extern bool sweet_gic_create(IOService *platform, IORegistryEntry *node);   /* S
+ 
+ #if defined(PANDORA)
+ extern "C" void pandora_network_stack_start(void);
++extern "C" void pandora_usbnet_start(void);
+ #endif
+ 
+ void
+@@ -121,6 +122,8 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+ 			pandora_network_stack_start();
+ 		}
+ 	}
++	/* k60: en2 on the USB NCM function (pandora_usb_net=1); its thread waits for the BSD network stack. */
++	pandora_usbnet_start();
+ #else
+ 	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
+ 	if (cpus != NULL) {
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 3470287..84950fe 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,7 @@ iokit/Kernel/arm/PandoraIPAppender.cpp                           optional iokitc
+ iokit/Kernel/arm/PandoraBaseband.cpp                             optional iokitcpp
+ iokit/Kernel/arm/PandoraBusy.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/PeachWLAN.cpp                                   optional iokitcpp
++iokit/Kernel/arm/PandoraUsbNet.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/PandoraNetworkStack.cpp                          optional iokitcpp
