@@ -1,0 +1,35 @@
+diff --git a/iokit/Kernel/arm/PandoraAudio.cpp b/iokit/Kernel/arm/PandoraAudio.cpp
+--- a/iokit/Kernel/arm/PandoraAudio.cpp
++++ b/iokit/Kernel/arm/PandoraAudio.cpp
+@@ -750,6 +750,31 @@
+ 	}
+ 	d->rp_ += frames;
+ 	/*
++	 * k41: a fixed cut on the speaker, pandora_spk_cut_db (default 12, 0..40). iOS lowers its samples with the volume
++	 * (k39 log: about 20-25 dB from the top step to 5 %), but this phone's two speakers on CS35L43 amps at Android's
++	 * gains are much louder than an iPhone X's, so the user hears 5 % as too loud (and the top step a little
++	 * distorted). Every step is cut by the same amount; the top step is that much quieter too. Applied before the
++	 * level lines below, so they show what the DSP gets.
++	 */
++	static const uint32_t pa_cut_q16[41] = {
++		65536, 58409, 52057, 46396, 41350, 36854, 32846, 29274, 26090, 23253, 20724, 18471, 16462, 14672,
++		13076, 11654, 10387, 9257, 8250, 7353, 6554, 5841, 5206, 4640, 4135, 3685, 3285, 2927, 2609, 2325,
++		2072, 1847, 1646, 1467, 1308, 1165, 1039, 926, 825, 735, 655,
++	};
++	static int pa_cut_db = -1;
++	if (pa_cut_db < 0) {
++		int cut = 12;
++		(void)PE_parse_boot_argn("pandora_spk_cut_db", &cut, sizeof(cut));
++		pa_cut_db = cut < 0 ? 0 : cut > 40 ? 40 : cut;
++		IOLog("PANDORA AUDIO: speaker cut %d dB (gain %u/65536)\n", pa_cut_db, pa_cut_q16[pa_cut_db]);
++	}
++	if (d->speaker() && pa_cut_db > 0) {
++		const int64_t g = pa_cut_q16[pa_cut_db];
++		for (uint32_t s = 0; s < frames * PA_CHANNELS; s++) {
++			dst[s] = (int32_t)(((int64_t)dst[s] * g) >> 16);
++		}
++	}
++	/*
+ 	 * 0305: the user hears the speaker's sound start low and reach its level after a few seconds (aud31, aud33), and
+ 	 * iOS's samples in the ring rise by about 9 dB over 4 s where the file's peaks rise by 1.4 dB. Per channel, every
+ 	 * 100 ms for 6 s after each start: the peak and the RMS (16-bit scale) of what the DSP gets, to compare with the
