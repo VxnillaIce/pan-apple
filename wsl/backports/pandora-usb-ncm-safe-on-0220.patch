@@ -1,0 +1,58 @@
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -393,19 +393,19 @@
+             uint32_t bps = d->full_speed ? 12000000u : 480000000u, i;
+             b[1] = 0x2a; b[6] = 8;
+             for (i = 0; i < 4; i++) { b[8 + i] = (uint8_t)(bps >> (8 * i)); b[12 + i] = (uint8_t)(bps >> (8 * i)); }
+-            if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 16)) return -4;
++            if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 16)) { if (++d->ncm_stats.notify_kicks >= 64) { d->ncm_notify = 0; d->ncm_alt = 0; } return 0; }
+             d->ncm_stats.notify_starts++;
+             d->ncm_notify = 2;
+         } else {
+             /* NETWORK_CONNECTION: connected */
+             b[1] = 0x00; b[2] = 1;
+-            if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 8)) return -4;
++            if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 8)) { if (++d->ncm_stats.notify_kicks >= 64) { d->ncm_notify = 0; d->ncm_alt = 0; } return 0; }
+             d->ncm_stats.notify_starts++;
+             d->ncm_notify = 0;
+         }
+     }
+     if (d->ncm_alt && !d->active[NCM_OUT] &&
+-        transfer(d, NCM_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
++        transfer(d, NCM_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) { if (++d->ncm_stats.notify_kicks >= 64) { d->ncm_notify = 0; d->ncm_alt = 0; } return 0; }
+     return 0;
+ }
+ static int setup_request(struct dwc3 *d)
+@@ -637,18 +637,8 @@
+                                type == DWC3_DEPEVT_XFERNOTREADY ? 2 : 3]++;
+     if (d->ncm && ep == NCM_NOTIFY && type == DWC3_DEPEVT_XFERNOTREADY) {
+         d->ncm_stats.notify_nr_status = status;
+-        if (d->active[NCM_NOTIFY]) {
+-            /* The host polled while our TRB was posted but not taken: end it and post it again (bounded). */
+-            d->ncm_stats.notify_nr_active++;
+-            if (d->ncm_stats.notify_kicks < 64) {
+-                uint32_t len = trb(d, NCM_NOTIFY)->size & DWC3_TRB_SIZE_MASK;
+-                d->ncm_stats.notify_kicks++;
+-                if (end_transfer(d, NCM_NOTIFY)) return 0;
+-                d->active[NCM_NOTIFY] = 0;
+-                if (len == 0 || len > 16) len = 16;
+-                (void)transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, len);
+-            }
+-        }
++        /* k46: record only. k45 ended and reposted here and the controller stopped (serial silent). */
++        if (d->active[NCM_NOTIFY]) d->ncm_stats.notify_nr_active++;
+         return 0;
+     }
+     if (ep >= EP_COUNT || ep == 2 || ep == 6 || (!d->ncm && ep >= NCM_NOTIFY)) {
+diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+--- a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
++++ b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+@@ -1572,6 +1572,6 @@
+            st.notify_starts, st.notify_ev[0], st.notify_ev[1], st.notify_ev[2], st.notify_ev[3],
+            st.notify_trb_ctrl, st.notify_trb_size, st.notify_trb_ctrl & 1u, st.dalepena,
+            st.txfifo[0], st.txfifo[1], st.txfifo[2], st.txfifo[3], st.txfifo[4]);
+-    printf("PANDORA USB NCM: notify kicks %u, not-ready while posted %u, last not-ready status %x\n",
++    printf("PANDORA USB NCM: NCM start failures %u, not-ready while posted %u, last not-ready status %x\n",
+            st.notify_kicks, st.notify_nr_active, st.notify_nr_status);
+ }
