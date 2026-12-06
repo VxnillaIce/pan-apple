@@ -1,11 +1,12 @@
 # WCN7860 Wi-Fi driver (UniXNU Order 6), source from u0er/unixnu-wcn7860-wifidriver 0452 (Xiaomi 17 Ultra; GPL-2.0/MIT/APSL per file),
 # built from source only. Pandora: board check xiaomi,pandora; opt-in pandora_wifi=1 plus required pandora_wifi_bdf=<board file>
 # (Android loads peach/bd_q200.elf); MAC from /chosen mac-address-wifi0; our IONetworkStack; ADSP SMMU claim takes the apps-SMMU lock.
+# Context generated against the k56 CI build tree (bsd/conf/files, iokit/conf/files.arm64, pandora_adsp.c after 0261).
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 69db982..419bf60 100644
+index 7e607b8..c833a43 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -1,6 +1,21 @@
+@@ -116,6 +116,21 @@ bsd/dev/qcom/QcomSmp2p.c		standard
  bsd/dev/qcom/QcomGlink.c		standard
  bsd/dev/qcom/ShengGpr.c			standard
  bsd/dev/qcom/FatVolume.c		standard
@@ -8194,10 +8195,10 @@ index 0000000..55c9bf6
 +extern "C" int peach_wlan_publish(const char *, const unsigned char *) { return EOPNOTSUPP; }
 +#endif
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
-index fd32ce3..7bd6e12 100644
+index e3cfb32..3470287 100644
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -2,6 +2,7 @@ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitc
+@@ -15,6 +15,7 @@ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitc
  iokit/Kernel/arm/PandoraIPAppender.cpp                           optional iokitcpp
  iokit/Kernel/arm/PandoraBaseband.cpp                             optional iokitcpp
  iokit/Kernel/arm/PandoraBusy.cpp                                 optional iokitcpp
