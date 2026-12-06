@@ -1,0 +1,15 @@
+# k58: pandora_firmware_pread size query (len 0, NULL buffer) answered without fat_read (k57w Wi-Fi stopped at stage Peach firmware: 5).
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+index e03805c..4a9557e 100644
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -705,6 +705,9 @@ pandora_firmware_pread(const char *name, uint64_t off, void *dst, size_t len, ui
+ 	if (!err) err = fw_open(name, true, &f);
+ 	if (err) return err;
+ 	if (size) *size = f.size;
++	/* k58: len=0 is a size query (dst may be NULL). FatVolume.c fat_read() rejects a NULL buffer before it
++	 * looks at the length, so k57w's first Wi-Fi query ("peach/amss20.bin", 0, NULL, 0) failed with EIO. */
++	if (!len) return off <= f.size ? 0 : EINVAL;
+ 	return fw_pread(&f, off, dst, len);
+ }
+ 
