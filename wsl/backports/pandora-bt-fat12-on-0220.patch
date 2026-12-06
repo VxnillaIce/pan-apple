@@ -1,0 +1,100 @@
+# k64: FAT12 in the FAT reader (bluetooth_<slot> is an 8 MiB FAT12 volume: k63b19 'FAT mount -> -2'), boot-sector dump on a failed Bluetooth mount.
+diff --git a/bsd/dev/pandora_bt.c b/bsd/dev/pandora_bt.c
+index 914ccdf..7a23ba9 100644
+--- a/bsd/dev/pandora_bt.c
++++ b/bsd/dev/pandora_bt.c
+@@ -195,8 +195,19 @@ bt_fw_load(void)
+ 	printf("PANDORA BT: %s: LUN %u blocks %#llx+%#llx, FAT mount -> %d\n", part, bt_part.lun,
+ 	    (unsigned long long)bt_part.first, (unsigned long long)bt_part.blocks, err);
+ 	if (err) {
++		/* k64: the boot sector's fields, for a volume this reader does not take. */
++		uint8_t b[64];
++		if (bt_part.blocks && !bt_part_read(NULL, 0, b, sizeof(b))) {
++			printf("PANDORA BT: %s boot sector: jump %02x oem %.8s bps %u spc %u reserved %u fats %u root %u total16 %u "
++			    "media %02x fat16 %u total32 %u fat32size %u\n", part, b[0], (const char *)b + 3, b[11] | b[12] << 8, b[13],
++			    b[14] | b[15] << 8, b[16], b[17] | b[18] << 8, b[19] | b[20] << 8, b[21], b[22] | b[23] << 8,
++			    (unsigned)(b[32] | b[33] << 8 | b[34] << 16 | (uint32_t)b[35] << 24),
++			    (unsigned)(b[36] | b[37] << 8 | b[38] << 16 | (uint32_t)b[39] << 24));
++		}
+ 		return EIO;
+ 	}
++	printf("PANDORA BT: %s is FAT%s, %u clusters of %u bytes\n", part, bt_fat.fat32 ? "32" : bt_fat.fat12 ? "12" : "16",
++	    bt_fat.clusters, bt_fat.cluster_bytes);
+ 	if ((err = bt_fw_file("gngperifw20.mbn", 34408, false, &pandora_peri_fw_mbn, &pandora_peri_fw_mbn_len)) ||
+ 	    (err = bt_fw_file("gngperinv20.bin", 741, false, &pandora_peri_nvm_bin, &pandora_peri_nvm_bin_len)) ||
+ 	    (err = bt_fw_file("gngbtfw20.mbn", 333868, false, &pandora_peri_tmel_mbn, &pandora_peri_tmel_mbn_len)) ||
+diff --git a/bsd/dev/qcom/FatVolume.c b/bsd/dev/qcom/FatVolume.c
+index 2afa75f..cd3f504 100644
+--- a/bsd/dev/qcom/FatVolume.c
++++ b/bsd/dev/qcom/FatVolume.c
+@@ -30,11 +30,13 @@ int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context)
+     const uint64_t data_sector = reserved + (uint64_t)fats * fat_sectors + root_sectors;
+     if (total <= data_sector || (uint64_t)total * bps > size) return FatNotFat;
+     const uint64_t clusters = (total - data_sector) / spc;
+-    if (clusters < 4085) return FatNotFat;  /* FAT12 */
++    v->fat12 = clusters < 4085;   /* k64: FAT12, 12-bit entries (bluetooth_<slot>) */
+     v->fat32 = clusters >= 65525;
++    if (clusters == 0) return FatNotFat;
+     if (v->fat32 ? root != 0 : root == 0) return FatNotFat;
+     /* the table must hold an entry for every cluster */
+-    if ((uint64_t)fat_sectors * bps / (v->fat32 ? 4 : 2) < clusters + 2 || clusters > 0x0ffffff0) return FatNotFat;
++    const uint64_t entries = v->fat12 ? (uint64_t)fat_sectors * bps * 2 / 3 : (uint64_t)fat_sectors * bps / (v->fat32 ? 4 : 2);
++    if (entries < clusters + 2 || clusters > 0x0ffffff0) return FatNotFat;
+     v->sector_bytes = bps;
+     v->cluster_bytes = bps * spc;
+     v->clusters = (uint32_t)clusters;
+@@ -50,9 +52,9 @@ static int valid(const FatVolume *v, uint32_t cluster) {return cluster >= 2 && c
+ static uint64_t cluster_offset(const FatVolume *v, uint32_t cluster) {return v->data_offset + (uint64_t)(cluster - 2) * v->cluster_bytes;}
+ 
+ /* The table entry of cluster (valid), through the one-sector cache. */
+-static int next_cluster(FatVolume *v, uint32_t cluster, uint32_t *next)
++/* One byte of the table at byte offset at from the partition start, through the one-sector cache. */
++static int table_byte(FatVolume *v, uint64_t at, uint8_t *out)
+ {
+-    const uint64_t at = v->fat_offset + (uint64_t)cluster * (v->fat32 ? 4 : 2);
+     const uint64_t sector = at / v->sector_bytes;
+     if (sector != v->cached_sector) {
+         v->cached_sector = UINT64_MAX;
+@@ -60,7 +62,29 @@ static int next_cluster(FatVolume *v, uint32_t cluster, uint32_t *next)
+         if (rc) return rc;
+         v->cached_sector = sector;
+     }
+-    const uint8_t *e = v->sector + at % v->sector_bytes;
++    *out = v->sector[at % v->sector_bytes];
++    return FatOk;
++}
++
++static int next_cluster(FatVolume *v, uint32_t cluster, uint32_t *next)
++{
++    if (v->fat12) {
++        /* k64: 12 bits at cluster * 1.5; the two bytes may lie in two sectors. End of chain 0xff8.. is no valid cluster. */
++        const uint64_t at = v->fat_offset + (uint64_t)cluster + cluster / 2;
++        uint8_t lo, hi;
++        int rc = table_byte(v, at, &lo);
++        if (!rc) rc = table_byte(v, at + 1, &hi);
++        if (rc) return rc;
++        const uint32_t pair = (uint32_t)lo | (uint32_t)hi << 8;
++        *next = cluster & 1 ? pair >> 4 : pair & 0xfff;
++        return FatOk;
++    }
++    const uint64_t at = v->fat_offset + (uint64_t)cluster * (v->fat32 ? 4 : 2);
++    uint8_t e[4] = {0};
++    for (unsigned i = 0; i < (v->fat32 ? 4u : 2u); ++i) {
++        const int rc = table_byte(v, at + i, &e[i]);
++        if (rc) return rc;
++    }
+     *next = v->fat32 ? le32(e) & 0x0fffffff : le16(e);
+     return FatOk;
+ }
+diff --git a/bsd/dev/qcom/FatVolume.h b/bsd/dev/qcom/FatVolume.h
+index 4308316..7b0cb05 100644
+--- a/bsd/dev/qcom/FatVolume.h
++++ b/bsd/dev/qcom/FatVolume.h
+@@ -30,6 +30,7 @@ typedef struct {
+     void *context;
+     uint64_t size;                                    /* partition bytes */
+     uint8_t fat32;
++    uint8_t fat12;                                    /* k64: small volumes (bluetooth_<slot>, 8 MiB) */
+     uint32_t sector_bytes, cluster_bytes, clusters;   /* clusters: data clusters, numbered 2 .. clusters + 1 */
+     uint64_t fat_offset, root_offset, data_offset;    /* bytes from the partition start; root_offset is FAT16 only */
+     uint32_t root_entries, root_cluster;              /* root_entries: FAT16 fixed root; root_cluster: FAT32 */
