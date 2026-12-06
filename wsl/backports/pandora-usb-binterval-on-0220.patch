@@ -1,0 +1,17 @@
+# k59: DWC3 DEPCFG bInterval_m1 = bInterval - 1 = 8 for the 0x83 NCM notification endpoint (was 9).
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+index 8b779a2..8a81752 100644
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -271,7 +271,10 @@ static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
+      * port's working NCM uses only TxFIFOs 1 and 2. */
+     if (ep == NCM_NOTIFY) p0 |= DWC3_DEPCFG_FIFO_NUMBER(1u);
+     else if (ep & 1u) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep >> 1);
+-    if (type == DWC3_DEPCMD_TYPE_INTR) p1 |= DWC3_DEPCFG_BINTERVAL_M1(9);
++    /* k59: the field is bInterval - 1 (Linux dwc3: desc->bInterval - 1). The descriptors say bInterval 9
++     * (2^8 microframes); k42-k58 programmed 9, i.e. every 512 microframes, so the host's 256-microframe polls
++     * hit a not-serviced interval: XferNotReady with the transfer active and the 0x83 TRB never fetched. */
++    if (type == DWC3_DEPCMD_TYPE_INTR) p1 |= DWC3_DEPCFG_BINTERVAL_M1(8);
+     if (modify) p0 |= CONFIG_ACTION_MODIFY;
+     if (ep_command(d, ep, DWC3_DEPCMD_SETEPCONFIG, p0, p1, 0)) return -4;
+     if (!modify && ep_command(d, ep, DWC3_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) return -4;
