@@ -1,0 +1,28 @@
+# k62: en2 registry entry IOBuiltin + HiddenConfiguration, so configd treats it as an Apple pre-configured interface (DHCP + IPv6 automatic service).
+diff --git a/iokit/Kernel/arm/PandoraUsbNet.cpp b/iokit/Kernel/arm/PandoraUsbNet.cpp
+index d86841d..efe8805 100644
+--- a/iokit/Kernel/arm/PandoraUsbNet.cpp
++++ b/iokit/Kernel/arm/PandoraUsbNet.cpp
+@@ -43,7 +43,7 @@ pandora_usbnet_publish(const char *name, const unsigned char *mac)
+ 	}
+ 	controller->setName("PandoraUsbNcm");
+ 	controller->setProperty("IOMACAddress", address);
+-	controller->setProperty("IOBuiltin", false);
++	controller->setProperty("IOBuiltin", true);
+ 	address->release();
+ 	interface->setName("PandoraUsbNcmInterface");
+ 	interface->setProperty("IOInterfaceName", name);
+@@ -51,7 +51,12 @@ pandora_usbnet_publish(const char *name, const unsigned char *mac)
+ 	interface->setProperty("IOInterfaceNamePrefix", "en");
+ 	interface->setProperty("IOInterfaceType", 6ULL, 32);
+ 	interface->setProperty("IOInterfaceUnit", 2ULL, 32);
+-	interface->setProperty("IOBuiltin", false);
++	/* k62: configd gives an "Apple pre-configured" interface (HiddenConfiguration and built-in, see configd
++	 * _SCNetworkInterfaceIsApplePreconfigured and PreferencesMonitor addPreconfiguredServices) its own service:
++	 * IPv4 DHCP and IPv6 automatic, as for the link a host uses to share its network with the device. k60/k61:
++	 * en2 was known to configd but had no service, so nothing configured it (0 frames out). */
++	interface->setProperty("IOBuiltin", true);
++	interface->setProperty("HiddenConfiguration", true);
+ 	interface->setProperty("IOPrimaryInterface", false);
+ 	if (controller->attach(provider)) {
+ 		if (controller->start(provider)) {
