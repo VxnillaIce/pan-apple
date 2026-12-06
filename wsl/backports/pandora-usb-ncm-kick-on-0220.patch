@@ -1,0 +1,48 @@
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.h b/bsd/dev/qcomusb/usb/Dwc3.h
+--- a/bsd/dev/qcomusb/usb/Dwc3.h
++++ b/bsd/dev/qcomusb/usb/Dwc3.h
+@@ -93,6 +93,8 @@
+     /* k44: why the notification endpoint (0x83) never completes */
+     uint32_t notify_starts, notify_ev[4];   /* transfers started; events: complete, in progress, not ready, other */
+     uint32_t notify_trb_ctrl, notify_trb_size, dalepena, txfifo[5];
++    /* k45: the 0x83 transfer sat with HWO set after one XferNotReady; restart it when the host asks */
++    uint32_t notify_kicks, notify_nr_status, notify_nr_active;
+ };
+ /* 1 with a copy of the counters when the function is present, else 0. */
+ int dwc3_ncm_snapshot(const struct dwc3 *dev, struct dwc3_ncm_stats *stats);
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -635,6 +635,22 @@
+     if (d->ncm && ep == NCM_NOTIFY)
+         d->ncm_stats.notify_ev[type == DWC3_DEPEVT_XFERCOMPLETE ? 0 : type == DWC3_DEPEVT_XFERINPROGRESS ? 1 :
+                                type == DWC3_DEPEVT_XFERNOTREADY ? 2 : 3]++;
++    if (d->ncm && ep == NCM_NOTIFY && type == DWC3_DEPEVT_XFERNOTREADY) {
++        d->ncm_stats.notify_nr_status = status;
++        if (d->active[NCM_NOTIFY]) {
++            /* The host polled while our TRB was posted but not taken: end it and post it again (bounded). */
++            d->ncm_stats.notify_nr_active++;
++            if (d->ncm_stats.notify_kicks < 64) {
++                uint32_t len = trb(d, NCM_NOTIFY)->size & DWC3_TRB_SIZE_MASK;
++                d->ncm_stats.notify_kicks++;
++                if (end_transfer(d, NCM_NOTIFY)) return 0;
++                d->active[NCM_NOTIFY] = 0;
++                if (len == 0 || len > 16) len = 16;
++                (void)transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, len);
++            }
++        }
++        return 0;
++    }
+     if (ep >= EP_COUNT || ep == 2 || ep == 6 || (!d->ncm && ep >= NCM_NOTIFY)) {
+         trace(d, DWC3_TRACE_BAD_EVENT, event, 1); return 0;
+     }
+diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+--- a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
++++ b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+@@ -1572,4 +1572,6 @@
+            st.notify_starts, st.notify_ev[0], st.notify_ev[1], st.notify_ev[2], st.notify_ev[3],
+            st.notify_trb_ctrl, st.notify_trb_size, st.notify_trb_ctrl & 1u, st.dalepena,
+            st.txfifo[0], st.txfifo[1], st.txfifo[2], st.txfifo[3], st.txfifo[4]);
++    printf("PANDORA USB NCM: notify kicks %u, not-ready while posted %u, last not-ready status %x\n",
++           st.notify_kicks, st.notify_nr_active, st.notify_nr_status);
+ }
