@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/PandoraBusy.cpp b/iokit/Kernel/arm/PandoraBusy.cpp
 --- a/iokit/Kernel/arm/PandoraBusy.cpp
 +++ b/iokit/Kernel/arm/PandoraBusy.cpp
-@@ -50,6 +50,25 @@
+@@ -50,6 +50,24 @@
  		    (unsigned)state, (state & kIOServiceRegisteredState) ? 1u : 0u, (state & kIOServiceMatchedState) ? 1u : 0u,
  		    provider ? provider->getName() : "-");
  		shown++;
@@ -16,8 +16,7 @@ diff --git a/iokit/Kernel/arm/PandoraBusy.cpp b/iokit/Kernel/arm/PandoraBusy.cpp
 +					continue;
 +				}
 +				const IOOptionBits cs = c->getState();
-+				IOLog("PANDORA IOKIT BUSY:   client %s class %s busy %u state %x (registered %u matched %u inactive %u)
-+",
++				IOLog("PANDORA IOKIT BUSY:   client %s class %s busy %u state %x (registered %u matched %u inactive %u)\n",
 +				    c->getName(), c->getMetaClass()->getClassName(), (unsigned)c->getBusyState(), (unsigned)cs,
 +				    (cs & kIOServiceRegisteredState) ? 1u : 0u, (cs & kIOServiceMatchedState) ? 1u : 0u,
 +				    (cs & kIOServiceInactiveState) ? 1u : 0u);
