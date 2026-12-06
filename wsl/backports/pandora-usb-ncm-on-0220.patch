@@ -421,6 +421,7 @@ diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/Q
  }
 +
 +/* Pandora U1: one line of the NCM function's counters (bsd/dev/pandora_gpu.c calls this every 10 s). */
++extern int printf(const char *format, ...) __printflike(1, 2);   /* only here, outside the console path */
 +void qcom_usb_ncm_log(void);
 +void
 +qcom_usb_ncm_log(void)
@@ -428,8 +429,7 @@ diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/Q
 +    struct dwc3_ncm_stats st;
 +    if (!native.core_initialized || !dwc3_ncm_snapshot(native.core, &st)) return;
 +    printf("PANDORA USB NCM: alt %u, %u requests, %u link-ups, %u notifications, in: %u NTBs %u datagrams %llu bytes "
-+           "%u bad, last EtherType %04x, NTB in size %u
-+", st.alt, st.requests, st.link_ups, st.notifications, st.ntbs_in,
++           "%u bad, last EtherType %04x, NTB in size %u\n", st.alt, st.requests, st.link_ups, st.notifications, st.ntbs_in,
 +           st.datagrams_in, (unsigned long long)st.bytes_in, st.bad_in, st.last_ethertype, st.in_size);
 +}
 diff --git a/bsd/dev/pandora_gpu.c b/bsd/dev/pandora_gpu.c
