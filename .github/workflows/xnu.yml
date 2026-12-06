@@ -283,6 +283,8 @@ jobs:
           cp wsl/backports/pandora-ipappender-on-0220.patch dxb/patches/0246-pandora-ipappender.patch
           # k41 speaker cut pandora_spk_cut_db (default 12, 0..40): every volume step that much quieter (5 % was too loud).
           cp wsl/backports/pandora-spk-cut-on-0220.patch dxb/patches/0247-pandora-spk-cut.patch
+          # k42 USB networking U1 (pandora_usb_ncm=1, default off): a CDC-NCM function beside the serial port; NTBs from the host counted, a line every 10 s.
+          cp wsl/backports/pandora-usb-ncm-on-0220.patch dxb/patches/0248-pandora-usb-ncm.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh

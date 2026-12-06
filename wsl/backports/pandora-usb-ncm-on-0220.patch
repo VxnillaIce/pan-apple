@@ -1,0 +1,535 @@
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.h b/bsd/dev/qcomusb/usb/Dwc3.h
+--- a/bsd/dev/qcomusb/usb/Dwc3.h
++++ b/bsd/dev/qcomusb/usb/Dwc3.h
+@@ -5,7 +5,7 @@
+ #include <stdint.h>
+ 
+ /* One caller-owned, contiguous device-DMA mapping. Never assume DMA == PA. */
+-#define DWC3_DMA_BYTES 32768u
++#define DWC3_DMA_BYTES 49152u      /* Pandora U1: buffers for the NCM endpoints 7-9 */
+ #define DWC3_DMA_ALIGNMENT 4096u
+ #define DWC3_CONTEXT_ALIGNMENT 8u
+ #define DWC3_CONTEXT_BYTES 20480u
+@@ -83,6 +83,16 @@
+ };
+ /* Read-only diagnostics, for callers that already own powered MMIO access. */
+ void dwc3_snapshot(struct dwc3 *dev, struct dwc3_snapshot *snapshot);
++/* Pandora U1: the CDC-NCM function. Set dwc3_ncm_requested to 1 before dwc3_init to present it. */
++extern int dwc3_ncm_requested;
++struct dwc3_ncm_stats {
++    uint64_t bytes_in;
++    uint32_t requests, link_ups, notifications, ntbs_in, datagrams_in, bad_in;
++    uint32_t alt, in_size;
++    uint16_t last_ethertype;
++};
++/* 1 with a copy of the counters when the function is present, else 0. */
++int dwc3_ncm_snapshot(const struct dwc3 *dev, struct dwc3_ncm_stats *stats);
+ /* Stops DMA. Do not release mapping until this succeeds. */
+ int dwc3_stop(struct dwc3 *dev);
+ 
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -5,10 +5,19 @@
+ #include "Dwc3.h"
+ #include "Dwc3Regs.h"
+ 
+-#define EP_COUNT 6u
++#define EP_COUNT 10u
+ #define EP_NOTIFY 3u
+ #define EP_OUT 4u
+ #define EP_IN 5u
++/* Pandora U1: CDC-NCM function (interfaces 2-3) beside the ACM port, only with dwc3_ncm_requested set
++ * before dwc3_init (boot-arg pandora_usb_ncm=1). Endpoints 0x83 (notify), 0x04 / 0x84 (NTBs). */
++#define NCM_NOTIFY 7u
++#define NCM_OUT 8u
++#define NCM_IN 9u
++#define NCM_COMM_IF 2u
++#define NCM_DATA_IF 3u
++#define NCM_NTB_MAX 4096u
++int dwc3_ncm_requested;
+ #define EVENT_BYTES 4096u
+ #define TRB_OFFSET 4096u
+ #define BUFFER_OFFSET 8192u
+@@ -41,6 +50,10 @@
+     uint32_t events, commands, last_event;
+     uint64_t dropped;
+     uint8_t device_descriptor[18], manufacturer[64], product[64], serial[64];
++    /* U1 NCM state */
++    uint8_t ncm, ncm_alt, ncm_notify, control_out_target, mac_string[26];
++    uint32_t ncm_in_size;
++    struct dwc3_ncm_stats ncm_stats;
+ };
+ 
+ _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
+@@ -66,6 +79,38 @@
+ static const uint8_t config_fs[] = {CONFIG_BYTES(64, 0, 2)};
+ static const uint8_t other_hs[] = {CONFIG_BYTES(0, 2, 7)};
+ static const uint8_t other_fs[] = {CONFIG_BYTES(64, 0, 7)};
++/* U1: composite (IAD) configuration, ACM on interfaces 0-1 as above, CDC-NCM 1.0 on 2-3 (comm: header, union,
++ * Ethernet networking with iMACAddress string 4 and max segment 1514, NCM functional with no optional
++ * capabilities, notify 0x83; data: alt 0 empty, alt 1 bulk 0x04 / 0x84, protocol 1 = NTB). 160 bytes. */
++#define CONFIG_NCM_BYTES(mpslo, mpshi, dtype) \
++    9, dtype, 160, 0, 4, 1, 0, 0x80, 50, \
++    8, 11, 0, 2, 2, 2, 1, 0, \
++    9, 4, 0, 0, 1, 2, 2, 1, 0, \
++    5, 0x24, 0, 0x10, 1, \
++    5, 0x24, 1, 0, 1, \
++    4, 0x24, 2, 2, \
++    5, 0x24, 6, 0, 1, \
++    7, 5, 0x81, 3, 16, 0, 10, \
++    9, 4, 1, 0, 2, 0x0a, 0, 0, 0, \
++    7, 5, 0x02, 2, mpslo, mpshi, 0, \
++    7, 5, 0x82, 2, mpslo, mpshi, 0, \
++    8, 11, 2, 2, 2, 0x0d, 0, 0, \
++    9, 4, 2, 0, 1, 2, 0x0d, 0, 0, \
++    5, 0x24, 0, 0x10, 1, \
++    5, 0x24, 6, 2, 3, \
++    13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0, \
++    6, 0x24, 0x1a, 0, 1, 0, \
++    7, 5, 0x83, 3, 16, 0, 9, \
++    9, 4, 3, 0, 0, 0x0a, 0, 1, 0, \
++    9, 4, 3, 1, 2, 0x0a, 0, 1, 0, \
++    7, 5, 0x04, 2, mpslo, mpshi, 0, \
++    7, 5, 0x84, 2, mpslo, mpshi, 0
++static const uint8_t ncm_config_hs[] = {CONFIG_NCM_BYTES(0, 2, 2)};
++static const uint8_t ncm_config_fs[] = {CONFIG_NCM_BYTES(64, 0, 2)};
++static const uint8_t ncm_other_hs[] = {CONFIG_NCM_BYTES(0, 2, 7)};
++static const uint8_t ncm_other_fs[] = {CONFIG_NCM_BYTES(64, 0, 7)};
++_Static_assert(sizeof(ncm_config_hs) == 160, "NCM configuration length");
++static const char ncm_mac[] = "025041ce4401";   /* locally administered */
+ static const uint8_t language[] = {4, 3, 9, 4};
+ /* Per-instance fixed storage; identity does not retain caller pointers. */
+ static size_t identity_chars(const char *text)
+@@ -248,9 +293,15 @@
+     if (index == 0) {
+         switch (type) {
+         case 1: p = d->device_descriptor; n = sizeof(d->device_descriptor); break;
+-        case 2: p = fs ? config_fs : config_hs; n = sizeof(config_hs); break;
++        case 2:
++            if (d->ncm) { p = fs ? ncm_config_fs : ncm_config_hs; n = sizeof(ncm_config_hs); }
++            else { p = fs ? config_fs : config_hs; n = sizeof(config_hs); }
++            break;
+         case 6: p = qualifier; n = sizeof(qualifier); break;
+-        case 7: p = fs ? other_hs : other_fs; n = sizeof(other_hs); break;
++        case 7:
++            if (d->ncm) { p = fs ? ncm_other_hs : ncm_other_fs; n = sizeof(ncm_other_hs); }
++            else { p = fs ? other_hs : other_fs; n = sizeof(other_hs); }
++            break;
+         }
+     }
+     if (type == 3) {
+@@ -259,6 +310,7 @@
+         case 1: p = d->manufacturer; n = p[0]; break;
+         case 2: p = d->product; n = p[0]; break;
+         case 3: p = d->serial; n = p[0]; break;
++        case 4: if (d->ncm) { p = d->mac_string; n = p[0]; } break;
+         }
+     }
+     if (length) *length = n;
+@@ -271,8 +323,87 @@
+     if (d->configured && end_noncontrol(d)) return -4;
+     d->configured = (uint8_t)value;
+     d->dtr = 0;
++    d->ncm_alt = 0;
++    d->ncm_notify = 0;
+     wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
+-                                       (1u << EP_IN)) : 0u));
++                                       (1u << EP_IN) |
++                                       (d->ncm ? (1u << NCM_NOTIFY) : 0u)) : 0u));
++    return 0;
++}
++/* U1: data interface alternate setting. Alt 1 starts the NTB endpoints and queues the speed and
++ * connection notifications (as Linux f_ncm does on set_alt), alt 0 stops them. */
++static int ncm_set_alt(struct dwc3 *d, unsigned alt)
++{
++    uint32_t en = rd(d, DWC3_DALEPENA) & ~((1u << NCM_OUT) | (1u << NCM_IN));
++    if (d->ncm_alt && !alt) {
++        if (end_transfer(d, NCM_OUT) || end_transfer(d, NCM_IN)) return -4;
++    }
++    d->ncm_alt = (uint8_t)alt;
++    if (alt) {
++        en |= (1u << NCM_OUT) | (1u << NCM_IN);
++        d->ncm_notify = 1;      /* 1: speed change next, 2: connection next, 0: done */
++        d->ncm_stats.link_ups++;
++    } else {
++        d->ncm_notify = 0;
++    }
++    wr(d, DWC3_DALEPENA, en);
++    return 0;
++}
++/* U1: one NTB from the host (NCM 1.0 3.2, 16-bit): NTH16 "NCMH", its NDP16 "NCM0" chain, each datagram
++ * counted and its EtherType kept. Nothing goes to an interface yet (U2). */
++static void ncm_receive(struct dwc3 *d, const uint8_t *p, uint32_t n)
++{
++    uint32_t ndp, guard = 0;
++    d->ncm_stats.ntbs_in++;
++    if (n < 12 || p[0] != 'N' || p[1] != 'C' || p[2] != 'M' || p[3] != 'H' || le16(p + 4) != 12) {
++        d->ncm_stats.bad_in++;
++        return;
++    }
++    ndp = le16(p + 10);
++    while (ndp && guard++ < 8) {
++        uint32_t len, i;
++        if (ndp + 8 > n || p[ndp] != 'N' || p[ndp + 1] != 'C' || p[ndp + 2] != 'M' || p[ndp + 3] != '0') {
++            d->ncm_stats.bad_in++;
++            return;
++        }
++        len = le16(p + ndp + 4);
++        if (len < 16 || ndp + len > n) { d->ncm_stats.bad_in++; return; }
++        for (i = ndp + 8; i + 4 <= ndp + len; i += 4) {
++            uint32_t off = le16(p + i), dl = le16(p + i + 2);
++            if (!off || !dl) break;
++            if (off + dl > n || dl < 14) { d->ncm_stats.bad_in++; continue; }
++            d->ncm_stats.datagrams_in++;
++            d->ncm_stats.bytes_in += dl;
++            d->ncm_stats.last_ethertype = (uint16_t)((p[off + 12] << 8) | p[off + 13]);
++        }
++        ndp = le16(p + ndp + 6);
++    }
++}
++static int ncm_pump(struct dwc3 *d)
++{
++    uint8_t *b;
++    if (!d->ncm || !d->configured) return 0;
++    if (d->ncm_notify && !d->active[NCM_NOTIFY]) {
++        b = buffer(d, NCM_NOTIFY);
++        zero(b, 16);
++        b[0] = 0xa1;
++        b[4] = NCM_COMM_IF;
++        if (d->ncm_notify == 1) {
++            /* CONNECTION_SPEED_CHANGE: 480 Mbit/s each way (high speed) */
++            uint32_t bps = d->full_speed ? 12000000u : 480000000u, i;
++            b[1] = 0x2a; b[6] = 8;
++            for (i = 0; i < 4; i++) { b[8 + i] = (uint8_t)(bps >> (8 * i)); b[12 + i] = (uint8_t)(bps >> (8 * i)); }
++            if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 16)) return -4;
++            d->ncm_notify = 2;
++        } else {
++            /* NETWORK_CONNECTION: connected */
++            b[1] = 0x00; b[2] = 1;
++            if (transfer(d, NCM_NOTIFY, DWC3_TRBCTL_NORMAL, 8)) return -4;
++            d->ncm_notify = 0;
++        }
++    }
++    if (d->ncm_alt && !d->active[NCM_OUT] &&
++        transfer(d, NCM_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
+     return 0;
+ }
+ static int setup_request(struct dwc3 *d)
+@@ -315,11 +446,62 @@
+     } else if (s[0] == 0xa1 && s[1] == 0x21 && index == 0 && value == 0 && length == 7) {
+         reply = d->line_coding; n = 7; ok = 1;
+     } else if (s[0] == 0x21 && s[1] == 0x20 && index == 0 && value == 0 && length == 7) {
++        d->control_out_target = 1;
+         d->control_length = 7; d->control_state = CTRL_OUT_WAIT; return 0;
+     } else if (s[0] == 2 && s[1] == 1 && value == 0 && length == 0 &&
+                (index == 0x81 || index == 2 || index == 0x82)) {
+         unsigned ep = ((index & 15u) << 1) | ((index >> 7) & 1u);
+         ok = ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) == 0;
++    } else if (d->ncm) {
++        /* U1: the NCM function's standard and class requests (NCM 1.0 6.2, CDC 1.2 6.2) */
++        if (s[0] == 0x81 && s[1] == 0 && value == 0 && length == 2 && (index == NCM_COMM_IF || index == NCM_DATA_IF)) {
++            d->control_reply[0] = 0; d->control_reply[1] = 0; reply = d->control_reply; n = 2; ok = 1;
++        } else if (s[0] == 0x82 && s[1] == 0 && value == 0 && length == 2 &&
++                   (index == 0x83 || index == 0x04 || index == 0x84)) {
++            d->control_reply[0] = 0; d->control_reply[1] = 0; reply = d->control_reply; n = 2; ok = 1;
++        } else if (s[0] == 2 && s[1] == 1 && value == 0 && length == 0 &&
++                   (index == 0x83 || index == 0x04 || index == 0x84)) {
++            unsigned ep = ((index & 15u) << 1) | ((index >> 7) & 1u);
++            ok = ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) == 0;
++        } else if (s[0] == 0x81 && s[1] == 10 && value == 0 && length == 1 &&
++                   (index == NCM_COMM_IF || index == NCM_DATA_IF)) {
++            d->control_reply[0] = index == NCM_DATA_IF ? d->ncm_alt : 0;
++            reply = d->control_reply; n = 1; ok = 1;
++        } else if (s[0] == 1 && s[1] == 11 && length == 0 &&
++                   ((index == NCM_COMM_IF && value == 0) || (index == NCM_DATA_IF && value <= 1))) {
++            if (index == NCM_DATA_IF) {
++                int ret = ncm_set_alt(d, value);
++                if (ret) return ret;
++            }
++            ok = 1;
++        } else if (s[0] == 0xa1 && s[1] == 0x80 && index == NCM_COMM_IF && value == 0 && length >= 28) {
++            /* GET_NTB_PARAMETERS: 16-bit NTBs only, 4 KiB each way, NDPs and datagrams 4-aligned */
++            uint8_t *r = d->control_reply;
++            zero(r, 28);
++            r[0] = 28; r[2] = 1;
++            r[4] = (uint8_t)NCM_NTB_MAX; r[5] = (uint8_t)(NCM_NTB_MAX >> 8);
++            r[8] = 4; r[12] = 4;
++            r[16] = (uint8_t)NCM_NTB_MAX; r[17] = (uint8_t)(NCM_NTB_MAX >> 8);
++            r[20] = 4; r[24] = 4;
++            r[26] = 0;
++            reply = r; n = 28; ok = 1;
++        } else if (s[0] == 0xa1 && s[1] == 0x83 && index == NCM_COMM_IF && value == 0 && length == 2) {
++            d->control_reply[0] = 0; d->control_reply[1] = 0; reply = d->control_reply; n = 2; ok = 1;
++        } else if (s[0] == 0x21 && s[1] == 0x84 && index == NCM_COMM_IF && value == 0 && length == 0) {
++            ok = 1;     /* SET_NTB_FORMAT 16-bit */
++        } else if (s[0] == 0xa1 && s[1] == 0x85 && index == NCM_COMM_IF && value == 0 && length == 4) {
++            uint32_t v = d->ncm_in_size;
++            d->control_reply[0] = (uint8_t)v; d->control_reply[1] = (uint8_t)(v >> 8);
++            d->control_reply[2] = (uint8_t)(v >> 16); d->control_reply[3] = (uint8_t)(v >> 24);
++            reply = d->control_reply; n = 4; ok = 1;
++        } else if (s[0] == 0x21 && s[1] == 0x86 && index == NCM_COMM_IF && value == 0 &&
++                   (length == 4 || length == 8)) {
++            d->control_out_target = 2;
++            d->control_length = length; d->control_state = CTRL_OUT_WAIT; return 0;
++        } else if (s[0] == 0x21 && s[1] == 0x43 && index == NCM_COMM_IF && length == 0) {
++            ok = 1;     /* SET_ETHERNET_PACKET_FILTER: everything is passed anyway */
++        }
++        if (ok) d->ncm_stats.requests++;
+     }
+     if (!ok) return stall(d);
+     if (length) {
+@@ -370,7 +552,14 @@
+     case CTRL_OUT_ACTIVE:
+         if (ep != 0 || residual != 64u - d->control_length) return stall(d);
+         sync(d, buffer(d, 0), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
+-        copy(d->line_coding, buffer(d, 0), 7);
++        if (d->control_out_target == 2) {
++            const uint8_t *b = buffer(d, 0);
++            uint32_t v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++            d->ncm_in_size = v < 2048u ? 2048u : v > NCM_NTB_MAX ? NCM_NTB_MAX : v;
++        } else {
++            copy(d->line_coding, buffer(d, 0), 7);
++        }
++        d->control_out_target = 0;
+         d->control_state = CTRL_STATUS_IN_WAIT; return 0;
+     case CTRL_STATUS_IN_ACTIVE:
+     case CTRL_STATUS_OUT_ACTIVE: return setup_phase(d);
+@@ -381,6 +570,7 @@
+ {
+     uint32_t n, i;
+     if (!d->configured) return 0;
++    if (ncm_pump(d)) return -4;
+     /* Keep one bulk-OUT transfer armed. Completed bytes are copied into the
+      * finite RX ring by handle_event before this function rearms it. */
+     if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
+@@ -398,6 +588,7 @@
+     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
+     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
+         d->configured = d->dtr = d->zlp_pending = 0;
++        d->ncm_alt = d->ncm_notify = 0;
+         rx_reset(d);
+         if (end_noncontrol(d)) return -4;
+         /* EP0 SETUP/STATUS have special hardware rules; only an active DATA
+@@ -421,6 +612,8 @@
+             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, 64, 1) ||
+             configure_ep(d, EP_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
+             configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
++        if (d->ncm && (configure_ep(d, NCM_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
++                       configure_ep(d, NCM_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1))) return -4;
+         return setup_phase(d);
+     }
+     if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
+@@ -437,7 +630,7 @@
+     ep = (event >> 1) & 31u;
+     type = (event >> 6) & 15u;
+     status = (event >> 12) & 15u;
+-    if (ep >= EP_COUNT || ep == 2) {
++    if (ep >= EP_COUNT || ep == 2 || ep == 6 || (!d->ncm && ep >= NCM_NOTIFY)) {
+         trace(d, DWC3_TRACE_BAD_EVENT, event, 1); return 0;
+     }
+     if (type == DWC3_DEPEVT_XFERCOMPLETE) {
+@@ -449,6 +642,16 @@
+         if (ep < 2 && DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) == DWC3_TRBSTS_SETUP_PENDING)
+             return setup_phase(d);
+         if (ep < 2) return control_complete(d, ep, residual);
++        if (ep >= NCM_NOTIFY) {
++            /* U1: an NCM transfer that did not complete cleanly is counted, never fatal for the serial port */
++            if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) { d->ncm_stats.bad_in++; return 0; }
++            if (ep == NCM_OUT && residual <= EP_BUFFER_BYTES) {
++                sync(d, buffer(d, NCM_OUT), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
++                ncm_receive(d, buffer(d, NCM_OUT), EP_BUFFER_BYTES - residual);
++            }
++            if (ep == NCM_NOTIFY) d->ncm_stats.notifications++;
++            return 0;
++        }
+         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) return -8;
+         if (ep == EP_OUT) {
+             if (residual > EP_BUFFER_BYTES) return -8;
+@@ -498,6 +701,13 @@
+     string_descriptor(d->manufacturer, identity->manufacturer, manufacturer_chars);
+     string_descriptor(d->product, identity->product, product_chars);
+     string_descriptor(d->serial, identity->serial, serial_chars);
++    if (dwc3_ncm_requested) {
++        /* U1: composite device (class EF/02/01, interface association descriptors) */
++        d->ncm = 1;
++        d->device_descriptor[4] = 0xef; d->device_descriptor[5] = 2; d->device_descriptor[6] = 1;
++        string_descriptor(d->mac_string, ncm_mac, sizeof(ncm_mac) - 1);
++        d->ncm_in_size = NCM_NTB_MAX;
++    }
+     d->dma_cpu = dma_cpu; d->dma_device = dma_device;
+     d->packet_size = 512;
+     d->line_coding[0] = 0; d->line_coding[1] = 0xc2;
+@@ -509,7 +719,8 @@
+     params = rd(d, DWC3_GHWPARAMS3);
+     total_eps = (params >> 12) & 63u;
+     in_eps = (params >> 18) & 31u;
+-    if (total_eps < EP_COUNT || in_eps < 3 || in_eps > total_eps || total_eps - in_eps < 3)
++    if (total_eps < (d->ncm ? EP_COUNT : 6u) || in_eps < (d->ncm ? 5u : 3u) || in_eps > total_eps ||
++        total_eps - in_eps < (d->ncm ? 5u : 3u))
+         return -2;
+     interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
+     if (!interrupts || interrupts > 32) return -2;
+@@ -541,10 +752,10 @@
+          DWC3_DEVTEN_CONNECTDONEEN | DWC3_DEVTEN_EVNTOVERFLOWEN | DWC3_DEVTEN_ERRTICERREN);
+     if (ep_command(d, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0)) goto fail;
+     for (ep = 0; ep < EP_COUNT; ep++) {
+-        if (ep == 2) continue;
++        if (ep == 2 || ep == 6 || (!d->ncm && ep >= NCM_NOTIFY)) continue;
+         unsigned type = ep < 2 ? DWC3_DEPCMD_TYPE_CONTROL :
+-                        ep == EP_NOTIFY ? DWC3_DEPCMD_TYPE_INTR : DWC3_DEPCMD_TYPE_BULK;
+-        unsigned mps = ep < 2 ? 64 : ep == EP_NOTIFY ? 16 : 512;
++                        (ep == EP_NOTIFY || ep == NCM_NOTIFY) ? DWC3_DEPCMD_TYPE_INTR : DWC3_DEPCMD_TYPE_BULK;
++        unsigned mps = ep < 2 ? 64 : (ep == EP_NOTIFY || ep == NCM_NOTIFY) ? 16 : 512;
+         if (configure_ep(d, ep, type, mps, 0)) goto fail;
+     }
+     wr(d, DWC3_DALEPENA, 3);
+@@ -608,6 +819,14 @@
+     d->rx_used -= (uint32_t)n;
+     return n;
+ }
++int dwc3_ncm_snapshot(const struct dwc3 *d, struct dwc3_ncm_stats *s)
++{
++    if (!d || !s || !d->ncm) return 0;
++    copy(s, &d->ncm_stats, sizeof(*s));
++    s->alt = d->ncm_alt;
++    s->in_size = d->ncm_in_size;
++    return 1;
++}
+ int dwc3_ready(const struct dwc3 *d) { return d && d->running && !d->failed && d->configured && d->dtr; }
+ size_t dwc3_queued(const struct dwc3 *d) { return d ? d->tx_used : 0; }
+ uint64_t dwc3_dropped(const struct dwc3 *d) { return d ? d->dropped : 0; }
+diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+--- a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
++++ b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+@@ -952,6 +952,12 @@
+     platform.barrier = barrier; platform.trace = core_trace;
+     native.core = (struct dwc3 *)(void *)usb_context;
+     diag_checkpoint(QCOM_USB_DEBUG_DIAG_CORE_INIT);
++    {
++        /* Pandora U1: a CDC-NCM function beside the serial port (pandora_usb_ncm=1; off = the serial port alone, as before). */
++        int ncm = 0;
++        (void)PE_parse_boot_argn("pandora_usb_ncm", &ncm, sizeof(ncm));
++        dwc3_ncm_requested = ncm == 1;
++    }
+     ret = dwc3_init(usb_context, sizeof(usb_context), &platform, &identity, usb_dma,
+                          dma_device, sizeof(usb_dma));
+     if (ret || native.status.io_failed) {
+@@ -1549,3 +1555,16 @@
+     buffer_status_owned();
+     bytes_copy(status, &native.status, sizeof(*status)); release(flags);
+ }
++
++/* Pandora U1: one line of the NCM function's counters (bsd/dev/pandora_gpu.c calls this every 10 s). */
++void qcom_usb_ncm_log(void);
++void
++qcom_usb_ncm_log(void)
++{
++    struct dwc3_ncm_stats st;
++    if (!native.core_initialized || !dwc3_ncm_snapshot(native.core, &st)) return;
++    printf("PANDORA USB NCM: alt %u, %u requests, %u link-ups, %u notifications, in: %u NTBs %u datagrams %llu bytes "
++           "%u bad, last EtherType %04x, NTB in size %u
++", st.alt, st.requests, st.link_ups, st.notifications, st.ntbs_in,
++           st.datagrams_in, (unsigned long long)st.bytes_in, st.bad_in, st.last_ethertype, st.in_size);
++}
+diff --git a/bsd/dev/pandora_gpu.c b/bsd/dev/pandora_gpu.c
+--- a/bsd/dev/pandora_gpu.c
++++ b/bsd/dev/pandora_gpu.c
+@@ -3310,22 +3310,6 @@
+ #define DCVS_BOOST_NS       (50ull * NSEC_PER_MSEC)
+ #define DCVS_IDLE_NS        (80ull * NSEC_PER_MSEC)
+ #define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
+-/*
+- * k39: the calm governor (pandora_gpu_gov=2, the default; 1 = 0198's as before). 0198 hunted: about 100
+- * level changes every 10 s at 33-65 % busy, and a single window over 85 % busy went straight to 1200 MHz,
+- * the hottest level; with the GPU pinned there (pandora_gpu_perf=18) the phone was laggy (63 fps) as the
+- * heat capped the CPU. Now the clock follows the work, averaged, with the GPU kept about 70 % busy:
+- *   - work = the frequency that would have kept a window 100 % busy; avg = 3/4 avg + 1/4 work over windows
+- *     with work (about 64 ms); target = avg / 0.7;
+- *   - up at once to the level for the larger of the target and this window's work / 0.85 (a frame that
+- *     would not fit in time at the current level); to the top only after 50 ms busy without a break;
+- *   - down only after 12 windows in a row (about 200 ms) with the target under 0.85 x the next lower level,
+- *     then straight to the level for 1.15 x the target (one change, not one level at a time);
+- *   - idle, the boost after a gap, the bandwidth and the temperature cap as 0198/0213.
+- */
+-#define DCVS_CALM_BUSY_PCT  70u
+-#define DCVS_CALM_FIT_PCT   85u
+-#define DCVS_CALM_DOWN_WIN  12u
+ 
+ /* qcom,gpu-pwrlevels-1 qcom,bus-freq per level, in gpu_opps order (160 .. 1200 MHz). */
+ static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
+@@ -3371,6 +3355,8 @@
+ 	return l;
+ }
+ 
++extern void qcom_usb_ncm_log(void);   /* bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c */
++
+ static void
+ gpu_dcvs_thread(void *arg, wait_result_t result)
+ {
+@@ -3383,17 +3369,12 @@
+ 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+ 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+ 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
+-	int gov = 2;
+-	(void)PE_parse_boot_argn("pandora_gpu_gov", &gov, sizeof(gov));
+-	const bool calm = gov >= 2;
+ 	const uint32_t initial = MIN(DCVS_INITIAL, top);
+ 	if (gpu_vote(initial)) {
+ 		cur = initial;
+ 	}
+-	printf("PANDORA GPU DCVS: on, levels 1..%u (%u..%u MHz), every %u ms, from %u MHz, governor %s\n", top,
+-	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000,
+-	    calm ? "calm (k39, 70 % busy)" : "0198 (50 % busy)");
+-	uint64_t avg_hz = 0;
++	printf("PANDORA GPU DCVS: on, levels 1..%u (%u..%u MHz), every %u ms, from %u MHz\n", top,
++	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000);
+ 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
+ 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
+ 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = {};
+@@ -3430,36 +3411,7 @@
+ 		const uint64_t need = (uint64_t)busy_ns * gpu_opps[cur - 1].hz * 2 / ns;
+ 		run_ns = busy_ns * 100 >= ns * 95 ? run_ns + ns : 0;
+ 		uint32_t want = cur;
+-		if (calm) {
+-			/* k39: see DCVS_CALM_BUSY_PCT. */
+-			const uint64_t work = (uint64_t)busy_ns * gpu_opps[cur - 1].hz / ns;
+-			if (busy_ns > 0) {
+-				avg_hz = avg_hz ? (avg_hz * 3 + work) / 4 : work;
+-			}
+-			const uint64_t target = avg_hz * 100 / DCVS_CALM_BUSY_PCT;
+-			const uint64_t fit = work * 100 / DCVS_CALM_FIT_PCT;
+-			const uint32_t up = gpu_level_for(MAX(target, fit), top);
+-			if (run_ns >= DCVS_CEILING_NS) {
+-				want = top;
+-			} else if (up > cur) {
+-				want = up;
+-			} else if (active) {
+-				if (cur > 1 && target * 100 <= (uint64_t)gpu_opps[cur - 2].hz * 85) {
+-					if (++down >= DCVS_CALM_DOWN_WIN) {
+-						want = MIN(cur - 1, gpu_level_for(target * 115 / 100, top));
+-					}
+-				} else {
+-					down = 0;
+-				}
+-			} else {
+-				uint64_t idle;
+-				absolutetime_to_nanoseconds(t - idle_since, &idle);
+-				if (idle >= DCVS_IDLE_NS && cur != initial) {
+-					want = initial;
+-					avg_hz = 0;
+-				}
+-			}
+-		} else if (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS) {
++		if (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS) {
+ 			want = top;
+ 		} else if (gpu_level_for(need * 11 / 10, top) > cur) {
+ 			want = gpu_level_for(need * 11 / 10, top);
+@@ -3509,6 +3461,7 @@
+ 			}
+ 			printf("PANDORA GPU DCVS: busy %llu%%, MHz:time%s, %u changes, %u boosts, %u failed, now %u MHz\n",
+ 			    win_busy * 100 / win_ns, used, changes, boosts, failed, gpu_opps[cur - 1].hz / 1000000);
++			qcom_usb_ncm_log();     /* Pandora U1 */
+ 			uint64_t fired, unreg, hard;
+ 			sweet_gic_counts(&fired, &unreg, &hard);
+ 			printf("PANDORA GPU IRQ: state %d, %llu interrupts (%llu fences, %llu empty, other bits %08x); waits slept %llu, "
