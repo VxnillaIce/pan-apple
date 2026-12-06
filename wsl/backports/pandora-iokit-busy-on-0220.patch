@@ -1,0 +1,91 @@
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -14,6 +14,7 @@
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/PandoraIPAppender.cpp                           optional iokitcpp
+ iokit/Kernel/arm/PandoraBaseband.cpp                             optional iokitcpp
++iokit/Kernel/arm/PandoraBusy.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/PandoraNetworkStack.cpp                          optional iokitcpp
+diff --git a/osfmk/arm/pandora_stacks.c b/osfmk/arm/pandora_stacks.c
+--- a/osfmk/arm/pandora_stacks.c
++++ b/osfmk/arm/pandora_stacks.c
+@@ -25,6 +25,7 @@
+ 
+ extern char *proc_name_address(void *p);
+ extern lck_mtx_t tasks_threads_lock;            /* kern/processor.c */
++extern void pandora_iokit_busy_report(void);    /* iokit/Kernel/arm/PandoraBusy.cpp (k50) */
+ 
+ #define PSTACKS_NAME    16      /* MAXCOMLEN */
+ #define PSTACKS_NAMES   4
+@@ -129,6 +130,7 @@
+ 		delay(500000);
+ 	}
+ 	for (;;) {
++		pandora_iokit_busy_report();   /* k50: which services keep the registry busy */
+ 		for (unsigned i = 0; i < pstacks_count; i++) {
+ 			task_t task = pstacks_find(pstacks_names[i]);
+ 			if (task == TASK_NULL) {
+diff --git a/iokit/Kernel/arm/PandoraBusy.cpp b/iokit/Kernel/arm/PandoraBusy.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/PandoraBusy.cpp
+@@ -0,0 +1,56 @@
++/*
++ * k50: which IOServices keep the registry busy.
++ *
++ * k48 stacks: Settings > About runs -[PSGAboutDataSource _macAddress] -> _SCNetworkInterfaceCopyAllWithPreferences,
++ * which waits in dispatch_once for another thread's __wait_for_IOKit_to_quiesce (SCDynamicStoreNotifyWait on
++ * configd's InterfaceNamer "quiet" key). InterfaceNamer never reports quiet (earlier: ASI "Waiting for IOKit to
++ * quiesce"), so the wait runs into its timeout: the 3-4.5 minute About delay. The registry root stays busy because
++ * some service's busy count never returns to zero. The waitQuiet diagnostic (pandora_iobusy) stayed silent because
++ * configd does not call waitQuiet.
++ *
++ * pandora_iokit_busy_report() (called from the pandora_stacks thread with each snapshot) lists, when the root is
++ * busy, up to 48 busy services: name, class, busy count, provider and whether it is registered/matched. Read-only.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IORegistryEntry.h>
++
++extern "C" void pandora_iokit_busy_report(void);
++
++extern "C" void
++pandora_iokit_busy_report(void)
++{
++	IOService *root = IOService::getServiceRoot();
++	if (root == NULL) {
++		return;
++	}
++	const unsigned rootBusy = (unsigned)root->getBusyState();
++	IOLog("PANDORA IOKIT BUSY: root busy %u\n", rootBusy);
++	if (rootBusy == 0) {
++		return;
++	}
++	IORegistryIterator *it = IORegistryIterator::iterateOver(root, gIOServicePlane, kIORegistryIterateRecursively);
++	if (it == NULL) {
++		return;
++	}
++	unsigned shown = 0;
++	IORegistryEntry *entry;
++	while ((entry = it->getNextObject()) != NULL && shown < 48) {
++		IOService *service = OSDynamicCast(IOService, entry);
++		if (service == NULL || service->getBusyState() == 0) {
++			continue;
++		}
++		IOService *provider = service->getProvider();
++		const IOOptionBits state = service->getState();
++		IOLog("PANDORA IOKIT BUSY: %s class %s busy %u state %x (registered %u matched %u) provider %s\n",
++		    service->getName(), service->getMetaClass()->getClassName(), (unsigned)service->getBusyState(),
++		    (unsigned)state, (state & kIOServiceRegisteredState) ? 1u : 0u, (state & kIOServiceMatchedState) ? 1u : 0u,
++		    provider ? provider->getName() : "-");
++		shown++;
++	}
++	it->release();
++}
++#endif /* SWEET */
