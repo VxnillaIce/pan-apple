@@ -1,7 +1,7 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -170,6 +170,51 @@
+@@ -170,6 +170,50 @@
  
  static void handle_uncategorized(arm_saved_state_t *);
  
@@ -45,15 +45,14 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 +		add_saved_state_pc(state, 4);
 +	}
 +	if (os_atomic_inc(&pandora_cssc_count, relaxed) == 1) {
-+		printf("pandora_cssc: first emulated instruction %08x (%s)
-+", instr, user ? "user" : "kernel");
++		printf("pandora_cssc: first emulated instruction %08x (%s)\n", instr, user ? "user" : "kernel");
 +	}
 +}
 +
  static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
  
  static void handle_user_breakpoint(arm_saved_state_t *, uint64_t) __dead2;
-@@ -1191,6 +1236,12 @@
+@@ -1191,6 +1235,12 @@
  	uint32_t                   instr     = 0;
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
