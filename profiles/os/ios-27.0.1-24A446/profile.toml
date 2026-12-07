@@ -121,12 +121,14 @@ commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
 windows = [{ name = "OS", component = "OS" }, { name = "SystemOS", component = "Cryptex1,SystemOS", optional = true }]
 
 [root]
-# TODO(iPhone18,1): still the iPad values. Replace from OS 043-68786-664 and SystemOS 043-69814-710 of the local IPSW.
+# iPhone18,1 24A446, from the local IPSW (2026-12-07): OS 043-68786-664 "Rave24A446.V53OS" (10,376,708,096 bytes) and
+# SystemOS 043-69814-710 "Rave24A446.V53SystemCryptex" (6,157,238,272 bytes). AEA-decrypted, each is a raw APFS container;
+# the digest is over every byte (the attached read-only image), the UUID is the APFS volume UUID.
 # The OS and Cryptex1,SystemOS disk images: APFS volume UUIDs and image digests the root policies sign.
-os_volume_uuid = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
-os_image_sha256 = "8a12cdad43f8f0d33dadcf01a800a560222baf40c05f71374c460ba57ba3a739"
-systemos_volume_uuid = "F914C62A-AD00-47C6-8281-5746291C339A"
-systemos_image_sha256 = "d5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a"
+os_volume_uuid = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"
+os_image_sha256 = "f6ddc70b1152fac2fd9fb68c3918127c9ba4b3b264a4d09c4937aa3801d29154"
+systemos_volume_uuid = "D0A24C2B-F4BD-4C15-B60B-DA7A3E5BE5E6"
+systemos_image_sha256 = "09bf50942337a4e4f81ee94a8a8570ff4f776d0a81752b0bfc8eaf399a741b81"
 
 [payload.adt]
-root_match_volume_uuid = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
+root_match_volume_uuid = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"
