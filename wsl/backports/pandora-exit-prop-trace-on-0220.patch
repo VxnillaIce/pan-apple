@@ -1,0 +1,152 @@
+# k79: sweetiolog also logs property reads (IOK name: prop entry.key -> class/bytes or err), boot-arg pandora_exitlog=name logs exit status and reason (bluetoothd exits cleanly every 10 s).
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index cbff06e..1752174 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2115,6 +2115,60 @@ skipcheck:
+ 	proc_unlock(p);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * Pandora k79: boot-arg pandora_exitlog=name[,name...] prints "EXIT name pid N: exited code C" or "killed by signal S",
++ * with the exit reason's namespace and code, at most 200 lines. A daemon that launchd keeps relaunching and that leaves
++ * no crash report (errx, exit) shows here how it ended.
++ */
++static char pandora_exitlog_names[128];
++static int pandora_exitlog_parsed;
++static uint32_t pandora_exitlog_lines;
++
++static void
++pandora_exitlog(proc_t p, int xstat)
++{
++	if (!pandora_exitlog_parsed) {
++		if (!PE_parse_boot_argn("pandora_exitlog", pandora_exitlog_names, sizeof(pandora_exitlog_names))) {
++			pandora_exitlog_names[0] = '\0';
++		}
++		pandora_exitlog_parsed = 1;
++	}
++	if (!pandora_exitlog_names[0] || pandora_exitlog_lines >= 200) {
++		return;
++	}
++	const char *name = p->p_comm;
++	size_t nlen = strlen(name);
++	const char *s = pandora_exitlog_names;
++	bool hit = false;
++	while (*s && !hit) {
++		const char *e = s;
++		while (*e && *e != ',') {
++			e++;
++		}
++		hit = (size_t)(e - s) == nlen && strncmp(s, name, nlen) == 0;
++		s = *e ? e + 1 : e;
++	}
++	if (!hit) {
++		return;
++	}
++	pandora_exitlog_lines++;
++	uint32_t ns = 0;
++	uint64_t code = 0;
++	if (p->p_exit_reason != OS_REASON_NULL) {
++		ns = p->p_exit_reason->osr_namespace;
++		code = p->p_exit_reason->osr_code;
++	}
++	if (WIFSIGNALED(xstat)) {
++		printf("EXIT %s pid %d: killed by signal %d (reason ns %u code %#llx)\n", name, proc_getpid(p),
++		    WTERMSIG(xstat), ns, code);
++	} else {
++		printf("EXIT %s pid %d: exited code %d (status %#x, reason ns %u code %#llx)\n", name, proc_getpid(p),
++		    WEXITSTATUS(xstat), xstat, ns, code);
++	}
++}
++#endif
++
+ void
+ proc_exit(proc_t p)
+ {
+@@ -2171,6 +2225,9 @@ proc_exit(proc_t p)
+ 	proc_unlock(p);
+ 	pid = proc_getpid(p);
+ 	exitval = p->p_xstat;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	pandora_exitlog(p, exitval);
++#endif
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+ 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
+ 	    pid, exitval, 0, 0, 0);
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..281526c 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2652,6 +2652,31 @@ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char
+ 	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
+ 	OSSafeReleaseNULL(ser);
+ }
++/*
++ * Pandora k79: property reads by the sweetiolog processes, "IOK name: prop entry.key [plane opt] -> class len bytes"
++ * or "-> err 0x...". Finds why a daemon that matched its service still gives up (bluetoothd local-mac-address).
++ */
++static void
++sweet_iolog_prop(const char *name, IORegistryEntry *entry, const char *plane, const char *key, uint32_t options,
++    OSObject *obj, kern_return_t err)
++{
++	char res[96];
++	OSData *data = OSDynamicCast(OSData, obj);
++	if (data != NULL) {
++		const uint8_t *b = (const uint8_t *)data->getBytesNoCopy();
++		unsigned int n = data->getLength();
++		int o = snprintf(res, sizeof(res), "OSData %u", n);
++		for (unsigned int i = 0; i < n && i < 16 && o > 0 && (size_t)o < sizeof(res) - 3; i++) {
++			o += snprintf(res + o, sizeof(res) - o, i ? "%02x" : " %02x", b[i]);
++		}
++	} else if (obj != NULL) {
++		snprintf(res, sizeof(res), "%s", obj->getMetaClass()->getClassName());
++	} else {
++		snprintf(res, sizeof(res), "err 0x%x", err);
++	}
++	IOLog("IOK %s: prop %s.%.48s [%.16s %u] -> %s\n", name, entry ? entry->getName() : "?", key,
++	    plane && plane[0] ? plane : "-", options, res);
++}
+ #endif
+ 
+ kern_return_t
+@@ -3774,6 +3799,14 @@ is_io_registry_entry_get_property_recursively(
+ 
+ 	obj = entry->copyProperty( property_name,
+ 	    IORegistryEntry::getPlane( plane ), options );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		char sname[32];
++		if (sweet_iolog(sname, sizeof(sname))) {
++			sweet_iolog_prop(sname, entry, plane, property_name, options, obj, kIOReturnNotFound);
++		}
++	}
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3966,6 +3999,9 @@ is_io_registry_entry_get_property_bin_buf(
+ 	if (!sym) {
+ 		return kIOReturnNoMemory;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	IORegistryEntry * sweet_first = entry;
++#endif
+ 
+ 	err = kIOReturnNotFound;
+ 	if (gIORegistryEntryPropertyKeysKey == sym) {
+@@ -4000,6 +4036,14 @@ is_io_registry_entry_get_property_bin_buf(
+ 	}
+ 
+ 	sym->release();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		char sname[32];
++		if (sweet_iolog(sname, sizeof(sname))) {
++			sweet_iolog_prop(sname, sweet_first, plane, property_name, options, obj, err);
++		}
++	}
++#endif
+ 	if (!obj) {
+ 		return err;
+ 	}
