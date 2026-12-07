@@ -1,9 +1,105 @@
-# k74: boot-arg pandora_mpss (1 PAS queries, 2 start) boots the modem as qcom_q6v5_pas sm8750_mpss_resource (pas 4, DTB 0x26, crash reason 421, load_state modem, mss.lvl 320; DT carveouts mpss 0x8aa00000+0xeb00000, dtb 0x99500000+0x80000; SMP2P <435 428> on IPCC client 2), waits for ready, starts GLINK. No DSM assign, bus vote or rmtfs yet; CX never voted. Default off.
+# k74: boot-arg pandora_mpss (1 PAS queries, 2 start) boots the modem as qcom_q6v5_pas sm8750_mpss_resource (pas 4, DTB 0x26, crash reason 421, load_state modem, mss.lvl 320; DT carveouts mpss 0x8aa00000+0xeb00000, dtb 0x99500000+0x80000; SMP2P <435 428> on IPCC client 2), waits for ready, starts GLINK. No DSM assign, bus vote or rmtfs yet; CX never voted. Default off. Modem images come from modemfirmware_<slot> (second read-only FAT volume via pandora_part_lookup/pread_in; prefix mf:).
 diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
-index ca820cc..5a387ec 100644
+index ca820cc..a9af133 100644
 --- a/bsd/dev/pandora_adsp.c
 +++ b/bsd/dev/pandora_adsp.c
-@@ -941,7 +941,11 @@ static struct edge ed_adsp = {.name = "ADSP", .pid = AD_PID, .item_in = AD_ITEM_
+@@ -561,8 +561,21 @@ struct fw_file {
+ 	uint64_t size, pack_off;
+ 	FatFile fat;
+ 	bool in_fat;
++	FatVolume *vol;                          /* k74: ad_fat (modem_<slot>) or mf_fat (modemfirmware_<slot>) */
+ };
+ 
++/*
++ * k74: the modem's images (modem.mdt, modem_dtb.mdt and their segments, 168 MiB) are not on modem_<slot> but on
++ * modemfirmware_<slot> (Android mounts it at /vendor/modem_firmware). A second read-only FAT volume, read through
++ * pandora_part_lookup / pandora_part_pread_in so the partition pandora_part_pread serves (Wi-Fi, ADSP, GPU) never
++ * moves. Names with the prefix "mf:" are opened there.
++ */
++extern int pandora_part_lookup(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
++extern int pandora_part_pread_in(uint32_t lun, uint64_t first, uint64_t blocks, uint64_t off, void *dst, uint64_t len);
++static FatVolume mf_fat;
++static struct { uint32_t lun; uint64_t first, blocks; } mf_part;
++static int mf_fat_state;                     /* 0 not tried, 1 mounted, -1 failed */
++
+ static int
+ fw_dir(void)
+ {
+@@ -640,6 +653,44 @@ fw_mount_locked(void)
+ 	return 0;
+ }
+ 
++static int
++mf_part_read(void *ctx, uint64_t off, void *to, size_t len)
++{
++	(void)ctx;
++	return pandora_part_pread_in(mf_part.lun, mf_part.first, mf_part.blocks, off, to, len);
++}
++
++/* k74: modemfirmware_<slot>, once (slot as fw_mount_locked: pandora_slot, else a). */
++static int
++mf_mount(void)
++{
++	char slot[4] = "a", part[24];
++	if (mf_fat_state) {
++		return mf_fat_state > 0 ? 0 : ENOENT;
++	}
++	mf_fat_state = -1;
++	(void)PE_parse_boot_arg_str("pandora_slot", slot, sizeof(slot));
++	if ((slot[0] != 'a' && slot[0] != 'b') || slot[1]) {
++		return ENOENT;
++	}
++	snprintf(part, sizeof(part), "modemfirmware_%c", slot[0]);
++	int err = pandora_part_lookup(part, &mf_part.lun, &mf_part.first, &mf_part.blocks);
++	if (err) {
++		printf("PANDORA MPSS: partition %s not found: %d\n", part, err);
++		return err;
++	}
++	lck_mtx_lock(&ad_fat_lock);
++	int rc = fat_mount(&mf_fat, mf_part.blocks * 4096, mf_part_read, NULL);
++	lck_mtx_unlock(&ad_fat_lock);
++	printf("PANDORA MPSS: %s: LUN %u blocks %#llx+%#llx, FAT mount -> %d\n", part, mf_part.lun, mf_part.first,
++	    mf_part.blocks, rc);
++	if (rc) {
++		return EFTYPE;
++	}
++	mf_fat_state = 1;
++	return 0;
++}
++
+ static int
+ fw_mount(void)
+ {
+@@ -655,9 +706,18 @@ fw_open(const char *name, bool part, struct fw_file *f)
+ 	bzero(f, sizeof(*f));
+ 	if (part) {
+ 		char path[64];
++		FatVolume *vol = &ad_fat;
++		if (!strncmp(name, "mf:", 3)) {
++			if (mf_fat_state != 1) {
++				return ENOENT;
++			}
++			vol = &mf_fat;
++			name += 3;
++		}
++		f->vol = vol;
+ 		snprintf(path, sizeof(path), "image/%s", name);
+ 		lck_mtx_lock(&ad_fat_lock);
+-		int rc = fat_open(&ad_fat, path, &f->fat);
++		int rc = fat_open(vol, path, &f->fat);
+ 		lck_mtx_unlock(&ad_fat_lock);
+ 		if (rc || f->fat.directory) {
+ 			return rc == FatNotFound ? ENOENT : EIO;
+@@ -683,7 +743,7 @@ fw_pread(const struct fw_file *f, uint64_t off, void *dst, uint64_t len)
+ 	}
+ 	if (f->in_fat) {
+ 		lck_mtx_lock(&ad_fat_lock);
+-		int err = fat_read(&ad_fat, &f->fat, off, dst, (size_t)len) ? EIO : 0;
++		int err = fat_read(f->vol ? f->vol : &ad_fat, &f->fat, off, dst, (size_t)len) ? EIO : 0;
+ 		lck_mtx_unlock(&ad_fat_lock);
+ 		return err;
+ 	}
+@@ -941,7 +1001,11 @@ static struct edge ed_adsp = {.name = "ADSP", .pid = AD_PID, .item_in = AD_ITEM_
  	                      .item_out = AD_ITEM_P2P_OUT, .item_crash = AD_ITEM_CRASH, .client = 3};
  static struct edge ed_soccp = {.name = "SOCCP", .pid = SO_PID, .item_in = SO_ITEM_P2P_IN,
  	                       .item_out = SO_ITEM_P2P_OUT, .item_crash = SO_ITEM_CRASH, .client = 13};
@@ -16,7 +112,7 @@ index ca820cc..5a387ec 100644
  
  static vm_offset_t ad_smem_va, ad_mutex;
  static QcomSmem ad_smem;
-@@ -1076,7 +1080,7 @@ ipcc_poll(void)
+@@ -1076,7 +1140,7 @@ ipcc_poll(void)
  		ad_wr(ad_ipcc, IPCC_RECV_CLEAR, id);
  		taken++;
  		bool known = false;
@@ -25,7 +121,7 @@ index ca820cc..5a387ec 100644
  			struct edge *e = ad_edges[i];
  			if (id == ((e->client << 16) | IPCC_SIG_SMP2P)) {
  				__atomic_fetch_add(&e->bells[0], 1, __ATOMIC_RELAXED);
-@@ -1267,6 +1271,10 @@ p2p_service(struct edge *e)
+@@ -1267,6 +1331,10 @@ p2p_service(struct edge *e)
  		(void)arc_vote("lmx.lvl", 0);
  		(void)bcm_vote("LP0", 0);
  	}
@@ -36,7 +132,7 @@ index ca820cc..5a387ec 100644
  }
  
  /* ---- GLINK ------------------------------------------------------------------------------ */
-@@ -2674,6 +2682,103 @@ adsp_boot(void)
+@@ -2674,6 +2742,103 @@ adsp_boot(void)
  	(void)b_dtb;
  }
  
@@ -72,8 +168,8 @@ index ca820cc..5a387ec 100644
 +	struct scm_res r;
 +	unsigned wait_ms = 10000;
 +	(void)PE_parse_boot_argn("pandora_mpss_wait", &wait_ms, sizeof(wait_ms));
-+	if (fw_mount()) {
-+		printf("PANDORA MPSS: firmware partition not mounted\n");
++	if (mf_mount()) {
++		printf("PANDORA MPSS: modem firmware partition not mounted\n");
 +		return;
 +	}
 +	ed_mpss.t0 = mach_absolute_time();
@@ -92,11 +188,11 @@ index ca820cc..5a387ec 100644
 +		printf("PANDORA MPSS: pas %#x supported a0 %#llx a1 %#llx, shutdown -> a0 %#llx a1 %#llx\n",
 +		    ids[i], q.a0, q.a1, s.a0, s.a1);
 +	}
-+	if ((err = pas_load("modem_dtb", true, MP_PAS_DTB, MP_DTB_PA, MP_DTB_SIZE, &b_dtb)) ||
++	if ((err = pas_load("mf:modem_dtb", true, MP_PAS_DTB, MP_DTB_PA, MP_DTB_SIZE, &b_dtb)) ||
 +	    (err = pas_auth(MP_PAS_DTB))) {
 +		printf("PANDORA MPSS: DTB image failed %d\n", err);
 +	}
-+	if ((err = pas_load("modem", true, MP_PAS_MAIN, MP_MEM_PA, MP_MEM_SIZE, &b_main))) {
++	if ((err = pas_load("mf:modem", true, MP_PAS_MAIN, MP_MEM_PA, MP_MEM_SIZE, &b_main))) {
 +		printf("PANDORA MPSS: main image failed %d\n", err);
 +		goto undo;
 +	}
@@ -140,7 +236,7 @@ index ca820cc..5a387ec 100644
  /* ---- the apps SMMU and the buffer the audio DSP reads ------------------------------------ */
  
  /*
-@@ -2856,8 +2961,8 @@ adsp_thread(void *arg, wait_result_t result)
+@@ -2856,8 +3021,8 @@ adsp_thread(void *arg, wait_result_t result)
  	/* k18 backport (main 0226-0299): the speaker path is on by default, as the kernel18 cmdline has no room
  	 * for its boot-args (pandora_adsp=2 pandora_spk=3 pandora_spk_live=1); pandora_adsp=0 or pandora_spk=0 turn
  	 * it off. pandora_battery stays off: SweetBattery keeps its own path. */
@@ -151,7 +247,7 @@ index ca820cc..5a387ec 100644
  	(void)arg;
  	(void)result;
  	spk.level = 3;
-@@ -2866,6 +2971,8 @@ adsp_thread(void *arg, wait_result_t result)
+@@ -2866,6 +3031,8 @@ adsp_thread(void *arg, wait_result_t result)
  	(void)PE_parse_boot_argn("pandora_adsp_delay", &delay_s, sizeof(delay_s));
  	(void)PE_parse_boot_argn("pandora_battery", &battery, sizeof(battery));
  	(void)PE_parse_boot_argn("pandora_battery_delay", &bdelay_s, sizeof(bdelay_s));
@@ -160,7 +256,7 @@ index ca820cc..5a387ec 100644
  	(void)PE_parse_boot_argn("pandora_spk", &spk.level, sizeof(spk.level));
  	(void)PE_parse_boot_argn("pandora_spk_live", &spk_live, sizeof(spk_live));
  	if (mode < 2) {
-@@ -2885,19 +2992,20 @@ adsp_thread(void *arg, wait_result_t result)
+@@ -2885,19 +3052,20 @@ adsp_thread(void *arg, wait_result_t result)
  		scm_smc(SCM_FN(0xc, 0x1c), SCM_ARGS(0), 0, 0, 0, 0, &r);
  		printf("PANDORA ADSP: shm_bridge_enable -> a0 %#llx a1 %#llx\n", r.a0, r.a1);
  	}
@@ -185,7 +281,7 @@ index ca820cc..5a387ec 100644
  	} else {
  		ad_irq_start();
  		smmu_survey(spk.level > 0);
-@@ -2914,8 +3022,21 @@ adsp_thread(void *arg, wait_result_t result)
+@@ -2914,8 +3082,21 @@ adsp_thread(void *arg, wait_result_t result)
  			adsp_boot();
  			clock_interval_to_deadline(30000, NSEC_PER_MSEC, &fast_until);
  		}
@@ -208,7 +304,7 @@ index ca820cc..5a387ec 100644
  			p2p_service(ad_edges[i]);
  			gl_service(ad_edges[i]);
  		}
-@@ -2923,7 +3044,7 @@ adsp_thread(void *arg, wait_result_t result)
+@@ -2923,7 +3104,7 @@ adsp_thread(void *arg, wait_result_t result)
  		spk_step();
  		bm_step();
  		now = mach_absolute_time();
@@ -217,7 +313,7 @@ index ca820cc..5a387ec 100644
  			gl_report(ad_edges[i], now >= next_report);
  		}
  		if (now >= next_report) {
-@@ -2944,10 +3065,11 @@ pandora_adsp_init(void)
+@@ -2944,10 +3125,11 @@ pandora_adsp_init(void)
  	pandora_wifi_init();        /* WCN7860 driver: opt-in pandora_wifi=1, own thread, starts after 20 s */
  	pandora_bt_init();          /* k63: Bluetooth UART/HCI, opt-in pandora_bt=1..20, own thread */
  	thread_t thread;
