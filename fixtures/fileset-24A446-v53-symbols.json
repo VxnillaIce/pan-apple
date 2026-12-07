@@ -1095,6 +1095,13 @@
    "original_sha256": "ea285e437e6afe8154548a66ea67d88f88055f5ee839d0117a417ec05ba17380",
    "native_symbol": "_vfs_vnodecovered",
    "evidence": "Loads the mount's covered vnode at +0x38, returns NULL when absent, calls vnode_getwithref and returns the vnode only on success. Directly precedes vfs_vnodecovered_noblock. Source bsd/vfs/kpi_vfs.c vfs_vnodecovered. Ported from fixture fileset-24A446-symbols.json (iPad17,1-4 kernelcache 38e6d9fa...) to iPhone18,1 24A446 by port_by_kext_refs.py: 3 kext references agree; iPad original 0xfffffe000af56304."
+  },
+  {
+   "original": "0xfffffe000b2d4d28",
+   "original_size": 16,
+   "original_sha256": "59e45ebcd43a241096ada05a5be562b26fee8f4a9bb72e8fed771b8f28259b9e",
+   "native_symbol": "_IOLockAlloc",
+   "evidence": "bti c; adrp/ldr of a global; tail call b to 0xfffffe000abd31ac, which the matcher binds to _lck_mtx_alloc_init by reference symbol: IOLocks.cpp IOLockAlloc returns lck_mtx_alloc_init(IOLockGroup, ...). It lies between _IOLockInitWithState (0xfffffe000b2d4cf4) and the reviewed _IOLockFree (0xfffffe000b2d4d38), in IOLocks.cpp source order. Called from 16 kexts. Native differs only in how it addresses IOLockGroup (adrp/add/ldr against adrp/ldr+offset), so the reference-order match it had through 2026-12-08 dropped when native __DATA grew; reviewed 2026-12-08 for iPhone18,1 24A446."
   }
  ],
  "data": [
