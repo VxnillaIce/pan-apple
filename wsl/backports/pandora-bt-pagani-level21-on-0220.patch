@@ -1,0 +1,1942 @@
+# k73: Bluetooth level 21 = UniXNU-Pagani-Drivers PaganiBt boot sequence (BtDownload/BtTlv/BtH4/BtIbs, BSD-2-Clause-Patent, rev 3d570b7, vendored in bsd/dev/pagani_bt with a Pandora PaganiBtBoard.h), HAL order: PERI patch, reset, notification; TME-L arbitration/version/download, notification; ActivateSS; BT firmware + NVM; HCI reset; Read_Local_Version/BD_ADDR; LE scan. Transport: level 8 UART at 115200.
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 71f484d..883ded9 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -132,6 +132,10 @@ bsd/dev/qcom/PeachWlfw.c		standard
+ bsd/dev/qcom/PeachWmi.c		standard
+ bsd/dev/pandora_wifi.c			standard
+ bsd/dev/pandora_bt.c			standard
++bsd/dev/pagani_bt/BtDownload.c		standard
++bsd/dev/pagani_bt/BtTlv.c		standard
++bsd/dev/pagani_bt/BtH4.c		standard
++bsd/dev/pagani_bt/BtIbs.c		standard
+ bsd/dev/pandora_amp.c			standard
+ bsd/dev/pandora_selftest.c		standard
+ bsd/dev/pandora_adsp.c			standard
+diff --git a/bsd/dev/pagani_bt/BtDownload.c b/bsd/dev/pagani_bt/BtDownload.c
+new file mode 100644
+index 0000000..2bdc87b
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtDownload.c
+@@ -0,0 +1,575 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++#include "BtDownload.h"
++#include "BtUtil.h"
++#include "PaganiBtBoard.h"
++
++enum {
++    kWakeWriteMs = 10,              /* 一次 0xfd：HAL 的 select 是 10 ms，CTS 不放时也在这个窗口里放弃 */
++    kWriteMs = 2000,
++    kReplyMs = 3000,                /* 跟踪里最长的应答是最后一段 NVM，约 160 ms；115200 下再放宽 */
++    kNotifyMs = 5000,
++    kBaudSettleMs = 20,             /* SetPeriBaudRateReq：usleep(20000) */
++    kLogFrames = 64,                /* 原样记录的帧数上限，别冲掉 ramoops */
++    kHexBytes = 40,
++};
++
++static void say(PbDl *d, const char *line)
++{
++    if (d->x->log) d->x->log(d->x->ctx, line);
++}
++static void say_kx(PbDl *d, const char *what, const char *k1, uint64_t v1, const char *k2, uint64_t v2)
++{
++    char line[160];
++    PbText t;
++    pb_text_start(&t, line, sizeof line);
++    pb_text_str(&t, "[bt] ");
++    pb_text_str(&t, what);
++    if (k1) pb_text_kx(&t, k1, v1);
++    if (k2) pb_text_kx(&t, k2, v2);
++    say(d, line);
++}
++static int done(PbDl *d, int step)
++{
++    d->step = step;
++    return d->cfg.stop == step ? PbErrStopped : 0;
++}
++static int fail(PbDl *d, int step, int error, const char *what)
++{
++    char line[160];
++    PbText t;
++    d->step = -step;
++    d->error = error;
++    pb_text_start(&t, line, sizeof line);
++    pb_text_str(&t, "[bt] FAIL");
++    pb_text_kd(&t, "step", step);
++    pb_text_kd(&t, "err", error);
++    pb_text_char(&t, ' ');
++    pb_text_str(&t, what);
++    say(d, line);
++    return error;
++}
++static void log_frame(PbDl *d, const uint8_t *f, uint32_t n)
++{
++    if (d->log_budget >= kLogFrames) return;
++    d->log_budget++;
++    char line[160];
++    PbText t;
++    pb_text_start(&t, line, sizeof line);
++    pb_text_str(&t, "[bt] rx");
++    pb_text_kd(&t, "n", n);
++    pb_text_bytes(&t, f, n < kHexBytes ? n : kHexBytes);
++    say(d, line);
++}
++
++static int send(PbDl *d, const uint8_t *p, uint32_t n, unsigned timeout_ms)
++{
++    const int rc = d->x->write(d->x->ctx, p, n, timeout_ms);
++    if (rc) return PbErrWrite;
++    d->packets++;
++    d->bytes += n;
++    return 0;
++}
++
++static void on_ibs(PbDl *d, uint8_t byte)
++{
++    const unsigned action = pb_ibs_rx(&d->ibs, byte, d->x->now_ms(d->x->ctx));
++    if (action & PbIbsSendAck) {
++        const uint8_t ack = PbIbsWakeAck;
++        (void)send(d, &ack, 1, kWriteMs);
++    }
++}
++
++/* 下一帧：1 有帧（d->h4.buf，d->h4.have），0 到点。途中的 IBS 字节就地处理，0xfd 回 0xfc，这是 ReadHciPeriEvent 的做法。 */
++static int next_frame(PbDl *d, uint64_t deadline)
++{
++    for (;;) {
++        while (d->rx_pos < d->rx_len) {
++            const int r = pb_h4_rx_byte(&d->h4, d->rx[d->rx_pos++]);
++            if (r == PbH4Ibs) {
++                on_ibs(d, d->h4.buf[0]);
++            } else if (r == PbH4Frame) {
++                d->frames++;
++                return 1;
++            }
++        }
++        d->rx_pos = 0;
++        d->rx_len = d->x->read(d->x->ctx, d->rx, sizeof d->rx);
++        if (d->rx_len) continue;
++        if (d->x->now_ms(d->x->ctx) >= deadline) return 0;
++        d->x->sleep_ms(d->x->ctx, 1);
++    }
++}
++
++/* 等待命令应答时顺手处理的事：补丁通知可能先到，控制器日志和厂商事件不算错。负数表示控制器出事了。 */
++static int note_frame(PbDl *d, const uint8_t *f, uint32_t n, PbPeriEvent *e)
++{
++    e->kind = PbPeriOther;
++    if (f[0] == PbH4Peri) {
++        log_frame(d, f, n);
++        pb_peri_parse(f, n, e);
++        if (e->kind == PbPeriPatchNtf) {
++            if (e->ss == PbSsPeri) d->peri_ntf = e->status == 0 ? 1 : 2;
++            if (e->ss == PbSsTmel) d->tmel_ntf = e->status == 0 ? 1 : 2;
++        } else if (e->kind == PbPeriActivated) {
++            d->activated = 1;
++        } else if (e->kind == PbPeriDump) {
++            return PbErrDump;
++        }
++    } else if (f[0] == PbH4Evt) {
++        if (f[1] == PbEvtHardwareError) {
++            log_frame(d, f, n);
++            return PbErrHwError;
++        }
++        if (pb_frame_crashed(f, n)) {
++            log_frame(d, f, n);
++            return PbErrDump;
++        }
++        if (f[1] == PbEvtLeMeta && n >= 5 && f[3] == PbLeAdvReport) d->adverts += f[4];
++    } else if (f[0] == PbH4Acl) {
++        if (pb_h4_filter_rx(f, n) == PbFilterDrop) d->acl_logs++;
++    }
++    return 0;
++}
++
++/* 等 0x34 的完成或状态事件。 */
++static int peri_wait(PbDl *d, uint16_t opcode, uint8_t sub, PbPeriEvent *e, unsigned ms)
++{
++    const uint64_t deadline = d->x->now_ms(d->x->ctx) + ms;
++    for (;;) {
++        const int got = next_frame(d, deadline);
++        if (!got) return PbErrTimeout;
++        const uint8_t *f = d->h4.buf;
++        const int rc = note_frame(d, f, d->h4.have, e);
++        if (rc) return rc;
++        if (e->kind == PbPeriComplete && e->opcode == opcode && e->sub == sub) return 0;
++        if (e->kind == PbPeriStatus && e->opcode == opcode) return 0;
++        d->ignored++;
++    }
++}
++/* 等补丁通知；*flag 由 note_frame 置位，通知比应答先到也算数。 */
++static int notify_wait(PbDl *d, const uint8_t *flag, unsigned ms)
++{
++    const uint64_t deadline = d->x->now_ms(d->x->ctx) + ms;
++    PbPeriEvent e;
++    while (!*flag) {
++        const int got = next_frame(d, deadline);
++        if (!got) return PbErrTimeout;
++        const int rc = note_frame(d, d->h4.buf, d->h4.have, &e);
++        if (rc) return rc;
++    }
++    return *flag == 1 ? 0 : PbErrStatus;
++}
++static int activated_wait(PbDl *d, unsigned ms)
++{
++    const uint64_t deadline = d->x->now_ms(d->x->ctx) + ms;
++    PbPeriEvent e;
++    while (!d->activated) {
++        const int got = next_frame(d, deadline);
++        if (!got) return PbErrTimeout;
++        const int rc = note_frame(d, d->h4.buf, d->h4.have, &e);
++        if (rc) return rc;
++    }
++    return 0;
++}
++/* 等 Command Complete。sub 小于 0 时只看命令号。 */
++static int hci_wait(PbDl *d, uint16_t opcode, int sub, uint8_t *status, unsigned ms)
++{
++    const uint64_t deadline = d->x->now_ms(d->x->ctx) + ms;
++    PbPeriEvent e;
++    for (;;) {
++        const int got = next_frame(d, deadline);
++        if (!got) return PbErrTimeout;
++        const uint8_t *f = d->h4.buf;
++        const uint32_t n = d->h4.have;
++        const int rc = note_frame(d, f, n, &e);
++        if (rc) return rc;
++        uint16_t op = 0;
++        int s = -1;
++        if (pb_hci_complete(f, n, &op, status, &s) && op == opcode && (sub < 0 || s == sub)) return 0;
++        d->ignored++;
++    }
++}
++/* 发一条 HCI 命令等完成，返回 0 或负数；*status 是状态字节。 */
++static int hci_command(PbDl *d, uint16_t opcode, const uint8_t *params, unsigned plen, uint8_t *status)
++{
++    uint8_t p[PbPacketMax];
++    const unsigned n = pb_hci_command(p, opcode, params, plen);
++    const int rc = send(d, p, n, kWriteMs);
++    if (rc) return rc;
++    return hci_wait(d, opcode, -1, status, kReplyMs);
++}
++
++void pb_dl_init(PbDl *d, const PbXport *x, const PbDlConfig *cfg)
++{
++    pb_zero(d, sizeof *d);
++    d->x = x;
++    if (cfg) d->cfg = *cfg;
++    pb_h4_rx_reset(&d->h4);
++    pb_ibs_init(&d->ibs, PbIbsTriesBoot, 0);
++    d->peri_status = d->tmel_status = 0xff;
++    for (unsigned i = 0; i < PB_RATE_COUNT; ++i) if (kPbRates[i].baud == d->cfg.baud) d->code = kPbRates[i].code;
++}
++
++static int wake_soc(PbDl *d)
++{
++    const PbXport *x = d->x;
++    const uint8_t wake = PbIbsWake;
++    d->ibs.tx = PbIbsAsleep;
++    unsigned action = pb_ibs_want_tx(&d->ibs, x->now_ms(x->ctx));
++    while (d->ibs.tx != PbIbsAwake) {
++        if (action & PbIbsFailed) return PbErrTimeout;
++        /* CTS 不放时这次写在窗口内放弃，算一次没成功的尝试 */
++        if (action & PbIbsSendWake) (void)send(d, &wake, 1, kWakeWriteMs);
++        PbPeriEvent e;
++        const int got = next_frame(d, x->now_ms(x->ctx) + 1);
++        if (got) {
++            const int rc = note_frame(d, d->h4.buf, d->h4.have, &e);
++            if (rc) return rc;
++        }
++        action = pb_ibs_tick(&d->ibs, x->now_ms(x->ctx));
++    }
++    return 0;
++}
++
++int pb_dl_wake(PbDl *d)
++{
++    const int rc = wake_soc(d);
++    say_kx(d, "wake", "fd", d->ibs.wakes_sent, "fc", d->ibs.acks_seen);
++    if (rc) return fail(d, PbStepWake, rc, "no 0xfc from the controller");
++    return done(d, PbStepWake);
++}
++
++static int get_version(PbDl *d, uint8_t ss, PbPeriVersion *v)
++{
++    uint8_t p[PbPacketMax];
++    PbPeriEvent e;
++    int rc = send(d, p, pb_peri_getver(p, ss), kWriteMs);
++    if (!rc) rc = peri_wait(d, PbOpPeriEdl, PbSubGetVer, &e, kReplyMs);
++    if (rc) return rc;
++    if (e.status != 0 || e.ss != ss) return PbErrStatus;
++    return pb_peri_version(d->h4.buf, d->h4.have, v) ? PbErrProtocol : 0;
++}
++
++int pb_dl_version(PbDl *d)
++{
++    int rc = get_version(d, PbSsPeri, &d->peri_version);
++    if (rc) return fail(d, PbStepVersion, rc, "no 0x34 version answer");
++    say_kx(d, "peri version", "product", d->peri_version.product, "soc", d->peri_version.soc);
++    say_kx(d, "peri version", "patch", d->peri_version.patch, "build", d->peri_version.build);
++    return done(d, PbStepVersion);
++}
++
++int pb_dl_hci_probe(PbDl *d)
++{
++    /* 跟踪里 Android 在固件下载完之前从不发 HCI，这一步只为看控制器此刻怎么反应，结果不作判据 */
++    uint8_t status = 0xff;
++    const int rc = hci_command(d, PbOpReset, NULL, 0, &status);
++    say_kx(d, "hci reset probe", "rc", (uint64_t)(int64_t)rc, "status", status);
++    return done(d, PbStepHciProbe);
++}
++
++static int baud_switch(PbDl *d)
++{
++    const PbXport *x = d->x;
++    uint8_t p[PbPacketMax];
++    PbPeriEvent e;
++    if (x->rfr(x->ctx, 0)) return PbErrBaud;
++    int rc = send(d, p, pb_peri_baud(p, d->code), kWriteMs);
++    if (rc) return rc;
++    x->sleep_ms(x->ctx, kBaudSettleMs);
++    if (x->host_baud(x->ctx, d->cfg.baud)) return PbErrBaud;
++    if (x->rfr(x->ctx, 1)) return PbErrBaud;
++    rc = peri_wait(d, PbOpPeriGeneral, PbSubBaud, &e, kReplyMs);
++    if (rc) return rc;
++    if (e.status != 1) say_kx(d, "WARN baud answer", "status", e.status, NULL, 0);   /* HAL 也只是记录 */
++    return 0;
++}
++
++/* 分段下发。ELF 只有最后一段等应答（SKIP_EVT_VSE_CC），NVM 每段都等。 */
++static int download_peri(PbDl *d, uint8_t ss, const uint8_t *data, uint32_t bytes)
++{
++    uint32_t last = 0;
++    const uint32_t count = pb_tlv_segments(bytes, &last);
++    const int each = pb_tlv_wait_each(data, bytes);
++    uint8_t p[PbPacketMax];
++    if (!count) return PbErrArgument;
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t n = i + 1 == count ? last : PbSegmentBytes;
++        int rc = send(d, p, pb_peri_segment(p, ss, data + i * PbSegmentBytes, n), kWriteMs);
++        if (rc) return rc;
++        if (each || i + 1 == count) {
++            PbPeriEvent e;
++            if ((rc = peri_wait(d, PbOpPeriEdl, PbSubDownload, &e, kReplyMs))) return rc;
++            if (e.status != 0) {
++                say_kx(d, "segment refused", "status", e.status, "segment", i);
++                return PbErrStatus;
++            }
++            if (ss == PbSsPeri && e.ss != 0) return PbErrProtocol;   /* TlvDnldSegment：Invalid/wrong Subsystem ID */
++        }
++    }
++    return 0;
++}
++
++static int download_bt(PbDl *d, const uint8_t *data, uint32_t bytes)
++{
++    uint32_t last = 0;
++    const uint32_t count = pb_tlv_segments(bytes, &last);
++    const int each = pb_tlv_wait_each(data, bytes);
++    uint8_t p[PbPacketMax];
++    if (!count) return PbErrArgument;
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t n = i + 1 == count ? last : PbSegmentBytes;
++        int rc = send(d, p, pb_edl_segment(p, data + i * PbSegmentBytes, n), kWriteMs);
++        if (rc) return rc;
++        if (each || i + 1 == count) {
++            uint8_t status = 0xff;
++            if ((rc = hci_wait(d, PbOpEdl, PbEdlDownload, &status, kReplyMs))) return rc;
++            if (status != 0) {
++                say_kx(d, "segment refused", "status", status, "segment", i);
++                return PbErrStatus;
++            }
++        }
++    }
++    return 0;
++}
++
++static int arbitrate(PbDl *d, uint8_t ss, uint8_t *status)
++{
++    uint8_t p[PbPacketMax];
++    PbPeriEvent e;
++    int rc = send(d, p, pb_peri_arbitrate(p, ss), kWriteMs);
++    if (!rc) rc = peri_wait(d, PbOpPeriEdl, PbSubArbitrate, &e, kReplyMs);
++    if (rc) return rc;
++    if (e.ss != ss) return PbErrProtocol;
++    *status = e.status;
++    return 0;
++}
++
++static int patch_peri(PbDl *d)
++{
++    uint8_t p[PbPacketMax];
++    PbPeriEvent e;
++    int rc = arbitrate(d, PbSsPeri, &d->peri_status);
++    if (rc) return rc;
++    say_kx(d, "peri arbitration", "status", d->peri_status, NULL, 0);
++    if (d->peri_status == PbPatchDone) return 0;
++    if (d->peri_status == PbPatchBusy) {
++        if ((rc = notify_wait(d, &d->peri_ntf, kNotifyMs))) return rc;
++        d->peri_status = PbPatchDone;
++        return 0;
++    }
++    if (d->peri_status != PbPatchNone) return PbErrStatus;
++    if ((rc = download_peri(d, PbSsPeri, d->cfg.peri, d->cfg.peri_bytes))) return rc;
++    if ((rc = send(d, p, pb_peri_board_id(p), kWriteMs))) return rc;
++    rc = peri_wait(d, PbOpPeriEdl, PbSubBoardId, &e, kReplyMs);
++    if (rc && rc != PbErrTimeout) return rc;                 /* HAL 取不到板号也继续，只是用默认 NVM */
++    if (!rc && d->h4.have >= 14) say_kx(d, "peri board id", "hi", d->h4.buf[12], "lo", d->h4.buf[13]);
++    if ((rc = download_peri(d, PbSsPeri, d->cfg.peri_nvm, d->cfg.peri_nvm_bytes))) return rc;
++    if ((rc = send(d, p, pb_peri_build_info(p, PbSsPeri), kWriteMs))) return rc;
++    if ((rc = peri_wait(d, PbOpPeriEdl, PbSubBuildInfo, &e, kReplyMs))) return rc;
++    if ((rc = send(d, p, pb_peri_reset(p), kWriteMs))) return rc;
++    if ((rc = peri_wait(d, PbOpPeriGeneral, PbSubReset, &e, kReplyMs))) return rc;
++    if (e.status != 0) say_kx(d, "WARN peri reset", "status", e.status, NULL, 0);        /* HAL 只记录，判据是下面的通知 */
++    if ((rc = notify_wait(d, &d->peri_ntf, kNotifyMs))) return rc;
++    d->peri_status = PbPatchDone;
++    return 0;
++}
++
++static int patch_tmel(PbDl *d)
++{
++    int rc = arbitrate(d, PbSsTmel, &d->tmel_status);
++    if (rc) return rc;
++    say_kx(d, "tmel arbitration", "status", d->tmel_status, NULL, 0);
++    if (d->tmel_status == PbTmelAbsent1 || d->tmel_status == PbTmelAbsent2) return 0;
++    if ((rc = get_version(d, PbSsTmel, &d->tmel_version))) return rc;
++    say_kx(d, "tmel version", "product", d->tmel_version.product, "build", d->tmel_version.build);
++    if (d->tmel_status == PbPatchDone) return 0;
++    if (d->tmel_status == PbPatchBusy) return notify_wait(d, &d->tmel_ntf, kNotifyMs);
++    if (d->tmel_status != PbPatchNone) return PbErrStatus;
++    if ((rc = download_peri(d, PbSsTmel, d->cfg.tmel, d->cfg.tmel_bytes))) return rc;
++    if ((rc = notify_wait(d, &d->tmel_ntf, kNotifyMs))) return rc;
++    d->tmel_status = PbPatchDone;
++    return 0;
++}
++
++static int activate(PbDl *d)
++{
++    uint8_t p[PbPacketMax];
++    PbPeriEvent e;
++    int rc = send(d, p, pb_peri_activate(p, PbSsBt, 1), kWriteMs);
++    if (!rc) rc = peri_wait(d, PbOpPeriGeneral, PbSubActivate, &e, kReplyMs);
++    if (rc) return rc;
++    if (e.status == PbPatchDone) return 0;                  /* ActivateSS：skip waiting for notification event */
++    return activated_wait(d, kNotifyMs);
++}
++
++/* HAL 忽略这几条的结果，这里也只记录。 */
++static void best_effort(PbDl *d, uint16_t opcode, int sub, const uint8_t *packet, unsigned n)
++{
++    uint8_t status = 0xff;
++    int rc = send(d, packet, n, kWriteMs);
++    if (!rc) rc = hci_wait(d, opcode, sub, &status, kReplyMs);
++    if (rc || status) say_kx(d, "WARN optional command", "opcode", opcode, "status", rc ? 0x100u : status);
++}
++
++static int bt_firmware(PbDl *d)
++{
++    uint8_t p[PbPacketMax], status = 0xff;
++    int rc = send(d, p, pb_edl_command(p, PbEdlGetVer), kWriteMs);
++    if (!rc) rc = hci_wait(d, PbOpEdl, PbEdlGetVer, &status, kReplyMs);
++    if (rc) return rc;
++    if (pb_edl_version(d->h4.buf, d->h4.have, &d->edl_version)) return PbErrProtocol;
++    say_kx(d, "edl version", "product", d->edl_version.product, "soc", d->edl_version.soc);
++    if (d->edl_version.soc != PB_SOC_VERSION) say_kx(d, "WARN unexpected soc", "want", PB_SOC_VERSION, NULL, 0);
++    return download_bt(d, d->cfg.bt, d->cfg.bt_bytes);
++}
++
++static int bt_nvm(PbDl *d)
++{
++    uint8_t p[PbPacketMax], status = 0xff;
++    int rc = send(d, p, pb_edl_command(p, PbEdlBoardId), kWriteMs);
++    if (rc) return rc;
++    rc = hci_wait(d, PbOpEdl, PbEdlBoardId, &status, kReplyMs);
++    if (rc && rc != PbErrTimeout) return rc;                 /* 同上 */
++    uint8_t hi = 0, lo = 0;
++    if (!rc && !pb_edl_board_id(d->h4.buf, d->h4.have, &hi, &lo)) say_kx(d, "bt board id", "hi", hi, "lo", lo);
++    return download_bt(d, d->cfg.bt_nvm, d->cfg.bt_nvm_bytes);
++}
++
++static int bt_finish(PbDl *d)
++{
++    uint8_t p[PbPacketMax], status = 0xff;
++    int rc = send(d, p, pb_edl_command(p, PbEdlBuildInfo), kWriteMs);
++    if (!rc) rc = hci_wait(d, PbOpEdl, PbEdlBuildInfo, &status, kReplyMs);
++    if (rc) return rc;
++    const uint8_t *label = NULL;
++    uint32_t bytes = 0;
++    if (!pb_edl_build_label(d->h4.buf, d->h4.have, &label, &bytes)) {
++        char line[160];
++        PbText t;
++        pb_text_start(&t, line, sizeof line);
++        pb_text_str(&t, "[bt] firmware ");
++        pb_text_printable(&t, label, bytes);
++        say(d, line);
++        d->label_ok = (uint8_t)pb_contains(label, bytes, PB_BUILD_LABEL);
++    }
++    /* 下面四条 Android 都发，这里照发，保持字节流相同：附加特性、读 OTP（只读）、日志设置（值 0，关）、CoP 版本 */
++    static const uint8_t addon[] = {PbH4Cmd, 0x1d, 0xfc, 0};
++    static const uint8_t otp[] = {PbH4Cmd, 0x09, 0xfc, 2, 0x00, 0x0a};
++    static const uint8_t logs[] = {PbH4Cmd, 0x17, 0xfc, 2, PbLogSet, 0};
++    static const uint8_t cop[] = {PbH4Cmd, 0x17, 0xfc, 1, PbLogCop};
++    best_effort(d, PbOpAddOn, -1, addon, sizeof addon);
++    best_effort(d, PbOpOtp, -1, otp, sizeof otp);
++    best_effort(d, PbOpLog, PbLogSet, logs, sizeof logs);
++    best_effort(d, PbOpLog, PbLogCop, cop, sizeof cop);
++    if ((rc = hci_command(d, PbOpReset, NULL, 0, &status))) return rc;
++    return status ? PbErrStatus : 0;
++}
++
++int pb_dl_boot(PbDl *d)
++{
++    /* 只改内存副本。波特率写当前实际用的：HAL 总写 0x15，是因为它总切 8 Mbps */
++    PbNvmEdit peri = {d->code, 1, -1, NULL}, bt = {d->code, 1, 0, d->cfg.bdaddr};
++    PbNvmReport report;
++    if (pb_nvm_edit(d->cfg.peri_nvm, d->cfg.peri_nvm_bytes, &peri, &report)) return fail(d, PbStepPeri, PbErrNvm, "peri NVM malformed");
++    if (!report.saw_hci) return fail(d, PbStepPeri, PbErrNvm, "peri NVM without tag 17");
++    if (pb_nvm_edit(d->cfg.bt_nvm, d->cfg.bt_nvm_bytes, &bt, &report)) return fail(d, PbStepBtNvm, PbErrNvm, "BT NVM malformed");
++    if (!report.saw_hci || (d->cfg.bdaddr && !report.saw_addr)) return fail(d, PbStepBtNvm, PbErrNvm, "BT NVM without tag 2 or 17");
++
++    int rc;
++    if (d->cfg.baud != 115200) {
++        if ((rc = baud_switch(d))) return fail(d, PbStepBaud, rc, "baud switch");
++        say_kx(d, "baud switched", "baud", d->cfg.baud, "code", d->code);
++    }
++    if ((rc = done(d, PbStepBaud))) return rc;
++    if ((rc = patch_peri(d))) return fail(d, PbStepPeri, rc, "peripheral patch");
++    if ((rc = done(d, PbStepPeri))) return rc;
++    if ((rc = wake_soc(d))) return fail(d, PbStepTmel, rc, "second wake");
++    if ((rc = patch_tmel(d))) return fail(d, PbStepTmel, rc, "TME-L patch");
++    if ((rc = done(d, PbStepTmel))) return rc;
++    if ((rc = activate(d))) return fail(d, PbStepActive, rc, "activate BT subsystem");
++    if ((rc = done(d, PbStepActive))) return rc;
++    if ((rc = bt_firmware(d))) return fail(d, PbStepBtFw, rc, "BT firmware");
++    if ((rc = done(d, PbStepBtFw))) return rc;
++    if ((rc = bt_nvm(d))) return fail(d, PbStepBtNvm, rc, "BT NVM");
++    if ((rc = done(d, PbStepBtNvm))) return rc;
++    if ((rc = bt_finish(d))) return fail(d, PbStepReset, rc, "HCI reset");
++    return done(d, PbStepReset);
++}
++
++int pb_dl_check(PbDl *d)
++{
++    uint8_t status = 0xff;
++    int rc = hci_command(d, PbOpLocalVersion, NULL, 0, &status);
++    if (rc) return fail(d, PbStepCheck, rc, "Read_Local_Version");
++    const uint8_t *f = d->h4.buf;
++    if (status || d->h4.have < 15) return fail(d, PbStepCheck, PbErrStatus, "Read_Local_Version answer");
++    pb_copy(d->local_version, f + 7, 8);
++    char line[160];
++    PbText t;
++    pb_text_start(&t, line, sizeof line);
++    pb_text_str(&t, "[bt] local version");
++    pb_text_bytes(&t, d->local_version, 8);
++    say(d, line);
++    /* 判据：HCI 0x0e，厂商 0x001d，子版本 0x7e21 */
++    if (d->local_version[0] != 0x0e || d->local_version[4] != 0x1d || d->local_version[5] != 0x00)
++        return fail(d, PbStepCheck, PbErrIdentity, "not the expected controller");
++    if ((rc = hci_command(d, PbOpBdAddr, NULL, 0, &status))) return fail(d, PbStepCheck, rc, "Read_BD_ADDR");
++    if (status || d->h4.have < 13) return fail(d, PbStepCheck, PbErrStatus, "Read_BD_ADDR answer");
++    pb_copy(d->local_addr, d->h4.buf + 7, 6);
++    if (d->cfg.bdaddr) {
++        unsigned same = 0;
++        for (unsigned i = 0; i < 6; ++i) same += d->local_addr[i] == d->cfg.bdaddr[i];
++        if (same != 6) return fail(d, PbStepCheck, PbErrIdentity, "BD address is not the one in tag 2");
++    }
++    if (!d->label_ok) return fail(d, PbStepCheck, PbErrIdentity, "version string lacks " PB_BUILD_LABEL);
++    d->hci_ok = 1;
++    say(d, "[bt] HCI up");
++    return done(d, PbStepCheck);
++}
++
++int pb_dl_handover(PbDl *d)
++{
++    /* Android 在 HCI_Reset 之后、协议栈第一次发送之前发一个 0xfd（跟踪 15.329925）。没有应答 HAL 也往下走，这里也只记录 */
++    const int rc = wake_soc(d);
++    say_kx(d, "handover wake", "fd", d->ibs.wakes_sent, "fc", d->ibs.acks_seen);
++    if (rc && rc != PbErrTimeout) return fail(d, PbStepHandover, rc, "controller failed at the handover");
++    return done(d, PbStepHandover);
++}
++
++int pb_dl_le_scan(PbDl *d, unsigned seconds)
++{
++    const PbXport *x = d->x;
++    /* 事件掩码用跟踪里 Android 的值，默认掩码没开 LE Meta */
++    static const uint8_t mask[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x3d};
++    static const uint8_t le_mask[8] = {0x7f, 0xfe, 0x02, 0x4d, 0x07, 0xf8, 0x07, 0x00};
++    static const uint8_t params[7] = {0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00};   /* 被动，10 ms 间隔和窗口，公共地址，不过滤 */
++    static const uint8_t on[2] = {1, 0}, off[2] = {0, 0};
++    uint8_t status = 0xff;
++    int rc = hci_command(d, PbOpEventMask, mask, sizeof mask, &status);
++    if (!rc) rc = hci_command(d, PbOpLeEventMask, le_mask, sizeof le_mask, &status);
++    if (!rc) rc = hci_command(d, PbOpLeScanParams, params, sizeof params, &status);
++    if (!rc) rc = hci_command(d, PbOpLeScanEnable, on, sizeof on, &status);
++    if (rc) return fail(d, PbStepScan, rc, "LE scan set-up");
++    if (status) return fail(d, PbStepScan, PbErrStatus, "LE scan refused");
++    d->adverts = 0;
++    const uint64_t end = x->now_ms(x->ctx) + (uint64_t)seconds * 1000u;
++    uint64_t report = x->now_ms(x->ctx) + 10000u;
++    for (;;) {
++        const uint64_t now = x->now_ms(x->ctx);
++        if (now >= end) break;
++        PbPeriEvent e;
++        const int got = next_frame(d, now + 100);
++        if (got && (rc = note_frame(d, d->h4.buf, d->h4.have, &e))) return fail(d, PbStepScan, rc, "controller failed during the scan");
++        if (x->now_ms(x->ctx) >= report) {
++            report += 10000u;
++            say_kx(d, "scanning", "adverts", d->adverts, NULL, 0);
++        }
++    }
++    const uint32_t seen = d->adverts;
++    (void)hci_command(d, PbOpLeScanEnable, off, sizeof off, &status);
++    d->adverts = seen;
++    say_kx(d, "scan done", "adverts", d->adverts, "seconds", seconds);
++    return done(d, PbStepScan);
++}
+diff --git a/bsd/dev/pagani_bt/BtDownload.h b/bsd/dev/pagani_bt/BtDownload.h
+new file mode 100644
+index 0000000..1597ab7
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtDownload.h
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* 控制器的引导序列，顺序是本机 HAL 的调用顺序（PeriPatchDLManager::PeriSocInit，PatchDLManager::SocInit），只取事实：
++ *
++ *   握手        0xfd 等 0xfc；0x31 取版本，等 0x34                                                 步 302、303
++ *   换速（可选）RFR 手动关；发设波特率；20 ms；改主机时钟；RFR 还给硬件；读应答                        步 402
++ *   外设        仲裁 ss0；ELF 不逐段等；取板号；NVM 逐段等；取构建信息；复位；等补丁通知               步 403
++ *   TME-L       0xfd 等 0xfc；仲裁 ss3；取版本；ELF；等补丁通知                                     步 404
++ *   激活        ActivateSS(BT)，之后 BT 子系统才响应 HCI                                           步 405
++ *   BT          EDL 取版本；ELF 不逐段等                                                          步 406
++ *               取板号；NVM 逐段等                                                                步 407
++ *               版本串、附加特性、读 OTP、日志设置、CoP 版本、HCI_Reset                              步 408
++ *   校验        Read_Local_Version、Read_BD_ADDR                                                 步 409
++ *   自检        开 LE 被动扫描，数广播                                                             步 501
++ *
++ * Test/replay-hsuart.py 用真固件跑这条序列，把发出的字节和 Android 的跟踪逐条比对。这里不碰硬件，字节都走 PbXport，内核接 GENI，
++ * 测试接控制器模型。失败只返回错误码和一行日志，不 panic，不重试。 */
++#ifndef PAGANI_BT_DOWNLOAD_H
++#define PAGANI_BT_DOWNLOAD_H
++#include <stdint.h>
++#include "BtH4.h"
++#include "BtIbs.h"
++#include "BtTlv.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* 步号：百位是类别。负数的步号表示这一步失败。 */
++enum PbStep {
++    PbStepSurvey = 101, PbStepClocks = 102,
++    PbStepPower = 201, PbStepBtEn = 202,
++    PbStepUart = 301, PbStepWake = 302, PbStepVersion = 303, PbStepHciProbe = 304,
++    PbStepFiles = 401, PbStepBaud = 402, PbStepPeri = 403, PbStepTmel = 404, PbStepActive = 405, PbStepBtFw = 406, PbStepBtNvm = 407,
++    PbStepReset = 408, PbStepCheck = 409,
++    PbStepScan = 501,
++    PbStepHandover = 601,
++};
++enum PbError {
++    PbErrNone = 0, PbErrStopped = -1, PbErrWrite = -2, PbErrTimeout = -3, PbErrStatus = -4, PbErrProtocol = -5, PbErrDump = -6,
++    PbErrHwError = -7, PbErrNvm = -8, PbErrBaud = -9, PbErrArgument = -10, PbErrRail = -11, PbErrRailRead = -12, PbErrLock = -13,
++    PbErrBranch = -14, PbErrRcg = -15, PbErrGeni = -16, PbErrBtEn = -17, PbErrFirmware = -18, PbErrIdentity = -19,
++};
++
++typedef struct {
++    void *ctx;
++    /* 发完才返回，超时返回负数 */
++    int (*write)(void *ctx, const uint8_t *data, uint32_t bytes, unsigned timeout_ms);
++    /* 取走已到的字节，不阻塞，max 至少 256 */
++    uint32_t (*read)(void *ctx, uint8_t *data, uint32_t max);
++    void (*sleep_ms)(void *ctx, unsigned ms);
++    uint64_t (*now_ms)(void *ctx);
++    /* ready 0：RFR 手动未就绪，叫控制器别发；1：交还硬件 */
++    int (*rfr)(void *ctx, int ready);
++    /* 停接收，改 RCG 和分频，开接收 */
++    int (*host_baud)(void *ctx, uint32_t baud);
++    void (*log)(void *ctx, const char *line);
++} PbXport;
++
++typedef struct {
++    uint32_t baud;                  /* 下载用的波特率，115200 表示不换速（kPbRates 里的值） */
++    int stop;                       /* 走完这一步就停（0：不停） */
++    const uint8_t *bdaddr;          /* Tag 2，低字节在前；空指针保留文件里的占位值 */
++    const uint8_t *peri, *tmel, *bt;
++    uint8_t *peri_nvm, *bt_nvm;     /* 可写的内存副本，就地改 */
++    uint32_t peri_bytes, tmel_bytes, bt_bytes, peri_nvm_bytes, bt_nvm_bytes;
++} PbDlConfig;
++
++typedef struct {
++    const PbXport *x;
++    PbDlConfig cfg;
++    PbH4Rx h4;
++    PbIbs ibs;
++    uint8_t rx[256];
++    uint32_t rx_pos, rx_len;
++    int step, error;
++    uint8_t code;                   /* cfg.baud 的波特率码 */
++    uint8_t peri_status, tmel_status, activated, peri_ntf, tmel_ntf;
++    PbPeriVersion peri_version, tmel_version;
++    PbEdlVersion edl_version;
++    uint8_t local_version[8], local_addr[6], label_ok;
++    uint32_t packets, bytes, frames, ignored, acl_logs, log_budget, adverts;
++    int hci_ok;                     /* 步 409 通过 */
++} PbDl;
++
++void pb_dl_init(PbDl *d, const PbXport *x, const PbDlConfig *cfg);
++int pb_dl_wake(PbDl *d);            /* 步 302 */
++int pb_dl_version(PbDl *d);         /* 步 303 */
++int pb_dl_hci_probe(PbDl *d);       /* 步 304：可选，只记录 */
++int pb_dl_boot(PbDl *d);            /* 步 402..408 */
++int pb_dl_check(PbDl *d);           /* 步 409 */
++int pb_dl_le_scan(PbDl *d, unsigned seconds);   /* 步 501 */
++/* 步 601：把控制器交给 bluetoothd 之前再唤一次。下载路径多读的字节在 d->rx[rx_pos..rx_len)，成帧状态在 d->h4，由 BtBridge.c 接着用。 */
++int pb_dl_handover(PbDl *d);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/pagani_bt/BtH4.c b/bsd/dev/pagani_bt/BtH4.c
+new file mode 100644
+index 0000000..1590de5
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtH4.c
+@@ -0,0 +1,158 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++#include "BtH4.h"
++#include "BtTlv.h"
++
++void pb_h4_rx_reset(PbH4Rx *r)
++{
++    r->have = r->need = r->skip = 0;
++    r->junk = r->oversize = r->frames = 0;
++}
++
++/* 头收到第几个字节时能算出总长。 */
++static uint32_t header_bytes(uint8_t type)
++{
++    switch (type) {
++    case PbH4Evt: return 3;                 /* 04 evt plen */
++    case PbH4Sco: return 4;                 /* 03 handle2 plen */
++    case PbH4Acl: return 5;                 /* 02 handle2 len2 */
++    case PbH4Iso: return 5;                 /* 05 handle2 len2（14 位） */
++    case PbH4Peri: return 4;                /* 34 host evt len */
++    default: return 0;
++    }
++}
++static uint32_t total_bytes(const uint8_t *b)
++{
++    switch (b[0]) {
++    case PbH4Evt: return 3u + b[2];
++    case PbH4Sco: return 4u + b[3];
++    case PbH4Acl: return 5u + (uint32_t)(b[3] | (uint32_t)b[4] << 8);
++    case PbH4Iso: return 5u + ((uint32_t)(b[3] | (uint32_t)b[4] << 8) & 0x3fffu);
++    default: return 4u + b[3];              /* 0x34 */
++    }
++}
++
++int pb_h4_rx_byte(PbH4Rx *r, uint8_t byte)
++{
++    if (r->skip) {
++        r->skip--;
++        return PbH4More;
++    }
++    if (r->need && r->have == r->need) r->have = r->need = 0;   /* 上一帧已经交出去了 */
++    if (!r->have) {
++        if (byte == PbIbsWakeAck || byte == PbIbsWake || byte == PbIbsSleep) {
++            r->buf[0] = byte;
++            return PbH4Ibs;
++        }
++        if (!header_bytes(byte)) {
++            r->junk++;
++            return PbH4Junk;
++        }
++    }
++    r->buf[r->have++] = byte;
++    if (!r->need && r->have == header_bytes(r->buf[0])) {
++        r->need = total_bytes(r->buf);
++        if (r->need > sizeof r->buf) {
++            r->skip = r->need - r->have;
++            r->oversize++;
++            r->have = r->need = 0;
++            return PbH4Oversize;
++        }
++    }
++    if (r->need && r->have == r->need) {
++        r->frames++;
++        return PbH4Frame;
++    }
++    return PbH4More;
++}
++
++void pb_h4_tx_reset(PbH4Tx *t)
++{
++    t->have = t->need = t->skip = 0;
++    t->junk = t->oversize = t->packets = 0;
++}
++
++static uint32_t tx_header_bytes(uint8_t type)
++{
++    switch (type) {
++    case PbH4Cmd: return 4;                 /* 01 opcode2 plen */
++    case PbH4Sco: return 4;                 /* 03 handle2 plen */
++    case PbH4Acl: return 5;                 /* 02 handle2 len2 */
++    default: return 0;
++    }
++}
++
++int pb_h4_tx_byte(PbH4Tx *t, uint8_t byte)
++{
++    if (t->skip) {
++        t->skip--;
++        return PbH4More;
++    }
++    if (t->need && t->have == t->need) t->have = t->need = 0;   /* 上一包已经交出去了 */
++    if (!t->have && !tx_header_bytes(byte)) {
++        t->junk++;
++        return PbH4Junk;
++    }
++    t->buf[t->have++] = byte;
++    if (!t->need && t->have == tx_header_bytes(t->buf[0])) {
++        t->need = t->buf[0] == PbH4Acl ? 5u + (uint32_t)(t->buf[3] | (uint32_t)t->buf[4] << 8) : 4u + t->buf[3];
++        if (t->need > sizeof t->buf) {
++            t->skip = t->need - t->have;
++            t->oversize++;
++            t->have = t->need = 0;
++            return PbH4Oversize;
++        }
++    }
++    if (t->need && t->have == t->need) {
++        t->packets++;
++        return PbH4Frame;
++    }
++    return PbH4More;
++}
++
++int pb_h4_filter_rx(const uint8_t *f, uint32_t bytes)
++{
++    if (!bytes) return PbFilterBad;
++    switch (f[0]) {
++    case PbH4Peri:
++        return PbFilterDrop;
++    case PbH4Evt:
++        if (bytes < 3) return PbFilterBad;
++        return f[1] == PbEvtVendor ? PbFilterDrop : PbFilterPass;
++    case PbH4Acl:
++        if (bytes < 5) return PbFilterBad;
++        return (uint32_t)(f[1] | (uint32_t)f[2] << 8) == PbDebugHandle ? PbFilterDrop : PbFilterPass;
++    case PbH4Sco:
++        return PbFilterPass;
++    default:
++        return PbFilterBad;                 /* 含 ISO：bluetoothd 的 H4 接收不认类型 5，留在内核层挡掉 */
++    }
++}
++
++int pb_h4_filter_tx(const uint8_t *p, uint32_t bytes, uint8_t *reply, uint32_t *reply_bytes, uint16_t *vendor_opcode)
++{
++    if (reply_bytes) *reply_bytes = 0;
++    if (bytes < 2) return PbFilterBad;
++    switch (p[0]) {
++    case PbH4Cmd: {
++        if (bytes < 4 || bytes != 4u + p[3]) return PbFilterBad;
++        if ((p[2] & 0xfc) != 0xfc) return PbFilterPass;
++        if (vendor_opcode) *vendor_opcode = (uint16_t)(p[1] | (uint16_t)p[2] << 8);
++        if (reply && reply_bytes) {
++            /* Command Complete：1 个命令额度，原命令号，状态 0x01（未知命令） */
++            const uint8_t answer[7] = {PbH4Evt, PbEvtCommandComplete, 4, 1, p[1], p[2], 1};
++            for (unsigned i = 0; i < sizeof answer; ++i) reply[i] = answer[i];
++            *reply_bytes = sizeof answer;
++        }
++        return PbFilterAnswered;
++    }
++    case PbH4Acl:
++        if (bytes < 5 || bytes != 5u + (uint32_t)(p[3] | (uint32_t)p[4] << 8)) return PbFilterBad;
++        return PbFilterPass;
++    case PbH4Sco:
++        if (bytes < 4 || bytes != 4u + p[3]) return PbFilterBad;
++        return PbFilterPass;
++    default:
++        return PbFilterBad;
++    }
++}
+diff --git a/bsd/dev/pagani_bt/BtH4.h b/bsd/dev/pagani_bt/BtH4.h
+new file mode 100644
+index 0000000..6fd076a
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtH4.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* H4 成帧和过滤层。UART 上除了标准 H4 包，还混着 IBS 单字节、0x34 外设事件、控制器日志，这些都不能交给协议栈。
++ *
++ * 接收：字节流切成帧（只有帧边界上的 0xfc/0xfd/0xfe 才是 IBS，帧里的同样数值是数据），pb_h4_filter_rx 决定上交还是丢：
++ *   丢弃 0x34 外设事件、ACL 句柄 0x2edc 的控制器日志、0xff 厂商事件。bluetoothd 的 H4 接收只认包类型 1..4，别的字节进重同步。
++ * 发送：pb_h4_filter_tx 解析协议栈写来的一包。OGF 0x3f 的厂商命令一律不下发，就地回 Command Complete 状态 0x01：博通和高通的
++ *   厂商命令共用 0xfcxx，高通 0xfc00 是下载、0xfc0b 是 NVM、0xfc14 是写地址，透传可能写坏运行状态。HCI_Reset 照常透传。
++ * 协议栈的写端是流套接字：一包可能分几次来，几包也可能粘在一起，pb_h4_tx_byte 先切成包，再过滤。
++ * 阶段 4（BtBridge.h）走这里接 bluetoothd，阶段 2、3 的内核线程也走这里成帧。 */
++#ifndef PAGANI_BT_H4_H
++#define PAGANI_BT_H4_H
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {PbH4FrameMax = 2048};                 /* 控制器 ACL 上限 1024，日志包更短 */
++enum {PbH4More, PbH4Ibs, PbH4Frame, PbH4Junk, PbH4Oversize};
++
++typedef struct {
++    uint8_t buf[PbH4FrameMax];
++    uint32_t have, need, skip;              /* need：这一帧总长，0 表示头还没收齐；skip：超长帧还要吃掉的字节 */
++    uint32_t junk, oversize, frames;
++} PbH4Rx;
++
++void pb_h4_rx_reset(PbH4Rx *r);
++/* 喂一个字节。PbH4Ibs：这个字节是 IBS（在 r->buf[0]）。PbH4Frame：r->buf[0..r->have) 是完整一帧，下一次喂字节时清掉。 */
++int pb_h4_rx_byte(PbH4Rx *r, uint8_t byte);
++
++typedef struct {
++    uint8_t buf[PbH4FrameMax];
++    uint32_t have, need, skip;
++    uint32_t junk, oversize, packets;
++} PbH4Tx;
++
++void pb_h4_tx_reset(PbH4Tx *t);
++/* 协议栈写来的一个字节。包头只认 1、2、3，别的字节计数跳过。PbH4Frame：t->buf[0..t->have) 是完整一包，下一次喂字节时清掉。 */
++int pb_h4_tx_byte(PbH4Tx *t, uint8_t byte);
++
++enum {PbFilterPass, PbFilterDrop, PbFilterAnswered, PbFilterBad};
++enum {PbDebugHandle = 0x2edc};
++/* frame 是接收到的完整一帧。 */
++int pb_h4_filter_rx(const uint8_t *frame, uint32_t bytes);
++/* packet 是协议栈写来的一包（含 H4 类型字节）。PbFilterAnswered：不下发，把 *reply_bytes 字节的 reply（至少 7 字节）交回协议栈，
++ * *vendor_opcode 记下命令号备查。PbFilterBad：包不完整或类型不认识，丢掉。 */
++int pb_h4_filter_tx(const uint8_t *packet, uint32_t bytes, uint8_t *reply, uint32_t *reply_bytes, uint16_t *vendor_opcode);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/pagani_bt/BtIbs.c b/bsd/dev/pagani_bt/BtIbs.c
+new file mode 100644
+index 0000000..4b8041d
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtIbs.c
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++#include "BtIbs.h"
++#include "BtTlv.h"
++#include "BtUtil.h"
++
++void pb_ibs_init(PbIbs *s, unsigned max_tries, int sleep_enabled)
++{
++    pb_zero(s, sizeof *s);
++    s->tx = PbIbsAsleep;
++    s->max_tries = (uint16_t)max_tries;
++    s->sleep_enabled = sleep_enabled ? 1 : 0;
++}
++
++unsigned pb_ibs_want_tx(PbIbs *s, uint64_t now_ms)
++{
++    if (s->tx == PbIbsAwake) {
++        s->idle_at = 0;                      /* 发送途中不算空闲 */
++        return PbIbsTxReady;
++    }
++    if (s->tx == PbIbsWaking) return 0;
++    s->tx = PbIbsWaking;
++    s->tries = 1;
++    s->retry_at = now_ms + PbIbsRetryMs;
++    s->wakes_sent++;
++    return PbIbsSendWake;
++}
++
++void pb_ibs_tx_done(PbIbs *s, uint64_t now_ms)
++{
++    if (s->tx == PbIbsAwake) s->idle_at = now_ms + PbIbsIdleMs;
++}
++
++unsigned pb_ibs_rx(PbIbs *s, uint8_t byte, uint64_t now_ms)
++{
++    switch (byte) {
++    case PbIbsWakeAck:
++        s->acks_seen++;
++        if (s->tx != PbIbsWaking) {
++            s->stray_acks++;
++            return 0;
++        }
++        s->tx = PbIbsAwake;
++        s->idle_at = now_ms + PbIbsIdleMs;
++        return PbIbsTxReady;
++    case PbIbsWake:
++        s->wakes_seen++;
++        s->peer_awake = 1;
++        s->acks_sent++;
++        return PbIbsSendAck;
++    case PbIbsSleep:
++        s->sleeps_seen++;
++        s->peer_awake = 0;
++        return 0;
++    default:
++        return 0;
++    }
++}
++
++unsigned pb_ibs_tick(PbIbs *s, uint64_t now_ms)
++{
++    if (s->tx == PbIbsWaking && now_ms >= s->retry_at) {
++        if (s->tries >= s->max_tries) {
++            s->tx = PbIbsAsleep;
++            s->failures++;
++            return PbIbsFailed;
++        }
++        s->tries++;
++        s->retry_at = now_ms + PbIbsRetryMs;
++        s->wakes_sent++;
++        return PbIbsSendWake;
++    }
++    if (s->tx == PbIbsAwake && s->sleep_enabled && s->idle_at && now_ms >= s->idle_at) {
++        s->tx = PbIbsAsleep;
++        s->idle_at = 0;
++        s->sleeps_sent++;
++        return PbIbsSendSleep;
++    }
++    return 0;
++}
+diff --git a/bsd/dev/pagani_bt/BtIbs.h b/bsd/dev/pagani_bt/BtIbs.h
+new file mode 100644
+index 0000000..6d3306a
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtIbs.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* 带内睡眠（IBS）状态机，事实来自本机 HAL 的 IbsHandler 和 hsuart 跟踪，不含 GPL 代码。两个方向各管各的：
++ *   主机发送方向：睡着时要发数据，先发 0xfd，等 0xfc；0xfd 每 10 ms 重发一次（StartWackTimer），最多 tries 次；
++ *                 空闲 250 ms 发 0xfe 睡下（InitInt、StartIdleTimer）。这一步留到功耗阶段，sleep_enabled 默认 0，先常醒。
++ *   控制器发送方向：它发 0xfd，主机回 0xfc，它发 0xfe 表示它不再发了。
++ * 所以控制器发 0xfe 不代表主机要重新唤醒它：跟踪 15.399870 收到 fe 之后，15.523526 主机直接发数据，控制器接着回 fd。
++ * 纯状态机：不碰硬件，不看时钟，调用方把时间传进来，再按返回的动作位去发字节。 */
++#ifndef PAGANI_BT_IBS_H
++#define PAGANI_BT_IBS_H
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {PbIbsAsleep, PbIbsWaking, PbIbsAwake};
++/* 动作位 */
++enum {PbIbsSendWake = 1, PbIbsSendAck = 2, PbIbsSendSleep = 4, PbIbsTxReady = 8, PbIbsFailed = 16};
++enum {PbIbsRetryMs = 10, PbIbsIdleMs = 250, PbIbsTriesHal = 176, PbIbsTriesBoot = 10};
++
++typedef struct {
++    uint8_t tx, peer_awake, sleep_enabled;
++    uint16_t tries, max_tries;
++    uint64_t retry_at, idle_at;
++    uint32_t wakes_sent, acks_sent, sleeps_sent, acks_seen, wakes_seen, sleeps_seen, stray_acks, failures;
++} PbIbs;
++
++void pb_ibs_init(PbIbs *s, unsigned max_tries, int sleep_enabled);
++/* 有数据要发。Awake：PbIbsTxReady。睡着：PbIbsSendWake，转到 Waking。Waking：没有动作，等应答。 */
++unsigned pb_ibs_want_tx(PbIbs *s, uint64_t now_ms);
++/* 一发完：重置空闲计时。 */
++void pb_ibs_tx_done(PbIbs *s, uint64_t now_ms);
++/* 收到一个 IBS 字节（0xfc/0xfd/0xfe）。0xfc 在 Waking 时返回 PbIbsTxReady；0xfd 返回 PbIbsSendAck。 */
++unsigned pb_ibs_rx(PbIbs *s, uint8_t byte, uint64_t now_ms);
++/* 定时：Waking 到点重发（超过次数 PbIbsFailed，回到 Asleep）；开了 sleep_enabled 时 Awake 空闲到点发 0xfe。 */
++unsigned pb_ibs_tick(PbIbs *s, uint64_t now_ms);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/pagani_bt/BtTlv.c b/bsd/dev/pagani_bt/BtTlv.c
+new file mode 100644
+index 0000000..9397189
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtTlv.c
+@@ -0,0 +1,318 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++#include "BtTlv.h"
++#include "BtUtil.h"
++
++static uint16_t le16(const uint8_t *p) {return (uint16_t)(p[0] | (uint16_t)p[1] << 8);}
++static uint32_t le32(const uint8_t *p) {return (uint32_t)le16(p) | (uint32_t)le16(p + 2) << 16;}
++static uint32_t le24(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;}
++
++/* 0x31 帧头：31 00 opcode len subop */
++static void peri_header(uint8_t *out, uint16_t opcode, uint8_t length, uint8_t sub)
++{
++    out[0] = PbH4PeriCmd;                   /* 发送方向的包类型是 0x31，接收方向才是 0x34 */
++    out[1] = 0;
++    out[2] = (uint8_t)opcode;
++    out[3] = (uint8_t)(opcode >> 8);
++    out[4] = length;
++    out[5] = sub;
++}
++
++unsigned pb_peri_getver(uint8_t *out, uint8_t ss)
++{
++    peri_header(out, PbOpPeriEdl, 2, PbSubGetVer);
++    out[6] = ss;
++    return 7;
++}
++unsigned pb_peri_baud(uint8_t *out, uint8_t code)
++{
++    peri_header(out, PbOpPeriGeneral, 2, PbSubBaud);
++    out[6] = code;
++    return 7;
++}
++unsigned pb_peri_arbitrate(uint8_t *out, uint8_t ss)
++{
++    peri_header(out, PbOpPeriEdl, 3, PbSubArbitrate);
++    out[6] = ss;
++    out[7] = 0;
++    return 8;
++}
++unsigned pb_peri_board_id(uint8_t *out)
++{
++    peri_header(out, PbOpPeriEdl, 1, PbSubBoardId);
++    return 6;
++}
++unsigned pb_peri_build_info(uint8_t *out, uint8_t ss)
++{
++    peri_header(out, PbOpPeriEdl, 2, PbSubBuildInfo);
++    out[6] = ss;
++    return 7;
++}
++unsigned pb_peri_reset(uint8_t *out)
++{
++    peri_header(out, PbOpPeriGeneral, 1, PbSubReset);
++    return 6;
++}
++unsigned pb_peri_activate(uint8_t *out, uint8_t ss, uint8_t action)
++{
++    peri_header(out, PbOpPeriGeneral, 3, PbSubActivate);
++    out[6] = ss;
++    out[7] = action;
++    return 8;
++}
++unsigned pb_peri_segment(uint8_t *out, uint8_t ss, const uint8_t *data, unsigned bytes)
++{
++    peri_header(out, PbOpPeriEdl, (uint8_t)(bytes + 3), PbSubDownload);
++    out[6] = ss;
++    out[7] = (uint8_t)bytes;
++    pb_copy(out + PbPeriHeader, data, bytes);
++    return PbPeriHeader + bytes;
++}
++unsigned pb_edl_command(uint8_t *out, uint8_t sub)
++{
++    out[0] = PbH4Cmd;
++    out[1] = (uint8_t)PbOpEdl;
++    out[2] = (uint8_t)(PbOpEdl >> 8);
++    out[3] = 1;
++    out[4] = sub;
++    return 5;
++}
++unsigned pb_edl_segment(uint8_t *out, const uint8_t *data, unsigned bytes)
++{
++    out[0] = PbH4Cmd;
++    out[1] = (uint8_t)PbOpEdl;
++    out[2] = (uint8_t)(PbOpEdl >> 8);
++    out[3] = (uint8_t)(bytes + 2);
++    out[4] = PbEdlDownload;
++    out[5] = (uint8_t)bytes;
++    pb_copy(out + PbEdlHeader, data, bytes);
++    return PbEdlHeader + bytes;
++}
++unsigned pb_hci_command(uint8_t *out, uint16_t opcode, const uint8_t *params, unsigned plen)
++{
++    out[0] = PbH4Cmd;
++    out[1] = (uint8_t)opcode;
++    out[2] = (uint8_t)(opcode >> 8);
++    out[3] = (uint8_t)plen;
++    if (plen) pb_copy(out + 4, params, plen);
++    return 4 + plen;
++}
++
++uint32_t pb_tlv_segments(uint32_t bytes, uint32_t *last)
++{
++    const uint32_t remainder = bytes % PbSegmentBytes, count = bytes / PbSegmentBytes + (remainder ? 1 : 0);
++    if (last) *last = !bytes ? 0 : remainder ? remainder : PbSegmentBytes;
++    return count;
++}
++
++int pb_tlv_wait_each(const uint8_t *data, uint32_t bytes)
++{
++    if (bytes >= 4 && data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') return 0;
++    if (bytes >= 15 && data[0] == 1 && data[14] == 3) return 0;
++    return 1;
++}
++
++/* 走一遍 TLV。edit 为空时只校验边界。 */
++static int nvm_walk(uint8_t *d, uint32_t bytes, const PbNvmEdit *edit, PbNvmReport *report)
++{
++    uint32_t p = 0, end = bytes;
++    if (bytes < 4) return -1;
++    if (d[0] == PbTlvContainer) {
++        const uint32_t declared = le24(d + 1);
++        if (declared > bytes - 4) return -2;
++        p = 4;
++        end = 4 + declared;
++    }
++    while (end - p >= 5) {
++        const uint8_t type = d[p];
++        const uint32_t length = le24(d + p + 1);
++        if (length > end - p - 4) return -3;
++        const uint32_t stop = p + 4 + length;
++        if (type == PbTlvNvm) {
++            uint32_t q = p + 4;
++            while (stop - q >= 12) {
++                const uint16_t tag = le16(d + q), size = le16(d + q + 2);
++                uint8_t *data = d + q + 12;
++                if (size > stop - q - 12) return -4;
++                if (report) report->tags++;
++                if (tag == PbTagBdAddr && size >= 6) {
++                    if (report) report->saw_addr = 1;
++                    if (edit && edit->bdaddr) pb_copy(data, edit->bdaddr, 6);
++                } else if (tag == PbTagHci && size >= 2) {
++                    if (report) report->saw_hci = 1;
++                    if (edit && edit->baud_code >= 0) data[1] = (uint8_t)edit->baud_code;
++                } else if (tag == PbTagDeepSleep && size >= 2) {
++                    if (report) report->saw_sleep = 1;
++                    if (edit && edit->sibs >= 0) data[1] = (uint8_t)(edit->sibs ? data[1] | 1u : data[1] & 0xfeu);
++                } else if (tag == PbTagAsd && size >= 1) {
++                    if (report) report->saw_asd = 1;
++                    if (edit && edit->asd >= 0) data[0] = (uint8_t)(edit->asd ? data[0] | 1u : data[0] & 0xfeu);
++                }
++                q += 12u + size;
++            }
++        }
++        p = stop;
++    }
++    return 0;
++}
++
++int pb_nvm_edit(uint8_t *nvm, uint32_t bytes, const PbNvmEdit *edit, PbNvmReport *report)
++{
++    PbNvmReport local;
++    pb_zero(&local, sizeof local);
++    if (!nvm || !edit) return -1;
++    int rc = nvm_walk(nvm, bytes, NULL, NULL);      /* 全部校验过才动字节 */
++    if (rc) return rc;
++    rc = nvm_walk(nvm, bytes, edit, &local);
++    if (report) *report = local;
++    return rc;
++}
++
++uint32_t pb_nvm_wrap(uint8_t *out, const uint8_t *nvm, uint32_t nvm_bytes, const uint8_t *cal, uint32_t cal_bytes)
++{
++    const uint32_t total = nvm_bytes + cal_bytes;
++    out[0] = PbTlvContainer;
++    out[1] = (uint8_t)total;
++    out[2] = (uint8_t)(total >> 8);
++    out[3] = (uint8_t)(total >> 16);
++    pb_copy(out + 4, nvm, nvm_bytes);
++    pb_copy(out + 4 + nvm_bytes, cal, cal_bytes);
++    return total + 4;
++}
++
++/* a[0]=34 a[1]=00 a[2]=ff a[3]=len a[4]=f0 a[5]=kind。ReadHciEvent/GetVsHciEvent/ReadVsAsyncEvent 的读法。 */
++void pb_peri_parse(const uint8_t *a, uint32_t bytes, PbPeriEvent *e)
++{
++    pb_zero(e, sizeof *e);
++    e->kind = PbPeriOther;
++    if (bytes < 6 || a[0] != PbH4Peri || a[2] != 0xff) return;
++    const uint8_t kind = a[5];
++    if (a[4] == 0xf0 && kind == 2 && bytes >= 8) {
++        e->kind = PbPeriActivated;
++        e->ss = a[6];
++        e->action = a[7];
++    } else if (a[4] == 0xf0 && kind == 3 && bytes >= 8) {
++        e->kind = PbPeriPatchNtf;
++        e->status = a[6];
++        e->ss = a[7];
++    } else if (a[4] == 0xf0 && (kind == 4 || kind == 5 || kind == 7)) {
++        e->kind = PbPeriDump;
++    } else if (kind == 1 && bytes >= 11) {
++        e->kind = PbPeriComplete;
++        e->opcode = le16(a + 7);
++        e->status = a[9];
++        e->sub = a[10];
++        if (bytes >= 12) e->ss = a[11];
++    } else if (kind == 0 && bytes >= 10) {
++        e->kind = PbPeriStatus;
++        e->status = a[6];
++        e->opcode = le16(a + 8);
++    }
++}
++
++int pb_frame_crashed(const uint8_t *f, uint32_t bytes)
++{
++    if (!bytes) return 0;
++    if (f[0] == PbH4Peri) {
++        PbPeriEvent e;
++        pb_peri_parse(f, bytes, &e);
++        return e.kind == PbPeriDump;
++    }
++    return f[0] == PbH4Evt && bytes >= 5 && f[1] == PbEvtVendor && f[3] == 1 && (f[4] & 0xfe) == 8;
++}
++
++int pb_peri_version(const uint8_t *a, uint32_t bytes, PbPeriVersion *v)
++{
++    pb_zero(v, sizeof *v);
++    if (bytes < 20) return -1;
++    v->product = le32(a + 12);
++    v->patch = le16(a + 16);
++    v->build = le16(a + 18);
++    if (bytes >= 24 && a[3] != 10) {
++        v->soc = le32(a + 20);
++        v->has_soc = 1;
++    }
++    if (bytes >= 25) v->security = a[24];
++    return 0;
++}
++
++int pb_hci_complete(const uint8_t *f, uint32_t bytes, uint16_t *opcode, uint8_t *status, int *sub)
++{
++    if (bytes < 7 || f[0] != PbH4Evt || f[1] != PbEvtCommandComplete) return 0;
++    if (opcode) *opcode = le16(f + 4);
++    if (status) *status = f[6];
++    if (sub) *sub = (f[5] & 0xfc) == 0xfc && bytes >= 8 ? f[7] : -1;
++    return 1;
++}
++
++int pb_edl_version(const uint8_t *f, uint32_t bytes, PbEdlVersion *v)
++{
++    pb_zero(v, sizeof *v);
++    if (bytes < 21) return -1;
++    v->product = le32(f + 9);
++    v->patch = le16(f + 13);
++    v->build = le16(f + 15);
++    v->soc = le32(f + 17);
++    return 0;
++}
++
++int pb_edl_board_id(const uint8_t *f, uint32_t bytes, uint8_t *hi, uint8_t *lo)
++{
++    if (bytes < 11 || f[2] <= 7 || f[8] != 2) return -1;
++    *hi = f[9];
++    *lo = f[10];
++    return 0;
++}
++
++int pb_edl_build_label(const uint8_t *f, uint32_t bytes, const uint8_t **text, uint32_t *length)
++{
++    if (bytes < 9 || (uint32_t)f[8] > bytes - 9) return -1;
++    *text = f + 9;
++    *length = f[8];
++    return 0;
++}
++
++static unsigned phase_of_step(unsigned step)
++{
++    switch (step) {
++    case 101: case 102: case 201: case 202: case 301: case 302: case 303: case 304: return 1;
++    case 401: case 402: case 403: case 404: case 405: case 406: case 407: case 408: case 409: return 2;
++    case 501: return 3;
++    default: return 0;
++    }
++}
++
++void pb_arg_parse(unsigned value, PbArg *a)
++{
++    a->phase = 0;
++    a->baud = 115200;
++    a->stop = 0;
++    a->stand_in = 0;
++    if (value >= 1 && value <= 4) {
++        a->phase = value;
++    } else if (value == 23 || value == 28 || value == 33 || value == 38 || value == 43 || value == 48) {
++        a->phase = value / 10;
++        a->baud = value % 10 == 3 ? 3000000 : 8000000;
++    } else if (value == 40) {
++        a->phase = 4;
++        a->stand_in = 1;
++    } else if (value >= 100) {
++        a->phase = phase_of_step(value);
++        if (a->phase) a->stop = (int)value;
++    }
++}
++
++int pb_bdaddr_from_seed(uint64_t seed, uint8_t m[6])
++{
++    if (!seed) return 0;
++    uint64_t h = 0xcbf29ce484222325ull ^ 0x42u;   /* 和 Wi-Fi 的 FNV-1a 差一个盐，两个地址不相同 */
++    for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xff)) * 0x100000001b3ull;
++    for (unsigned i = 0; i < 6; ++i) m[i] = (uint8_t)(h >> (8 * i));
++    if (m[2] == 0x9e && m[1] == 0x8b && m[0] < 0x40) m[2] ^= 1;
++    return 1;
++}
++
++void pb_bdaddr_written(const uint8_t wire[6], uint8_t written[6])
++{
++    for (unsigned i = 0; i < 6; ++i) written[i] = wire[5 - i];
++}
+diff --git a/bsd/dev/pagani_bt/BtTlv.h b/bsd/dev/pagani_bt/BtTlv.h
+new file mode 100644
+index 0000000..9fc466c
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtTlv.h
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* 下载协议的纯函数：0x31 外设帧、HCI EDL 帧、243 字节 TLV 分段、NVM 的内存改写、控制器事件的解析、启动参数和本机地址。没有状态、
++ * 不碰硬件，全部字节和 Android 的 hsuart 跟踪比对过（Test/replay-hsuart.py）。
++ *
++ * 帧结构来自本机 HAL 的反编译（PeriPatchDLManager、PatchDLManager），只取事实：
++ *   发送  31 00 | opcode 小端 | len | subop | ss ...        0xfff0 外设 EDL，0xfff1 外设通用
++ *         01 00 fc | len | subop ...                      HCI EDL（统一命令接口）
++ *   接收  34 00 ff | len | f0 | kind ...                  kind 0 状态，1 完成，2 激活完成，3 补丁通知，4/5/7 转储
++ *         04 0e | plen | 01 | opcode 小端 | status | subop ...
++ * 接收格式这边没有亲眼见过：跟踪在 15.11 s 之前的 RX 全丢了，0x34 的布局只来自 HAL 的解析代码，第一轮上机要原样记录。 */
++#ifndef PAGANI_BT_TLV_H
++#define PAGANI_BT_TLV_H
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    PbSegmentBytes = 243,                   /* TlvDnldReq：每段 243 字节 */
++    PbPeriHeader = 8, PbEdlHeader = 6,
++    PbPacketMax = 300,                      /* 够放最长的 251 字节段 */
++    PbOpPeriEdl = 0xfff0, PbOpPeriGeneral = 0xfff1,
++    PbSubDownload = 0x06, PbSubGetVer = 0x05, PbSubArbitrate = 0x08, PbSubBuildInfo = 0x09, PbSubBoardId = 0x0a,
++    PbSubBaud = 0x02, PbSubReset = 0x03, PbSubActivate = 0x00,
++    PbSsPeri = 0, PbSsBt = 1, PbSsTmel = 3,
++    PbPatchNone = 0, PbPatchBusy = 11, PbPatchDone = 23,
++    PbTmelAbsent1 = 5, PbTmelAbsent2 = 6,
++    PbOpEdl = 0xfc00, PbEdlDownload = 0x1e, PbEdlGetVer = 0x19, PbEdlBuildInfo = 0x20, PbEdlBoardId = 0x23,
++    PbOpAddOn = 0xfc1d, PbOpOtp = 0xfc09, PbOpLog = 0xfc17, PbLogSet = 0x14, PbLogCop = 0x19,
++    PbOpReset = 0x0c03, PbOpLocalVersion = 0x1001, PbOpBdAddr = 0x1009, PbOpEventMask = 0x0c01, PbOpLeEventMask = 0x2001,
++    PbOpLeScanParams = 0x200b, PbOpLeScanEnable = 0x200c,
++    PbOpHostCompleted = 0x0c35,             /* Host_Number_Of_Completed_Packets：规范里没有应答事件 */
++    PbOpErroneousData = 0x0c5b,             /* Write_Default_Erroneous_Data_Reporting：bluetoothd 初始化表最后一步（0x1008d4640 第 25 项） */
++    PbH4Cmd = 1, PbH4Acl = 2, PbH4Sco = 3, PbH4Evt = 4, PbH4Iso = 5, PbH4PeriCmd = 0x31, PbH4Peri = 0x34,
++    PbIbsWakeAck = 0xfc, PbIbsWake = 0xfd, PbIbsSleep = 0xfe,
++    PbEvtCommandComplete = 0x0e, PbEvtCommandStatus = 0x0f, PbEvtHardwareError = 0x10, PbEvtLeMeta = 0x3e, PbEvtVendor = 0xff,
++    PbLeAdvReport = 0x02,
++    PbTagBdAddr = 2, PbTagHci = 17, PbTagDeepSleep = 27, PbTagAsd = 174,
++    PbTlvNvm = 2, PbTlvContainer = 4,
++};
++
++/* ---- 发送帧：写进 out（至少 PbPacketMax 字节），返回长度 ---- */
++unsigned pb_peri_getver(uint8_t *out, uint8_t ss);                /* 31 00 f0 ff 02 05 ss */
++unsigned pb_peri_baud(uint8_t *out, uint8_t code);                /* 31 00 f1 ff 02 02 code */
++unsigned pb_peri_arbitrate(uint8_t *out, uint8_t ss);             /* 31 00 f0 ff 03 08 ss 00 */
++unsigned pb_peri_board_id(uint8_t *out);                          /* 31 00 f0 ff 01 0a：HAL 只发 6 字节，ss 不发 */
++unsigned pb_peri_build_info(uint8_t *out, uint8_t ss);            /* 31 00 f0 ff 02 09 ss */
++unsigned pb_peri_reset(uint8_t *out);                             /* 31 00 f1 ff 01 03：同上只发 6 字节 */
++unsigned pb_peri_activate(uint8_t *out, uint8_t ss, uint8_t action);   /* 31 00 f1 ff 03 00 ss action */
++unsigned pb_peri_segment(uint8_t *out, uint8_t ss, const uint8_t *data, unsigned bytes);
++unsigned pb_edl_command(uint8_t *out, uint8_t sub);               /* 01 00 fc 01 sub */
++unsigned pb_edl_segment(uint8_t *out, const uint8_t *data, unsigned bytes);
++/* 一条 HCI 命令：01 opcode 小端 plen params */
++unsigned pb_hci_command(uint8_t *out, uint16_t opcode, const uint8_t *params, unsigned plen);
++
++/* ---- 分段 ---- */
++/* 文件切成多少段；*last 是最后一段的字节数。0 字节返回 0。 */
++uint32_t pb_tlv_segments(uint32_t bytes, uint32_t *last);
++/* 这个文件是不是每段都要等应答：ELF（以及 event_handling=3 的 TLV 补丁）只等最后一段，NVM 每段都等。 */
++int pb_tlv_wait_each(const uint8_t *data, uint32_t bytes);
++
++/* ---- NVM ---- */
++typedef struct {
++    int baud_code;              /* 写进 Tag 17 data[1]；负数不动 */
++    int sibs;                   /* Tag 27 data[1] bit 0：1 置位，0 清除，负数不动 */
++    int asd;                    /* Tag 174 data[0] bit 0：同上，HAL 默认属性 false，清除 */
++    const uint8_t *bdaddr;      /* Tag 2 的 6 字节，低字节在前；空指针不动 */
++} PbNvmEdit;
++typedef struct {uint16_t tags; uint8_t saw_addr, saw_hci, saw_sleep, saw_asd;} PbNvmReport;
++/* 改内存副本，绝不写回分区。只改 TLV 类型 2 的块，开头是类型 4 容器时跳过 4 字节头。文件是不可信数据，越界返回负数且不留半截：
++ * 先走一遍只校验，再走一遍改。 */
++int pb_nvm_edit(uint8_t *nvm, uint32_t bytes, const PbNvmEdit *edit, PbNvmReport *report);
++/* HAL 的校准容器：04 len24 + NVM + 校准。out 至少 nvm_bytes + cal_bytes + 4。XNU 读不到校准文件，正常路径不走这里，只有跟踪回放用。 */
++uint32_t pb_nvm_wrap(uint8_t *out, const uint8_t *nvm, uint32_t nvm_bytes, const uint8_t *cal, uint32_t cal_bytes);
++
++/* ---- 事件解析 ---- */
++enum {PbPeriOther, PbPeriStatus, PbPeriComplete, PbPeriActivated, PbPeriPatchNtf, PbPeriDump};
++typedef struct {
++    uint8_t kind;
++    uint8_t status;             /* 状态/完成的状态字节；通知里的状态 */
++    uint8_t sub;
++    uint8_t ss;                 /* 完成事件的 a[11]；通知、激活里的子系统 */
++    uint8_t action;
++    uint16_t opcode;
++} PbPeriEvent;
++/* frame 是一整包 0x34（含 34 00 两字节）。长度不够的算 PbPeriOther。 */
++void pb_peri_parse(const uint8_t *frame, uint32_t bytes, PbPeriEvent *event);
++/* frame 是收到的一整帧。1：控制器自己崩了，0x34 转储事件，或 0xff 厂商事件里的崩溃转储（ReadHciEvent 的判法）。 */
++int pb_frame_crashed(const uint8_t *frame, uint32_t bytes);
++typedef struct {uint32_t product, soc; uint16_t patch, build; uint8_t security; uint8_t has_soc;} PbPeriVersion;
++int pb_peri_version(const uint8_t *frame, uint32_t bytes, PbPeriVersion *version);
++
++/* frame 是一整包 HCI 事件（含 04）。Command Complete 时返回 1，并给出 opcode、状态；厂商命令的 subop 在 *sub（没有时 -1）。 */
++int pb_hci_complete(const uint8_t *frame, uint32_t bytes, uint16_t *opcode, uint8_t *status, int *sub);
++typedef struct {uint32_t product, soc; uint16_t patch, build;} PbEdlVersion;
++int pb_edl_version(const uint8_t *frame, uint32_t bytes, PbEdlVersion *version);
++/* 取板号应答：*hi 是 data[0]，*lo 是 data[1]。 */
++int pb_edl_board_id(const uint8_t *frame, uint32_t bytes, uint8_t *hi, uint8_t *lo);
++/* 版本串：*text 指进 frame，*length 是字节数。 */
++int pb_edl_build_label(const uint8_t *frame, uint32_t bytes, const uint8_t **text, uint32_t *length);
++
++/* ---- 启动参数 pagani-bt=N ---- */
++typedef struct {unsigned phase; uint32_t baud; int stop; int stand_in;} PbArg;   /* phase 0：关 */
++/* 1、2、3、4：跑到这个阶段结束，4 之后留着给 bluetoothd。23、28、33、38、43、48：第二位是下载用的 Mbps。40：阶段 4 的替身，
++ * stand_in 为 1，不碰硬件（BtBridge.h）。101..501：跑到这一步停（一个参数省字节）。其余都是关。 */
++void pb_arg_parse(unsigned value, PbArg *arg);
++
++/* 从 /chosen/unique-chip-id 派生的固定地址（低字节在前）：每台手机固定、每次开机相同，手机自己的地址在 Modem NV 里读不到。
++ * 避开保留的 LAP 0x9e8b00..0x9e8b3f。seed 为 0 时返回 0，不给地址。 */
++int pb_bdaddr_from_seed(uint64_t seed, uint8_t address[6]);
++/* 线上的低字节在前换成书写顺序：local-mac-address 和 /chosen/mac-address-bluetooth0 第一个字节是最高字节（bluetoothd 按 %02x:... 顺序打印）。 */
++void pb_bdaddr_written(const uint8_t wire[6], uint8_t written[6]);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/pagani_bt/BtUtil.h b/bsd/dev/pagani_bt/BtUtil.h
+new file mode 100644
+index 0000000..bf91091
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtUtil.h
+@@ -0,0 +1,130 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* 可移植源码的小工具：内核（没有 C 库）和主机测试都能编。文本拼接用来生成单行日志 "[bt] ..."，绝不写出缓冲区，也总是留下结尾 0。
++ * 取自 PaganiWifi WifiUtil.h，名字改成 pb_ 前缀（两个驱动在同一个归档里）。 */
++#ifndef PAGANI_BT_UTIL_H
++#define PAGANI_BT_UTIL_H
++#include <stddef.h>
++#include <stdint.h>
++
++static inline void pb_copy(void *to, const void *from, size_t n)
++{
++    uint8_t *d = (uint8_t *)to;
++    const uint8_t *s = (const uint8_t *)from;
++    for (size_t i = 0; i < n; ++i) d[i] = s[i];
++}
++static inline void pb_zero(void *to, size_t n)
++{
++    uint8_t *d = (uint8_t *)to;
++    for (size_t i = 0; i < n; ++i) d[i] = 0;
++}
++static inline size_t pb_strlen(const char *s, size_t max)
++{
++    size_t n = 0;
++    while (s && n < max && s[n]) ++n;
++    return n;
++}
++static inline int pb_streq(const char *a, const char *b)
++{
++    size_t i = 0;
++    if (!a || !b) return 0;
++    for (; a[i] && b[i]; ++i) if (a[i] != b[i]) return 0;
++    return a[i] == b[i];
++}
++/* 在 hay 的前 n 字节里找 needle（以 0 结尾）。 */
++static inline int pb_contains(const uint8_t *hay, size_t n, const char *needle)
++{
++    const size_t m = pb_strlen(needle, 64);
++    if (!m || n < m) return 0;
++    for (size_t i = 0; i + m <= n; ++i) {
++        size_t k = 0;
++        while (k < m && hay[i + k] == (uint8_t)needle[k]) ++k;
++        if (k == m) return 1;
++    }
++    return 0;
++}
++
++typedef struct {
++    char *buf;
++    size_t size, used;
++} PbText;
++
++static inline void pb_text_start(PbText *t, char *buf, size_t size)
++{
++    t->buf = buf;
++    t->size = size;
++    t->used = 0;
++    if (size) buf[0] = 0;
++}
++static inline void pb_text_char(PbText *t, char c)
++{
++    if (t->used + 1 < t->size) {
++        t->buf[t->used++] = c;
++        t->buf[t->used] = 0;
++    }
++}
++static inline void pb_text_str(PbText *t, const char *s)
++{
++    for (size_t i = 0; s && s[i]; ++i) pb_text_char(t, s[i]);
++}
++/* 最多 n 个字符，不可打印的写成 '.'。 */
++static inline void pb_text_printable(PbText *t, const uint8_t *s, size_t n)
++{
++    for (size_t i = 0; s && i < n && s[i]; ++i) pb_text_char(t, s[i] >= 32 && s[i] < 127 ? (char)s[i] : '.');
++}
++static inline void pb_text_udec(PbText *t, uint64_t v)
++{
++    char digits[20];
++    unsigned n = 0;
++    do {
++        digits[n++] = (char)('0' + v % 10);
++        v /= 10;
++    } while (v && n < sizeof digits);
++    while (n) pb_text_char(t, digits[--n]);
++}
++static inline void pb_text_dec(PbText *t, int64_t v)
++{
++    if (v < 0) {
++        pb_text_char(t, '-');
++        pb_text_udec(t, (uint64_t)0 - (uint64_t)v);
++    } else {
++        pb_text_udec(t, (uint64_t)v);
++    }
++}
++/* 带 0x 前缀，不补零。 */
++static inline void pb_text_hex(PbText *t, uint64_t v)
++{
++    char digits[16];
++    unsigned n = 0;
++    do {
++        digits[n++] = "0123456789abcdef"[v & 15];
++        v >>= 4;
++    } while (v && n < sizeof digits);
++    pb_text_str(t, "0x");
++    while (n) pb_text_char(t, digits[--n]);
++}
++/* " key=" 加值。 */
++static inline void pb_text_kd(PbText *t, const char *key, int64_t v)
++{
++    pb_text_char(t, ' ');
++    pb_text_str(t, key);
++    pb_text_char(t, '=');
++    pb_text_dec(t, v);
++}
++static inline void pb_text_kx(PbText *t, const char *key, uint64_t v)
++{
++    pb_text_char(t, ' ');
++    pb_text_str(t, key);
++    pb_text_char(t, '=');
++    pb_text_hex(t, v);
++}
++/* 字节按两位十六进制连写，空格分隔，写不下时截断。 */
++static inline void pb_text_bytes(PbText *t, const uint8_t *data, size_t n)
++{
++    for (size_t i = 0; i < n; ++i) {
++        pb_text_char(t, ' ');
++        pb_text_char(t, "0123456789abcdef"[data[i] >> 4]);
++        pb_text_char(t, "0123456789abcdef"[data[i] & 15]);
++    }
++}
++#endif
+diff --git a/bsd/dev/pagani_bt/LICENSE b/bsd/dev/pagani_bt/LICENSE
+new file mode 100644
+index 0000000..4c2bb85
+--- /dev/null
++++ b/bsd/dev/pagani_bt/LICENSE
+@@ -0,0 +1,51 @@
++Copyright (c) 2026, UniXNU contributors. All rights reserved.
++
++SPDX-License-Identifier: BSD-2-Clause-Patent
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice,
++   this list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++Subject to the terms and conditions of this license, each copyright holder
++and contributor hereby grants to those receiving rights under this license
++a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++(except for failure to satisfy the conditions of this license) patent
++license to make, have made, use, offer to sell, sell, import, and otherwise
++transfer this software, where such license applies only to those patent
++claims, already acquired or hereafter acquired, licensable by such copyright
++holder or contributor that are necessarily infringed by:
++
++(a) their Contribution(s) (the licensed copyrights of copyright holders and
++    non-copyrightable additions of contributors, in source or binary form)
++    alone; or
++
++(b) combination of their Contribution(s) with the work of authorship to
++    which such Contribution(s) was added by such copyright holder or
++    contributor, if, at the time the Contribution is added, such addition
++    causes such combination to be necessarily infringed. The patent license
++    shall not apply to any other combinations which include the
++    Contribution.
++
++Except as expressly stated above, no rights or licenses from any copyright
++holder or contributor is granted under this license, whether expressly, by
++implication, estoppel or otherwise.
++
++DISCLAIMER
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
++LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++POSSIBILITY OF SUCH DAMAGE.
+diff --git a/bsd/dev/pagani_bt/PaganiBtBoard.h b/bsd/dev/pagani_bt/PaganiBtBoard.h
+new file mode 100644
+index 0000000..36e9a89
+--- /dev/null
++++ b/bsd/dev/pagani_bt/PaganiBtBoard.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Pandora (Xiaomi 17 Pro, SM8850) replacement for UniXNU-Pagani-Drivers drivers/PaganiBt/PaganiBtBoard.h
++ * (revision 3d570b7653bf9831def8fe49b339b42990508d83). Only the constants BtDownload.c uses; the hardware side
++ * (power, clocks, GENI) stays in bsd/dev/pandora_bt.c. Same peach Bluetooth SoC as the OnePlus 13T. */
++#ifndef PAGANI_BT_BOARD_H
++#define PAGANI_BT_BOARD_H
++#include <stdint.h>
++
++/* Chip identity: Pandora logs SoC version 40210200 (same as PaganiBt's PB_SOC_VERSION). */
++#define PB_SOC_VERSION 0x40210200u
++#define PB_PRODUCT_ID 0x21u
++/* Pandora's PERI build info answers "BTFW.GANGES.2.0-01584-ROM" (k72 log); the OnePlus 13T label is BTFW.BRAHMA. */
++#define PB_BUILD_LABEL "BTFW.GANGES"
++
++/* Baud table as PaganiBt; Pandora level 21 runs at 115200 (no switch), so only the code 0x00 row is used. */
++typedef struct {uint32_t baud, rcgHz; uint8_t source, div2x; uint16_t m, n; uint8_t seDiv, code;} PbRate;
++static const PbRate kPbRates[4] = {
++    {115200, 7372800, 6, 2, 384, 15625, 4, 0x00},
++    {3000000, 48000000, 6, 2, 4, 25, 1, 0x0e},
++    {3200000, 51200000, 6, 2, 64, 375, 1, 0x11},
++    {8000000, 128000000, 1, 2, 16, 75, 1, 0x15},
++};
++#define PB_RATE_COUNT 4u
++#endif
+diff --git a/bsd/dev/pandora_bt.c b/bsd/dev/pandora_bt.c
+index c17bca4..da735e8 100644
+--- a/bsd/dev/pandora_bt.c
++++ b/bsd/dev/pandora_bt.c
+@@ -113,6 +113,7 @@
+ 
+ #include <kern/kalloc.h>
+ #include "qcom/FatVolume.h"
++#include "pagani_bt/BtDownload.h"   /* k73: level 21, UniXNU PaganiBt boot sequence (BSD-2-Clause-Patent) */
+ 
+ /*
+  * Pandora port (k63): the firmware is read at run time from this phone's own partitions instead of a generated
+@@ -5041,6 +5042,176 @@ bt_peri_bulk_drain(unsigned window_ms, const char *what)
+ 	pandora_log_sync();
+ }
+ 
++/*
++ * Level 21 (k73): the controller boot sequence of UniXNU-Pagani-Drivers PaganiBt (BtDownload.c, BSD-2-Clause-Patent,
++ * revision 3d570b7, vendored in bsd/dev/pagani_bt/), which follows the HAL's own order (PeriPatchDLManager::PeriSocInit,
++ * PatchDLManager::SocInit): PERI patch -> PERI reset -> wait PERI patch notification -> wake -> TME-L arbitration,
++ * version, download -> wait TME-L patch notification -> ActivateSS(BT) -> EDL GetVer -> BT firmware -> board id ->
++ * BT NVM -> build info -> HCI_Reset -> Read_Local_Version / Read_BD_ADDR. Levels 19/20 replayed a trace instead and
++ * sent ActivateSS first and never waited for the TME-L notification; k72 showed the ROM dumping as soon as BT
++ * firmware started without TME-L. Only the transport below is Pandora's: the proven level 8 UART at 115200 (no baud
++ * switch in this first run, so the NVM tag 17 baud code stays 0x00 and the whole download is about 37 s).
++ */
++static uint64_t
++bt21_now_ms(void *ctx)
++{
++	uint64_t ns;
++
++	(void)ctx;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000ull;
++}
++
++static void
++bt21_sleep_ms(void *ctx, unsigned ms)
++{
++	(void)ctx;
++	bt_sleep(ms * 1000u);
++}
++
++/* As bt_uart_tx_long, but every wait is bounded by the engine's timeout instead of the 2 ms that only fits 4 Mbps,
++ * and nothing is printed per frame (about 1,800 frames). */
++static int
++bt21_write(void *ctx, const uint8_t *data, uint32_t bytes, unsigned timeout_ms)
++{
++	unsigned depth = (bt_rd(BT_W_SE, SE_HW_PARAM0) >> 24) & 0x3fu, chunk, written = 0;
++	uint64_t deadline = bt21_now_ms(ctx) + timeout_ms;
++
++	if (!depth)
++		depth = 16u;
++	if (depth < 8u)
++		depth = 8u;
++	if (depth > 64u)
++		depth = 64u;
++	chunk = depth - 2u;
++	if (!bytes)
++		return 0;
++	while (bt_rd(BT_W_SE, SE_STATUS) & GENI_STATUS_M_ACTIVE) {
++		if (bt21_now_ms(ctx) > deadline) {
++			printf("PANDORA BT: level 21 write: previous TX still active\n");
++			return -2;
++		}
++		delay(10);
++	}
++	bt_wr(BT_W_SE, SE_M_IRQ_CLR, 0xffffffffu);
++	bt_wr(BT_W_SE, SE_TX_WM, 2);
++	bt_wr(BT_W_SE, SE_TX_TRANS_LEN, bytes);
++	bt_wr(BT_W_SE, SE_M_CMD0, 1u << 27);   /* UART_START_TX */
++	while (written < bytes) {
++		unsigned n = bytes - written < chunk ? bytes - written : chunk;
++
++		while (!(bt_rd(BT_W_SE, SE_M_IRQ) & M_TX_WM)) {
++			if (bt21_now_ms(ctx) > deadline) {
++				printf("PANDORA BT: level 21 write: watermark lost at %u/%u bytes (irq %#x)\n",
++				    written, bytes, bt_rd(BT_W_SE, SE_M_IRQ));
++				bt_tx_abort_settle();
++				return -2;
++			}
++			delay(10);
++		}
++		for (unsigned k = 0; k < n; k++)
++			bt_wr(BT_W_SE, SE_TX_FIFO, data[written + k]);   /* one byte per word */
++		written += n;
++		bt_wr(BT_W_SE, SE_M_IRQ_CLR, M_TX_WM);
++	}
++	while (!(bt_rd(BT_W_SE, SE_M_IRQ) & M_CMD_DONE)) {
++		if (bt21_now_ms(ctx) > deadline) {
++			printf("PANDORA BT: level 21 write: command not done (irq %#x status %#x)\n",
++			    bt_rd(BT_W_SE, SE_M_IRQ), bt_rd(BT_W_SE, SE_STATUS));
++			bt_tx_abort_settle();
++			return -2;
++		}
++		delay(10);
++	}
++	bt_wr(BT_W_SE, SE_M_IRQ_CLR, M_CMD_DONE);
++	return 0;
++}
++
++/* Non-blocking: whatever bytes the RX FIFO holds (one byte per word, as bt_rx_exact). */
++static uint32_t
++bt21_read(void *ctx, uint8_t *data, uint32_t max)
++{
++	uint32_t n = 0;
++
++	(void)ctx;
++	while (n < max && (bt_rd(BT_W_SE, SE_RX_FIFO_ST) & 0x1ffffffu))
++		data[n++] = (uint8_t)bt_rd(BT_W_SE, SE_RX_FIFO);
++	return n;
++}
++
++/* Only the baud switch uses these; level 21 stays at 115200 (cfg.baud 115200 skips the switch). */
++static int
++bt21_rfr(void *ctx, int ready)
++{
++	(void)ctx; (void)ready;
++	return 0;
++}
++
++static int
++bt21_host_baud(void *ctx, uint32_t baud)
++{
++	(void)ctx;
++	return baud == 115200u ? 0 : -1;
++}
++
++static void
++bt21_log(void *ctx, const char *line)
++{
++	(void)ctx;
++	printf("PANDORA BT: L21 %s\n", line);
++}
++
++static uint8_t bt21_peri_nvm[BT_NVM_MAX], bt21_bt_nvm[BT_NVM_MAX];   /* the engine edits NVM copies in place */
++static PbDl bt21_dl;
++
++static int
++bt_level21(void)
++{
++	static const PbXport x = {
++		.ctx = NULL, .write = bt21_write, .read = bt21_read, .sleep_ms = bt21_sleep_ms, .now_ms = bt21_now_ms,
++		.rfr = bt21_rfr, .host_baud = bt21_host_baud, .log = bt21_log,
++	};
++	PbDlConfig cfg;
++	PbDl *d = &bt21_dl;
++	uint64_t t0 = bt21_now_ms(NULL);
++	int rc;
++
++	if (pandora_peri_nvm_bin_len > sizeof(bt21_peri_nvm) || pandora_peri_tmel_nvm_len > sizeof(bt21_bt_nvm)) {
++		printf("PANDORA BT: level 21: NVM larger than its copy\n");
++		return EINVAL;
++	}
++	memcpy(bt21_peri_nvm, pandora_peri_nvm_bin, pandora_peri_nvm_bin_len);
++	memcpy(bt21_bt_nvm, pandora_peri_tmel_nvm, pandora_peri_tmel_nvm_len);
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.baud = 115200;
++	cfg.peri = pandora_peri_fw_mbn;            cfg.peri_bytes = pandora_peri_fw_mbn_len;     /* gngperifw20.mbn */
++	cfg.peri_nvm = bt21_peri_nvm;              cfg.peri_nvm_bytes = pandora_peri_nvm_bin_len; /* gngperinv20.bin */
++	cfg.tmel = pandora_peri_tmel_elf;          cfg.tmel_bytes = pandora_peri_tmel_elf_len;   /* tmel_peach_20.elf */
++	cfg.bt = pandora_peri_tmel_mbn;            cfg.bt_bytes = pandora_peri_tmel_mbn_len;     /* gngbtfw20.mbn */
++	cfg.bt_nvm = bt21_bt_nvm;                  cfg.bt_nvm_bytes = pandora_peri_tmel_nvm_len;  /* gngbtnv20.bin */
++	printf("PANDORA BT: level 21: PaganiBt boot sequence at 115200 (peri %u + nvm %u, tmel %u, bt %u + nvm %u B)\n",
++	    cfg.peri_bytes, cfg.peri_nvm_bytes, cfg.tmel_bytes, cfg.bt_bytes, cfg.bt_nvm_bytes);
++	pandora_log_sync();
++	pb_dl_init(d, &x, &cfg);
++	rc = pb_dl_wake(d);
++	if (!rc)
++		rc = pb_dl_version(d);
++	if (!rc)
++		rc = pb_dl_boot(d);
++	if (!rc)
++		rc = pb_dl_check(d);
++	printf("PANDORA BT: level 21 %s: step %d error %d after %llu ms (peri status %u, tmel status %u, activated %u, "
++	    "frames %u, ignored %u)\n", rc ? "FAILED" : "PASS (HCI up)", d->step, d->error,
++	    bt21_now_ms(NULL) - t0, d->peri_status, d->tmel_status, d->activated, d->frames, d->ignored);
++	pandora_log_sync();
++	if (!rc) {
++		rc = pb_dl_le_scan(d, 5);
++		printf("PANDORA BT: level 21 LE passive scan 5 s: result %d, %u advertising report(s)\n", rc, d->adverts);
++		pandora_log_sync();
++	}
++	return rc ? EIO : 0;
++}
++
+ /* Level 20 orchestrator: after the level-19 download chain passes, reset
+  * the PERI, then replay the Android trace's three map phases in order. */
+ extern unsigned pandora_wifi_tme_status;       /* k69, PeachWlfw.c: 0 not tried, 1 accepted, 2 failed */
+@@ -5403,7 +5574,12 @@ bt_thread(void *arg, wait_result_t result)
+ 		}
+ 		if (bt_level >= 8) {
+ 			int err = bt_uart_init(115200, false);
+-			if (!err) {
++			if (!err && bt_level == 21) {
++				/* k73: PaganiBt's HAL-order boot sequence on the level 8 UART; none of the level 9..20 probes. */
++				bt_uart_dump();
++				err = bt_level21();
++				bt_uart_dump();
++			} else if (!err) {
+ 				bt_uart_dump();
+ 				err = bt_peri_probe();
+ 				if (!err && bt_level >= 16) {
+@@ -5482,8 +5658,8 @@ pandora_bt_init(void)
+ 	if (!bt_level) {
+ 		return;
+ 	}
+-	if (bt_level < 1 || bt_level > 20) {
+-		printf("PANDORA BT: unsupported pandora_bt=%d (expected 1..20)\n", bt_level);
++	if (bt_level < 1 || bt_level > 21) {
++		printf("PANDORA BT: unsupported pandora_bt=%d (expected 1..21)\n", bt_level);
+ 		return;
+ 	}
+ 	thread_t thread;
