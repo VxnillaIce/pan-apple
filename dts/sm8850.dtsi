@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Qualcomm SM8850. Values from the pandora Android device tree (/cpus, /soc/interrupt-controller@17000000,
+// /soc/timer, /soc/psci). Two clusters: cpu@0-cpu@500 (capacity-dmips-mhz 0x700) and cpu@10000-cpu@10100 (0x766).
+/ {
+    compatible = "qcom,sm8850";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        timebase-frequency = <19200000>;
+        cpu0: cpu@0 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x0>; };
+        cpu1: cpu@100 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x100>; };
+        cpu2: cpu@200 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x200>; };
+        cpu3: cpu@300 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x300>; };
+        cpu4: cpu@400 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x400>; };
+        cpu5: cpu@500 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x500>; };
+        cpu6: cpu@10000 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x10000>; };
+        cpu7: cpu@10100 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x10100>; };
+    };
+
+    psci { compatible = "arm,psci-1.0"; method = "smc"; };
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        gic: interrupt-controller@17000000 {
+            compatible = "arm,gic-v3";
+            unixnu,adt-name = "intc";
+            reg = <0 0x17000000 0 0x10000>, <0 0x17080000 0 0x200000>;
+            #interrupt-cells = <4>;
+            #address-cells = <0>;
+            interrupt-controller;
+            redistributor-stride = <0 0x40000>;
+        };
+    };
+};

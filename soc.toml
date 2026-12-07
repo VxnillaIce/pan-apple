@@ -1,0 +1,13 @@
+"schema_version" = 2
+
+["soc"]
+"name" = "sm8850"
+"description" = "Qualcomm SM8850 (Snapdragon 8 Elite Gen 5, canoe)"
+# Hardware values come from the Xiaomi 17 Pro (pandora) Android live device tree, not from a mainline tree:
+# no mainline SM8850 tree is pinned yet.
+"source_repository" = "local:pandora android-live.dtb"
+"source_revision" = "android.dts (out/rear-display/android.dts)"
+
+["components"]
+# No GPU component: Adreno 840 has no UniXNU implementation (Adreno740 is SM8550 only).
+"include" = ["ArmCpu", "ArmDTPlatform"]
