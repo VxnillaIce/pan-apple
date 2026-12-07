@@ -1,0 +1,78 @@
+name: Pandora iOS 27 XNU (native, no prelink)
+
+# Compiles the patched open-source XNU for the pandora board with Apple clang (the Linux clang lacks the 4-argument
+# __ptrauth that arm64e headers use). Only the native kernel and the fileset reference are uploaded: no Apple kext
+# is linked in. The prelink against the iPhone18,1 kernelcache runs locally (`./unixnu build prelink`).
+on:
+  push:
+    branches: [unixnu/ios27]
+    paths: ['.github/workflows/pandora-xnu27.yml', '.pandora-build']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pandora-xnu27
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+      DEFCONFIG: pandora_ios27_defconfig
+      WORK: out/pandora/ios-27.0.1-24A446/pandora_ios27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: unixnu/device-pandora
+          path: device
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Install host tools
+        run: |
+          brew install llvm lld dtc
+          command -v unifdef >/dev/null || { brew install unifdef; echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"; }
+      - name: Toolchain
+        run: |
+          sw_vers; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; clang --version | head -n 1
+      - name: Configure and fetch
+        run: |
+          ./unixnu defconfig "$DEFCONFIG" -D device
+          ./unixnu fetch -D device
+      - name: Build kernel (no prelink)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build kernel --skip-prelink -D device
+      - name: Collect the open-source outputs
+        if: always()
+        run: |
+          mkdir -p upload
+          for f in build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf \
+                   build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf; do
+            [ -f "$WORK/tree/$f" ] && { mkdir -p "upload/$(dirname "$f")"; cp "$WORK/tree/$f" "upload/$f"; }
+          done
+          mkdir -p upload/logs; cp -r "$WORK/logs/." upload/logs/ 2>/dev/null || true
+          (cd upload && find . -type f -name 'mach.*' -exec shasum -a 256 {} + > SHA256SUMS) || true
+          ls -laR upload | head -40
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: pandora-xnu27-native
+          path: upload
+          retention-days: 7
