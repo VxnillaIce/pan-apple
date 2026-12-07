@@ -1,6 +1,6 @@
 # k79-k81: sweetiolog logs property reads; pandora_exitlog=name logs exit status/reason, the user backtrace (k80) and, at the exit() syscall, x0/x1/x19-x22/fp/lr plus strings at x19-x22 (k81).
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index cbff06e..300c8cb 100644
+index cbff06e..ac38832 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -1428,10 +1428,53 @@ os_fault_with_payload(struct proc *cur_proc,
@@ -30,10 +30,10 @@ index cbff06e..300c8cb 100644
 +		return;
 +	}
 +	printf("EXITREGS %s pid %d rval %d: x0 %#llx x1 %#llx x19 %#llx x20 %#llx x21 %#llx x22 %#llx fp %#llx lr %#llx\n",
-+	    p->p_comm, proc_getpid(p), rval, ts.__x[0], ts.__x[1], ts.__x[19], ts.__x[20], ts.__x[21], ts.__x[22],
-+	    (uint64_t)ts.__fp, (uint64_t)ts.__lr);
++	    p->p_comm, proc_getpid(p), rval, ts.x[0], ts.x[1], ts.x[19], ts.x[20], ts.x[21], ts.x[22],
++	    (uint64_t)ts.fp, (uint64_t)ts.lr);
 +	for (int r = 19; r <= 22; r++) {
-+		uint64_t a = ts.__x[r];
++		uint64_t a = ts.x[r];
 +		char str[96];
 +		size_t done = 0;
 +		if (a < 0x100000000ull || a > 0x0000000fffffffffull) {
