@@ -1,0 +1,294 @@
+# k65: second disk /dev/ufsdata0 (minor 1) from /chosen pandora-data-extents + pandora-data-blocks (the pinned 64 GiB /data/local/tmp/pandora-ios-data.img); I/O confined to its extents, which may not overlap the root or log file.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 93f828c..568e448 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -162,6 +162,19 @@ static unsigned pl_next;
+ static uint64_t pl_blocks;
+ static bool pl_inside(uint64_t lba, uint64_t count);
+ static bool pl_map(uint64_t blk, uint64_t *lba, uint64_t *run);
++/*
++ * k65: a second pinned file, the iOS data disk ufsdata0 (minor 1): /chosen pandora-data-extents +
++ * pandora-data-blocks, the same {file, part, count} triples. Its I/O, like the root's, stays inside
++ * its own extents; it may not overlap the root, log or pack files.
++ */
++#define PD_MAX_EXTENTS 2048
++static struct { uint64_t file, part, count; } pd_ext[PD_MAX_EXTENTS];
++static unsigned pd_next;
++static uint64_t pd_blocks;
++static uint32_t pd_secsize = DEV_BSIZE;
++static bool pd_inside(uint64_t lba, uint64_t count);
++static bool pd_map(uint64_t blk, uint64_t *lba, uint64_t *run);
++#define UFS_IS_DATA(dev) (minor(dev) == 1)
+ #endif
+ 
+ /* Device LBA of root block lblk; *run = blocks left in that extent. */
+@@ -204,7 +217,7 @@ fx_write_allowed(uint64_t lba, uint64_t count)
+ 		return false;
+ 	}
+ #if defined(PANDORA)
+-	if (pl_inside(lba, count)) {
++	if (pl_inside(lba, count) || pd_inside(lba, count)) {
+ 		return true;
+ 	}
+ #endif
+@@ -389,6 +402,100 @@ pl_load_extents(void)
+ 	pl_blocks = want;
+ 	printf("PANDORA LOG: log file in userdata: %u extents, %llu blocks\n", pl_next, pl_blocks);
+ }
++
++static bool
++pd_map(uint64_t blk, uint64_t *lba, uint64_t *run)
++{
++	unsigned lo = 0, hi = pd_next;          /* file order: binary search */
++	while (lo < hi) {
++		unsigned mid = lo + (hi - lo) / 2;
++		if (blk < pd_ext[mid].file) {
++			hi = mid;
++		} else if (blk - pd_ext[mid].file >= pd_ext[mid].count) {
++			lo = mid + 1;
++		} else {
++			uint64_t off = blk - pd_ext[mid].file;
++			*lba = fx_part_first + pd_ext[mid].part + off;
++			*run = pd_ext[mid].count - off;
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++pd_inside(uint64_t lba, uint64_t count)
++{
++	for (unsigned i = 0; i < pd_next; i++) {
++		uint64_t first = fx_part_first + pd_ext[i].part;
++		if (lba >= first && lba - first < pd_ext[i].count && count <= pd_ext[i].count - (lba - first)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++pd_overlaps(uint64_t part, uint64_t count)
++{
++	for (unsigned j = 0; j < fx_next; j++) {
++		if (part < fx_ext[j].part + fx_ext[j].count && fx_ext[j].part < part + count) {
++			return true;
++		}
++	}
++	for (unsigned j = 0; j < pl_next; j++) {
++		if (part < pl_ext[j].part + pl_ext[j].count && pl_ext[j].part < part + count) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* After fx_load_extents and pl_load_extents. Without the property there is no ufsdata0. */
++static void
++pd_load_extents(void)
++{
++	DTEntry chosen;
++	uint64_t const *ext = NULL, *blocks = NULL;
++	unsigned int size = 0, bsize = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-data-extents", (void const **)&ext, &size) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-data-blocks", (void const **)&blocks, &bsize) != kSuccess ||
++	    bsize != sizeof(uint64_t) || size == 0 || size % (3 * sizeof(uint64_t)) ||
++	    size / (3 * sizeof(uint64_t)) > PD_MAX_EXTENTS) {
++		printf("PANDORA DATA: no pandora-data-extents in /chosen: no ufsdata0\n");
++		return;
++	}
++	unsigned n = size / (3 * sizeof(uint64_t));
++	uint64_t want = *blocks, pos = 0;
++	for (unsigned i = 0; i < n && pos < want; i++) {
++		uint64_t file = ext[3 * i], part = ext[3 * i + 1], count = ext[3 * i + 2];
++		if (file != pos || count == 0 || part >= fx_part_blocks || count > fx_part_blocks - part) {
++			printf("PANDORA DATA: bad extent %u\n", i);
++			pd_next = 0;
++			return;
++		}
++		count = MIN(count, want - pos);
++		if (pd_overlaps(part, count)) {
++			printf("PANDORA DATA: extent %u overlaps the root or log file\n", i);
++			pd_next = 0;
++			return;
++		}
++		pd_ext[pd_next].file = file;
++		pd_ext[pd_next].part = part;
++		pd_ext[pd_next].count = count;
++		pd_next++;
++		pos += count;
++	}
++	if (pos != want || want == 0) {
++		pd_next = 0;
++		printf("PANDORA DATA: extents cover 0x%llx of 0x%llx blocks\n", pos, want);
++		return;
++	}
++	pd_blocks = want;
++	printf("PANDORA DATA: data file in userdata: %u extents, %llu blocks (%llu MiB)\n", pd_next, pd_blocks,
++	    pd_blocks * UFS_BLOCK >> 20);
++}
+ #endif /* PANDORA */
+ #endif
+ 
+@@ -742,14 +849,32 @@ sweet_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __
+ 	return 0;
+ }
+ 
++#if !(defined(FUXI) && defined(PANDORA))
++/* k65: other boards have no data disk. */
++#define UFS_IS_DATA(dev) 0
++static const uint64_t pd_blocks = 0;
++static uint32_t pd_secsize = DEV_BSIZE;
++static inline bool
++pd_map(__unused uint64_t blk, __unused uint64_t *lba, __unused uint64_t *run)
++{
++	return false;
++}
++#endif
++
+ static void
+ sweet_ufs_strategy(buf_t bp)
+ {
+ 	int error = 0;
+ 	caddr_t vaddr = NULL;
+-	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
++	bool data = UFS_IS_DATA(buf_device(bp));
++	if (data && !pd_blocks) {
++		buf_seterror(bp, ENXIO);
++		buf_biodone(bp);
++		return;
++	}
++	uint64_t off = (uint64_t)buf_blkno(bp) * (data ? pd_secsize : su.secsize);
+ 	uint32_t count = buf_count(bp);
+-	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	uint64_t part_bytes = (data ? pd_blocks : su.nblocks) * UFS_BLOCK;
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
+ 
+@@ -788,7 +913,17 @@ sweet_ufs_strategy(buf_t bp)
+ 		void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 		uint64_t dev_lba = su.first_block + lba;
+ #if defined(FUXI)
+-		if (fx_root) {
++		if (data) {
++			uint64_t run;
++			if (!pd_map(lba, &dev_lba, &run)) {
++				error = EIO;
++				break;
++			}
++			if (blocks > run) {
++				blocks = (uint32_t)run;
++				want = blocks * UFS_BLOCK - skip;
++			}
++		} else if (fx_root) {
+ 			uint64_t run;
+ 			if (!fx_map(lba, &dev_lba, &run)) {
+ 				error = EIO;
+@@ -835,15 +970,21 @@ done:
+ }
+ 
+ static int
+-sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++sweet_ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+     __unused struct proc *p, int is_char)
+ {
+ 	uint32_t *f = (uint32_t *)data;
+ 	uint64_t *o = (uint64_t *)data;
++	bool dd = UFS_IS_DATA(dev);
++	uint32_t *secsize = dd ? &pd_secsize : &su.secsize;
++	uint64_t nblocks = dd ? pd_blocks : su.nblocks;
++	if (dd && !pd_blocks) {
++		return ENXIO;
++	}
+ 
+ 	switch (cmd) {
+ 	case DKIOCGETBLOCKSIZE:
+-		*f = su.secsize;
++		*f = *secsize;
+ 		return 0;
+ 	case DKIOCSETBLOCKSIZE:
+ 		if (is_char) {
+@@ -852,13 +993,13 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		if (*f < DEV_BSIZE || *f > UFS_BLOCK || (*f & (*f - 1))) {
+ 			return EINVAL;
+ 		}
+-		su.secsize = *f;
++		*secsize = *f;
+ 		return 0;
+ 	case DKIOCGETPHYSICALBLOCKSIZE:
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		*o = nblocks * UFS_BLOCK / *secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = su.writable;
+@@ -874,10 +1015,10 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		return error;
+ 	}
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+-		*o = BOUNCE_SIZE / su.secsize;
++		*o = BOUNCE_SIZE / *secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
++		*o = su.writable ? BOUNCE_SIZE / *secsize : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -901,15 +1042,18 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ }
+ 
+ static int
+-sweet_ufs_psize(__unused dev_t dev)
++sweet_ufs_psize(dev_t dev)
+ {
++	if (UFS_IS_DATA(dev)) {
++		return su.ready && pd_blocks ? (int)MIN(pd_blocks * UFS_BLOCK / pd_secsize, INT_MAX) : -1;
++	}
+ 	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
+ static int
+ sweet_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return physio(sweet_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
++	return physio(sweet_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)(UFS_IS_DATA(dev) ? pd_secsize : su.secsize));
+ }
+ 
+ static int
+@@ -918,7 +1062,7 @@ sweet_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (!su.writable) {
+ 		return EROFS;
+ 	}
+-	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)(UFS_IS_DATA(dev) ? pd_secsize : su.secsize));
+ }
+ 
+ static const struct bdevsw sweet_ufs_bdevsw = {
+@@ -1517,6 +1661,7 @@ sweet_ufs_init(void)
+ 		if (!error) {
+ 			pl_load_extents();
+ 			pf_load_extents();
++			pd_load_extents();
+ 		}
+ #endif
+ 		if (!error) {
+@@ -1544,6 +1689,13 @@ sweet_ufs_init(void)
+ 	su.bdev = makedev(su.bmajor, 0);
+ 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
++#if defined(FUXI) && defined(PANDORA)
++	if (pd_blocks) {
++		devfs_make_node(makedev(su.bmajor, 1), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsdata0");
++		devfs_make_node(makedev(su.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsdata0");
++		printf("PANDORA DATA: /dev/ufsdata0 published, %llu MiB\n", pd_blocks * UFS_BLOCK >> 20);
++	}
++#endif
+ 	/* Only now, with the partition bounds known, can writes be allowed. */
+ 	su.writable = (rw != 0);
+ 	su.ready = true;
