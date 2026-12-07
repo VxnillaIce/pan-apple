@@ -1,0 +1,223 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -170,6 +170,51 @@
+ 
+ static void handle_uncategorized(arm_saved_state_t *);
+ 
++#include <arm64/pandora_cssc.h>
++
++static uint64_t pandora_cssc_count;
++
++/* x0-x30 in, one instruction emulated, Rd written back with the setter that keeps the signed thread state valid. */
++static void
++pandora_cssc_handle(arm_saved_state_t *state, uint32_t instr)
++{
++	uint64_t x[31];
++	bool user = !PSR64_IS_KERNEL(get_saved_state_cpsr(state));
++	unsigned rd = instr & 31;
++	for (unsigned r = 0; r < 29; r++) {
++		x[r] = (uint64_t)get_saved_state_reg(state, r);
++	}
++	x[29] = (uint64_t)get_saved_state_fp(state);
++	x[30] = (uint64_t)get_saved_state_lr(state);
++	if (!pandora_cssc_emulate(instr, x)) {
++		panic("pandora_cssc: matched but not emulated: %08x", instr);
++	}
++	if (rd < 29) {
++		if (user) {
++			set_user_saved_state_reg(state, rd, (register_t)x[rd]);
++		} else {
++			set_saved_state_reg(state, rd, (register_t)x[rd]);
++		}
++	} else if (rd == 29) {
++		set_saved_state_fp(state, (register_t)x[29]);
++	} else if (rd == 30) {
++		if (user) {
++			set_user_saved_state_lr(state, (register_t)x[30]);
++		} else {
++			set_saved_state_lr(state, (register_t)x[30]);
++		}
++	}
++	if (user) {
++		add_user_saved_state_pc(state, 4);
++	} else {
++		add_saved_state_pc(state, 4);
++	}
++	if (os_atomic_inc(&pandora_cssc_count, relaxed) == 1) {
++		printf("pandora_cssc: first emulated instruction %08x (%s)
++", instr, user ? "user" : "kernel");
++	}
++}
++
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+ static void handle_user_breakpoint(arm_saved_state_t *, uint64_t) __dead2;
+@@ -1191,6 +1236,12 @@
+ 	uint32_t                   instr     = 0;
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++
++	/* Pandora: SM8850 (Oryon) has no FEAT_CSSC; iOS 27 kexts and user code use it. Emulate and step over. */
++	if (!is_saved_state32(state) && pandora_cssc_match(instr)) {
++		pandora_cssc_handle(state, instr);
++		return;
++	}
+ 
+ #if CONFIG_DTRACE
+ 
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -62,6 +62,7 @@
+ osfmk/arm64/gxf_exceptions.s	optional nos_arm_asm
+ osfmk/arm64/lowmem_vectors.c	standard
+ osfmk/arm64/sleh.c			standard
++osfmk/arm64/pandora_cssc.c		standard
+ osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm
+diff --git a/osfmk/arm64/pandora_cssc.h b/osfmk/arm64/pandora_cssc.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/pandora_cssc.h
+@@ -0,0 +1,31 @@
++/*
++ * Pandora iOS 27: FEAT_CSSC emulation.
++ *
++ * The iPhone 18 Pro (iPhone19,2, arm64e_x1) kernelcache and userland use the ARMv8.9 Common Short Sequence Compression
++ * instructions. The Snapdragon 8 Elite Gen 5 (Oryon) does not implement them (no "cssc" in Linux's /proc/cpuinfo), so
++ * they take an Unknown-reason exception (ESR_ELx.EC == 0). The kernel's handler for that exception calls
++ * pandora_cssc_emulate() with the faulting instruction word and the saved general registers. If it returns true, the
++ * result is in the destination register and the handler advances the PC by 4.
++ *
++ * Instructions (Arm ARM, "Data-processing (1 source)", "(2 source)", "Min/max (immediate)"):
++ *   CTZ, CNT, ABS                 Wd|Xd, Wn|Xn
++ *   SMAX, UMAX, SMIN, UMIN (reg)  Wd|Xd, Wn|Xn, Wm|Xm
++ *   SMAX, SMIN #simm8 / UMAX, UMIN #uimm8 (imm)  Wd|Xd, Wn|Xn
++ * Register 31 is the zero register for all of them (XZR/WZR, never SP). A 32-bit result clears bits 63:32.
++ *
++ * The file has no kernel dependencies, so the same source is tested on the host against real CSSC under QEMU
++ * (test_cssc.c).
++ */
++#ifndef PANDORA_CSSC_H
++#define PANDORA_CSSC_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* x[0..30] are X0..X30; register 31 reads as zero and writes are discarded. */
++bool pandora_cssc_emulate(uint32_t insn, uint64_t x[31]);
++
++/* True when insn is one of the instructions above (decoding only). */
++bool pandora_cssc_match(uint32_t insn);
++
++#endif
+diff --git a/osfmk/arm64/pandora_cssc.c b/osfmk/arm64/pandora_cssc.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/pandora_cssc.c
+@@ -0,0 +1,103 @@
++/* Pandora iOS 27: FEAT_CSSC emulation. See pandora_cssc.h. */
++#include <arm64/pandora_cssc.h>
++
++static inline uint64_t
++reg_read(const uint64_t x[31], unsigned r)
++{
++	return r == 31 ? 0 : x[r];
++}
++
++static inline void
++reg_write(uint64_t x[31], unsigned r, uint64_t v)
++{
++	if (r != 31) {
++		x[r] = v;
++	}
++}
++
++static inline unsigned
++ctz64(uint64_t v)
++{
++	return v ? (unsigned)__builtin_ctzll(v) : 64u;
++}
++
++static inline unsigned
++popcount64(uint64_t v)
++{
++	v = v - ((v >> 1) & 0x5555555555555555ull);
++	v = (v & 0x3333333333333333ull) + ((v >> 2) & 0x3333333333333333ull);
++	v = (v + (v >> 4)) & 0x0f0f0f0f0f0f0f0full;
++	return (unsigned)((v * 0x0101010101010101ull) >> 56);
++}
++
++/* opc: 0 SMAX, 1 UMAX, 2 SMIN, 3 UMIN */
++static uint64_t
++minmax(unsigned opc, bool sf, uint64_t a, uint64_t b)
++{
++	bool is_min = opc & 2;
++	bool is_unsigned = opc & 1;
++	bool a_less;
++	if (sf) {
++		a_less = is_unsigned ? a < b : (int64_t)a < (int64_t)b;
++	} else {
++		a = (uint32_t)a;
++		b = (uint32_t)b;
++		a_less = is_unsigned ? (uint32_t)a < (uint32_t)b : (int32_t)a < (int32_t)b;
++	}
++	return (is_min == a_less) ? a : b;
++}
++
++bool
++pandora_cssc_match(uint32_t insn)
++{
++	if ((insn & 0x7ffff000u) == 0x5ac01000u) {          /* 1-source opcode 0001xx: CLZ, CLS, CTZ, CNT */
++		return (insn & 0x00000800u) != 0;           /* CTZ 000110, CNT 000111 (CLZ/CLS are base) */
++	}
++	if ((insn & 0x7ffffc00u) == 0x5ac02000u) {          /* ABS 001000 */
++		return true;
++	}
++	if ((insn & 0x7fe0f000u) == 0x1ac06000u) {          /* 2-source opcode 0110xx: SMAX UMAX SMIN UMIN */
++		return true;
++	}
++	if ((insn & 0x7ff00000u) == 0x11c00000u) {          /* min/max immediate, opc 00xx (bit 21:20 = 0) */
++		return true;
++	}
++	return false;
++}
++
++bool
++pandora_cssc_emulate(uint32_t insn, uint64_t x[31])
++{
++	if (!pandora_cssc_match(insn)) {
++		return false;
++	}
++	bool sf = insn >> 31;
++	unsigned rd = insn & 31u, rn = (insn >> 5) & 31u, rm = (insn >> 16) & 31u;
++	uint64_t n = reg_read(x, rn);
++	uint64_t mask = sf ? ~0ull : 0xffffffffull;
++	uint64_t r;
++
++	if ((insn & 0x7ffff000u) == 0x5ac01000u) {
++		if (insn & 0x400u) {                        /* CNT */
++			r = popcount64(n & mask);
++		} else {                                    /* CTZ */
++			r = sf ? ctz64(n) : (unsigned)ctz64((uint64_t)(uint32_t)n | (1ull << 32));
++		}
++	} else if ((insn & 0x7ffffc00u) == 0x5ac02000u) {   /* ABS */
++		if (sf) {
++			r = (int64_t)n < 0 ? (uint64_t)0 - n : n;
++		} else {
++			uint32_t w = (uint32_t)n;
++			r = (int32_t)w < 0 ? (uint32_t)(0u - w) : w;
++		}
++	} else if ((insn & 0x7fe0f000u) == 0x1ac06000u) {   /* register form */
++		r = minmax((insn >> 10) & 3u, sf, n, reg_read(x, rm));
++	} else {                                            /* immediate form */
++		unsigned opc = (insn >> 18) & 3u;
++		uint32_t imm8 = (insn >> 10) & 0xffu;
++		uint64_t imm = (opc & 1) ? imm8 : (uint64_t)(int64_t)(int8_t)imm8;   /* signed for SMAX/SMIN */
++		r = minmax(opc, sf, n, imm);
++	}
++	reg_write(x, rd, r & mask);
++	return true;
++}
