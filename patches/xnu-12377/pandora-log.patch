@@ -1,0 +1,788 @@
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -277,9 +277,14 @@
+  *             waiting for an interrupt when the hardware device isn't ready
+  * @param size The number of characters to print to the console.
+  */
++/* Pandora: every console byte also goes to the persistent log ring (osfmk/arm64/pandora_log.c). */
++extern void pandora_log_append(const char *c, int size);
++
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
++	pandora_log_append(c, size);
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+@@ -610,6 +615,8 @@
+ void
+ console_write_unbuffered(char c)
+ {
++	pandora_log_append(&c, 1);
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1367,9 +1367,15 @@
+ }
+ 
+ /* We rely on this symbol being visible in the debugger for triage automation */
++extern void pandora_log_panic(void);   /* osfmk/arm64/pandora_log.c */
++
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++	/* Pandora: the panicking CPU writes the log ring, panic text included, to the pinned log file once more. */
++	if (atomic_load(&debugger_cpu) == cpu_number()) {
++		pandora_log_panic();
++	}
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -801,6 +801,15 @@
+ 	vm_kernel_addrhash_salt = early_random();
+ 	vm_kernel_addrhash_salt_ext = early_random();
+ 
++#if defined(__arm64__)
++	/* Pandora: persistent console log on the pinned userdata file, before any kext runs. */
++	{
++		extern void pandora_log_init(void);
++		kernel_bootstrap_log("pandora_log_init");
++		pandora_log_init();
++	}
++#endif
++
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -63,6 +63,7 @@
+ osfmk/arm64/lowmem_vectors.c	standard
+ osfmk/arm64/sleh.c			standard
+ osfmk/arm64/pandora_cssc.c		standard
++osfmk/arm64/pandora_log.c		standard
+ osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm
+diff --git a/osfmk/arm64/pandora_log.h b/osfmk/arm64/pandora_log.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/pandora_log.h
+@@ -0,0 +1,16 @@
++/* Pandora persistent console log (osfmk/arm64/pandora_log.c). */
++#ifndef _ARM64_PANDORA_LOG_H_
++#define _ARM64_PANDORA_LOG_H_
++
++#include <sys/cdefs.h>
++
++__BEGIN_DECLS
++/* Every console byte; any context, never blocks. */
++void pandora_log_append(const char *c, int size);
++/* Take over the UFS host and start the flush thread (kernel_bootstrap_thread, before PE_init_iokit). */
++void pandora_log_init(void);
++/* Final flush from the panicking CPU (panic_spin_forever). */
++void pandora_log_panic(void);
++__END_DECLS
++
++#endif /* _ARM64_PANDORA_LOG_H_ */
+diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/pandora_log.c
+@@ -0,0 +1,686 @@
++/*
++ * Pandora (Xiaomi 17 Pro, SM8850) persistent console log for the iOS 27 kernel.
++ *
++ * The iOS 16 kernel's log path (bsd/dev/sweet_ufs.c, patches 0047/0129/0208/0258 of pan-apple's xnu-8796 series),
++ * reduced to the log only: no root device, no block device nodes, no other drivers.
++ *
++ * - Every console byte (_cnputs and _cnputc in osfmk/console/serial_console.c, so the panic text too) goes to a
++ *   4 MiB ring in RAM, each line stamped "[ssssss.mmm] " with the time since the first byte.
++ * - pandora_log_init(), called before PE_init_iokit, takes over the UFS host that the bootloader left running
++ *   (polled, slot 0, our own request list), wakes the link from HIBERN8, finds GPT partition "userdata" on LUN 0 and
++ *   loads the pinned log file's extents from ADT /chosen "pandora-log-extents" (u64 triples {file block, partition
++ *   block, blocks}, 4 KiB units) and "pandora-log-blocks".
++ * - A thread writes new ring blocks and then the header to the file every pandora_logsecs seconds (default 3). The
++ *   file layout is the iOS 16 one, so tools/pandora_log.py and the pinfile readers decode it unchanged:
++ *     block 0: "PANDORLG" | u32 version 1 | u32 ring size | u64 total bytes | u64 flush seq; blocks 1..1024: ring.
++ * - A panic flushes once more from panic_spin_forever() (debug=0xc halts there); an iOS restart or halt request
++ *   flushes and then resets with PSCI SYSTEM_RESET, as the iOS 16 kernel does.
++ *
++ * Writes: the only data command ever sent is WRITE(10) to blocks inside the log file's extents (pl_inside), plus
++ * SYNCHRONIZE CACHE. The other commands are TEST UNIT READY and READ(10) of the GPT. Disabled with pandora_log=0.
++ */
++#include <mach/mach_types.h>
++#include <kern/kern_types.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/misc_protos.h>
++#include <machine/machine_routines.h>
++#include <machine/atomic.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern_xnu.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++#include <sys/errno.h>
++#include <arm64/pandora_log.h>
++
++extern int (*PE_halt_restart)(unsigned int type);
++
++#define REG_CAP         0x00
++#define REG_IS          0x20
++#define REG_IE          0x24
++#define REG_HCS         0x30
++#define REG_HCE         0x34
++#define REG_UTRLBA      0x50
++#define REG_UTRLBAU     0x54
++#define REG_UTRLDBR     0x58
++#define REG_UTRLCLR     0x5c
++#define REG_UTRLRSR     0x60
++#define REG_UICCMD      0x90
++
++#define HCS_DP          (1u << 0)
++#define HCS_UTRLRDY     (1u << 1)
++#define HCS_UCRDY       (1u << 3)
++#define IS_UHXS         (1u << 5)
++#define IS_UCCS         (1u << 10)
++#define CAP_64AS        (1u << 24)
++
++#define UFS_BLOCK       4096u
++#define BOUNCE_SIZE     (1u << 20)
++#define PRDT_CHUNK      (256u << 10)
++#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
++#define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
++
++struct utrd {
++	uint32_t dw0, dw1, dw2, dw3;
++	uint32_t ucdba, ucdbau;
++	uint32_t resp;
++	uint32_t prdt;
++};
++
++struct ucd {
++	uint8_t cmd[512];
++	uint8_t resp[512];
++	struct {
++		uint32_t addr_lo, addr_hi, rsvd, dbc;
++	} prdt[PRDT_MAX];
++};
++
++#define DMA_UTRL        0x0000
++#define DMA_UCD         0x1000
++#define DMA_BOUNCE      0x4000
++#define DMA_SIZE        (DMA_BOUNCE + BOUNCE_SIZE)
++
++static struct {
++	vm_offset_t regs;
++	vm_offset_t dma;
++	uint64_t dma_pa;
++	uint8_t tag;
++	uint64_t part_first, part_blocks;       /* "userdata", in 4 KiB device blocks */
++} pu;
++
++#define PL_MAX_EXTENTS 64
++static struct { uint64_t file, part, count; } pl_ext[PL_MAX_EXTENTS];
++static unsigned pl_next;
++static uint64_t pl_blocks;
++static bool pl_ready;
++static uint64_t pl_flushed, pl_seq;
++static uint32_t pl_secs = 3;
++
++static LCK_GRP_DECLARE(pandora_log_grp, "pandora_log");
++static LCK_MTX_DECLARE(pandora_log_lock, &pandora_log_grp);
++
++/* ---- console ring ---- */
++
++#define PL_RING_SIZE    (4u << 20)
++#define PL_RING_BLOCKS  (PL_RING_SIZE / UFS_BLOCK)
++
++static char pl_ring[PL_RING_SIZE];
++static uint64_t _Atomic pl_total;
++static uint64_t pl_t0;
++static bool pl_bol = true;
++
++static void
++pl_put(const char *c, int size)
++{
++	if (size <= 0) {
++		return;
++	}
++	uint64_t at = os_atomic_add_orig(&pl_total, (uint64_t)size, relaxed);
++	for (int i = 0; i < size; i++) {
++		pl_ring[(at + (uint64_t)i) % PL_RING_SIZE] = c[i];
++	}
++}
++
++static void
++pl_stamp(void)
++{
++	uint64_t cnt, frq;
++	__asm__ volatile ("isb" ::: "memory");
++	__asm__ volatile ("mrs %0, cntvct_el0" : "=r"(cnt));
++	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(frq));
++	if (pl_t0 == 0) {
++		pl_t0 = cnt;
++	}
++	if (frq < 1000) {
++		return;
++	}
++	uint64_t ms = (cnt - pl_t0) / (frq / 1000);
++	char p[14] = "[      .   ] ";
++	uint64_t s = ms / 1000;
++	for (int i = 3, v = (int)(ms % 1000); i >= 1; i--, v /= 10) {
++		p[8 + i - 1] = (char)('0' + v % 10);
++	}
++	for (int i = 6; i >= 1; i--) {
++		p[i] = (char)('0' + s % 10);
++		s /= 10;
++		if (s == 0) {
++			break;
++		}
++	}
++	pl_put(p, 13);
++}
++
++/* All console output, any context: never blocks, never takes a lock. */
++void
++pandora_log_append(const char *c, int size)
++{
++	int i = 0;
++	while (i < size) {
++		if (pl_bol) {
++			pl_bol = false;
++			pl_stamp();
++		}
++		int j = i;
++		while (j < size && c[j] != '\n') {
++			j++;
++		}
++		if (j < size) {
++			j++;
++			pl_bol = true;
++		}
++		pl_put(c + i, j - i);
++		i = j;
++	}
++}
++
++/* ---- UFS host, polled ---- */
++
++static inline uint32_t
++ufs_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(pu.regs + off);
++}
++
++static inline void
++ufs_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(pu.regs + off) = v;
++}
++
++static void
++dma_sync(uint32_t off, uint32_t len)
++{
++	flush_dcache64((addr64_t)(pu.dma_pa + off), len, TRUE);
++}
++
++static bool
++pl_inside(uint64_t lba, uint64_t count)
++{
++	for (unsigned i = 0; i < pl_next; i++) {
++		uint64_t first = pu.part_first + pl_ext[i].part;
++		if (lba >= first && lba - first < pl_ext[i].count && count <= pl_ext[i].count - (lba - first)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* One SCSI command in slot 0 on LUN 0; data to/from the bounce buffer. */
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	/* The command whitelist: TEST UNIT READY, READ(10), SYNCHRONIZE CACHE(10), and WRITE(10) inside the log file. */
++	bool ok;
++	if (write) {
++		ok = cdb_len == 10 && cdb[0] == 0x2a && pl_ready &&
++		    len == ((uint32_t)cdb[7] << 8 | cdb[8]) * UFS_BLOCK && len != 0 &&
++		    pl_inside((uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5],
++		    (uint64_t)cdb[7] << 8 | cdb[8]);
++	} else {
++		ok = (cdb_len == 6 && cdb[0] == 0x00 && len == 0) || (cdb_len == 10 && cdb[0] == 0x28) ||
++		    (cdb_len == 10 && cdb[0] == 0x35 && len == 0);
++	}
++	if (!ok || len > BOUNCE_SIZE) {
++		printf("PANDORA LOG: refused SCSI 0x%02x (%u bytes)\n", cdb_len ? cdb[0] : 0xff, len);
++		return EPERM;
++	}
++
++	struct utrd *utrd = (struct utrd *)(pu.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(pu.dma + DMA_UCD);
++	uint64_t ucd_pa = pu.dma_pa + DMA_UCD, bounce_pa = pu.dma_pa + DMA_BOUNCE;
++
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
++	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;
++	ucd->cmd[2] = 0;                        /* LUN 0 */
++	ucd->cmd[3] = ++pu.tag;
++	ucd->cmd[12] = (uint8_t)(len >> 24);
++	ucd->cmd[13] = (uint8_t)(len >> 16);
++	ucd->cmd[14] = (uint8_t)(len >> 8);
++	ucd->cmd[15] = (uint8_t)len;
++	memcpy(&ucd->cmd[16], cdb, cdb_len);
++
++	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
++	utrd->dw2 = 0x0f;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	if (len) {
++		uint32_t n = 0;
++		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
++			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
++			ucd->prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
++			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
++			ucd->prdt[n].dbc = chunk - 1;
++		}
++		utrd->prdt = (1024u / 4) << 16 | n;
++	}
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	if (len) {
++		dma_sync(DMA_BOUNCE, len);
++	}
++	__builtin_arm_dsb(0xf);
++
++	ufs_wr(REG_UTRLDBR, 1);
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	while (ufs_rd(REG_UTRLDBR) & 1) {
++		if (mach_absolute_time() > deadline) {
++			ufs_wr(REG_UTRLCLR, ~1u);
++			printf("PANDORA LOG: UFS command 0x%02x timed out\n", cdb[0]);
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	if (len && !write) {
++		dma_sync(DMA_BOUNCE, len);
++	}
++	uint32_t ocs = utrd->dw2 & 0xff;
++	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
++		printf("PANDORA LOG: UFS command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
++		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++ufs_rw_blocks(uint64_t lba, uint32_t count, bool write)
++{
++	if (lba + count - 1 > UINT32_MAX || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	uint8_t cdb[10] = {
++		write ? 0x2a : 0x28, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, write);
++}
++
++static int
++ufs_sync_cache(void)
++{
++	static const uint8_t cdb[10] = { 0x35 };
++	return ufs_scsi(cdb, sizeof(cdb), 0, false);
++}
++
++static int
++ufs_gpt_lookup(const char *want)
++{
++	const uint8_t *b = (const uint8_t *)(pu.dma + DMA_BOUNCE);
++	int error = ufs_rw_blocks(1, 1, false);
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		printf("PANDORA LOG: LUN 0 has no GPT\n");
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent > BOUNCE_SIZE / esz) {
++		return ENXIO;
++	}
++	error = ufs_rw_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK, false);
++	if (error) {
++		return error;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			return ENXIO;
++		}
++		pu.part_first = first;
++		pu.part_blocks = last - first + 1;
++		return 0;
++	}
++	printf("PANDORA LOG: no GPT partition \"%s\"\n", want);
++	return ENOENT;
++}
++
++static int
++ufs_take_over_host(void)
++{
++	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
++		printf("PANDORA LOG: UFS host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
++		return ENXIO;
++	}
++	if (ufs_rd(REG_UTRLDBR)) {
++		printf("PANDORA LOG: UFS requests outstanding from the bootloader\n");
++		return EBUSY;
++	}
++	if (((pu.dma_pa + DMA_SIZE - 1) >> 32) && !(ufs_rd(REG_CAP) & CAP_64AS)) {
++		return ENXIO;
++	}
++	ufs_wr(REG_IE, 0);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	ufs_wr(REG_UTRLRSR, 0);
++	uint64_t list = pu.dma_pa + DMA_UTRL;
++	ufs_wr(REG_UTRLBA, (uint32_t)list);
++	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++	ufs_wr(REG_UTRLRSR, 1);
++	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
++	    !(ufs_rd(REG_UTRLRSR) & 1)) {
++		printf("PANDORA LOG: UFS host did not take our request list\n");
++		return EIO;
++	}
++	return 0;
++}
++
++/* The bootloader leaves the UniPro link in HIBERN8 (iOS 16 probe of 2026-10-22): DME_HIBERNATE_EXIT as Linux does. */
++static int
++ufs_h8_exit(void)
++{
++	if (!(ufs_rd(REG_HCS) & HCS_UCRDY)) {
++		return EBUSY;
++	}
++	ufs_wr(REG_IS, IS_UCCS | IS_UHXS);
++	ufs_wr(REG_UICCMD + 4, 0);
++	ufs_wr(REG_UICCMD + 8, 0);
++	ufs_wr(REG_UICCMD + 12, 0);
++	ufs_wr(REG_UICCMD, 0x18);
++	for (int i = 0; i < 100000 && !(ufs_rd(REG_IS) & IS_UCCS); i++) {
++		delay(1);
++	}
++	if (!(ufs_rd(REG_IS) & IS_UCCS)) {
++		return ETIMEDOUT;
++	}
++	uint32_t rc = ufs_rd(REG_UICCMD + 8) & 0xff;
++	ufs_wr(REG_IS, IS_UCCS);
++	if (rc) {
++		return (int)(0x100 | rc);
++	}
++	for (int i = 0; i < 500000 && !(ufs_rd(REG_IS) & IS_UHXS); i++) {
++		delay(1);
++	}
++	if (!(ufs_rd(REG_IS) & IS_UHXS)) {
++		return (int)(0x300 | ETIMEDOUT);
++	}
++	ufs_wr(REG_IS, IS_UHXS);
++	uint32_t upmcrs = (ufs_rd(REG_HCS) >> 8) & 7;
++	return upmcrs == 1 ? 0 : (int)(0x200 | upmcrs);
++}
++
++/* ---- the log file ---- */
++
++static bool
++pl_map(uint64_t blk, uint64_t *lba, uint64_t *run)
++{
++	for (unsigned i = 0; i < pl_next; i++) {
++		if (blk >= pl_ext[i].file && blk - pl_ext[i].file < pl_ext[i].count) {
++			uint64_t off = blk - pl_ext[i].file;
++			*lba = pu.part_first + pl_ext[i].part + off;
++			*run = pl_ext[i].count - off;
++			return true;
++		}
++	}
++	return false;
++}
++
++static int
++pl_load_extents(void)
++{
++	DTEntry chosen;
++	uint64_t const *ext = NULL, *blocks = NULL;
++	unsigned int size = 0, bsize = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-log-extents", (void const **)&ext, &size) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-log-blocks", (void const **)&blocks, &bsize) != kSuccess ||
++	    bsize != sizeof(uint64_t) || size == 0 || size % (3 * sizeof(uint64_t)) ||
++	    size / (3 * sizeof(uint64_t)) > PL_MAX_EXTENTS) {
++		printf("PANDORA LOG: no pandora-log-extents in /chosen\n");
++		return ENOENT;
++	}
++	unsigned n = size / (3 * sizeof(uint64_t));
++	uint64_t want = *blocks, pos = 0;
++	if (want < 1 + PL_RING_BLOCKS) {
++		printf("PANDORA LOG: log file too small (%llu blocks)\n", want);
++		return EINVAL;
++	}
++	for (unsigned i = 0; i < n && pos < want; i++) {
++		uint64_t file = ext[3 * i], part = ext[3 * i + 1], count = ext[3 * i + 2];
++		if (file != pos || count == 0 || part >= pu.part_blocks || count > pu.part_blocks - part) {
++			printf("PANDORA LOG: bad extent %u\n", i);
++			pl_next = 0;
++			return EINVAL;
++		}
++		count = MIN(count, want - pos);
++		for (unsigned j = 0; j < pl_next; j++) {
++			if (part < pl_ext[j].part + pl_ext[j].count && pl_ext[j].part < part + count) {
++				printf("PANDORA LOG: extents %u and %u overlap\n", j, i);
++				pl_next = 0;
++				return EINVAL;
++			}
++		}
++		pl_ext[pl_next].file = file;
++		pl_ext[pl_next].part = part;
++		pl_ext[pl_next].count = count;
++		pl_next++;
++		pos += count;
++	}
++	if (pos != want) {
++		printf("PANDORA LOG: extents cover 0x%llx of 0x%llx blocks\n", pos, want);
++		pl_next = 0;
++		return EINVAL;
++	}
++	pl_blocks = want;
++	return 0;
++}
++
++struct pl_header {
++	char magic[8];
++	uint32_t version, size;
++	uint64_t total, seq;
++};
++
++/* Ring bytes not yet on disk, then the header. The caller owns the host (lock, or the panic path). */
++static int
++pl_flush(void)
++{
++	uint64_t total = os_atomic_load(&pl_total, relaxed);
++	if (total == pl_flushed) {
++		return 0;
++	}
++	void *bounce = (void *)(pu.dma + DMA_BOUNCE);
++	uint64_t pos = total - pl_flushed >= PL_RING_SIZE ? total - PL_RING_SIZE : pl_flushed;
++	int error = 0;
++	while (pos < total && !error) {
++		uint32_t off = (uint32_t)(pos % PL_RING_SIZE);
++		uint32_t blk = off / UFS_BLOCK;
++		uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint64_t lba, run;
++		if (!pl_map(1 + blk, &lba, &run)) {
++			return EINVAL;
++		}
++		uint32_t n = (uint32_t)MIN(MIN(MIN(need, (uint64_t)(PL_RING_BLOCKS - blk)), run),
++		    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
++		memcpy(bounce, pl_ring + (uint64_t)blk * UFS_BLOCK, (size_t)n * UFS_BLOCK);
++		error = ufs_rw_blocks(lba, n, true);
++		pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
++	}
++	if (!error) {
++		struct pl_header h = {
++			.magic = { 'P', 'A', 'N', 'D', 'O', 'R', 'L', 'G' },
++			.version = 1, .size = PL_RING_SIZE, .total = total, .seq = ++pl_seq,
++		};
++		uint64_t lba, run;
++		if (!pl_map(0, &lba, &run)) {
++			return EINVAL;
++		}
++		bzero(bounce, UFS_BLOCK);
++		memcpy(bounce, &h, sizeof(h));
++		error = ufs_rw_blocks(lba, 1, true);
++	}
++	if (!error) {
++		error = ufs_sync_cache();
++	}
++	if (!error) {
++		pl_flushed = total;
++	}
++	return error;
++}
++
++static void
++pl_psci_reset(void)
++{
++	register uint64_t x0 __asm__("x0") = 0x84000009ULL;     /* PSCI SYSTEM_RESET */
++	__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
++	for (;;) {
++		__builtin_arm_wfe();
++	}
++}
++
++/* Everything else is stopped or going down: no lock. Let a command still in slot 0 finish first. */
++static void
++pl_final_flush(const char *why)
++{
++	static uint32_t _Atomic once;
++	if (!pl_ready || os_atomic_inc_orig(&once, relaxed) != 0) {
++		return;
++	}
++	for (int i = 0; i < 100000 && (ufs_rd(REG_UTRLDBR) & 1); i++) {
++		delay(1);
++	}
++	printf("PANDORA LOG: %s, final flush\n", why);
++	int error = pl_flush();
++	printf("PANDORA LOG: final flush %d\n", error);
++	(void)pl_flush();
++}
++
++void
++pandora_log_panic(void)
++{
++	pl_final_flush("panic");
++}
++
++static int
++pandora_halt_restart(unsigned int type)
++{
++	/* kPEHaltCPU 0, kPERestartCPU 1, kPEPanicRestartCPU 4, kPEPanicRestartCPUNoCallouts 9 */
++	if (type != 0 && type != 1 && type != 4 && type != 9) {
++		return 0;
++	}
++	pl_final_flush(type == 0 ? "halt" : "restart");
++	pl_psci_reset();
++	return 0;
++}
++
++static void
++pl_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	printf("PANDORA LOG: console log to the pinned log file every %u s\n", pl_secs);
++	for (;;) {
++		assert_wait_timeout((event_t)&pl_secs, THREAD_UNINT, pl_secs, NSEC_PER_SEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		lck_mtx_lock(&pandora_log_lock);
++		int error = pl_ready ? pl_flush() : 0;
++		lck_mtx_unlock(&pandora_log_lock);
++		if (error) {
++			printf("PANDORA LOG: write failed (%d), log stopped\n", error);
++			pl_ready = false;
++			return;
++		}
++	}
++}
++
++void
++pandora_log_init(void)
++{
++	DTEntry node;
++	uint64_t const *reg = NULL;
++	unsigned int size = 0;
++	uint32_t on = 1;
++	int error;
++
++	PE_parse_boot_argn("pandora_log", &on, sizeof(on));
++	if (!on) {
++		printf("PANDORA LOG: off (pandora_log=0)\n");
++		return;
++	}
++	PE_parse_boot_argn("pandora_logsecs", &pl_secs, sizeof(pl_secs));
++	if (pl_secs == 0 || pl_secs > 60) {
++		pl_secs = 3;
++	}
++	if (SecureDTLookupEntry(NULL, "/pandora-ufs", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess || size < 2 * sizeof(uint64_t)) {
++		printf("PANDORA LOG: no /pandora-ufs node in the device tree\n");
++		return;
++	}
++	pu.regs = ml_io_map(reg[0], reg[1]);
++	if (kmem_alloc_contig(kernel_map, &pu.dma, DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA_SHARED | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("PANDORA LOG: no contiguous DMA memory\n");
++		return;
++	}
++	pu.dma_pa = kvtophys(pu.dma);
++	if (!pu.dma_pa || ((pu.dma_pa + DMA_SIZE - 1) >> 36)) {
++		printf("PANDORA LOG: DMA memory at 0x%llx is unusable\n", pu.dma_pa);
++		return;
++	}
++
++	lck_mtx_lock(&pandora_log_lock);
++	error = ufs_take_over_host();
++	if (!error) {
++		error = ufs_h8_exit();
++		printf("PANDORA LOG: UFS hibernate exit: %x\n", error);
++	}
++	if (!error) {
++		static const uint8_t tur[6] = { 0x00 };
++		/* The first command after the bootloader may report a unit attention. */
++		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++		}
++	}
++	if (!error) {
++		error = ufs_gpt_lookup("userdata");
++	}
++	if (!error) {
++		error = pl_load_extents();
++	}
++	if (!error) {
++		pl_ready = true;
++	}
++	lck_mtx_unlock(&pandora_log_lock);
++	if (error) {
++		printf("PANDORA LOG: not started (%d)\n", error);
++		return;
++	}
++	printf("PANDORA LOG: userdata at block 0x%llx (%llu MiB); log file %u extents, %llu blocks; DMA at 0x%llx\n",
++	    pu.part_first, pu.part_blocks * UFS_BLOCK >> 20, pl_next, pl_blocks, pu.dma_pa);
++	PE_halt_restart = pandora_halt_restart;
++	thread_t thread;
++	if (kernel_thread_start(pl_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}

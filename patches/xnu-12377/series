@@ -2,3 +2,4 @@
 pandora-ios27-bringup.patch
 pandora-cssc-emulation.patch
 pandora-platform-sleep-hook.patch
+pandora-log.patch
