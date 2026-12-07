@@ -1,0 +1,124 @@
+# k66: boot-arg pandora_data_mount=PATH: bsd_init mounts /dev/ufsdata0 (HFS) on PATH before launchd (nosuid, nodev), through a PANDORA-only kernel-mount case in mount_common for device-path filesystems.
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 030bdcc..58838ec 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1009,6 +1009,13 @@ bsd_init(void)
+ 		devfs_kernel_mount(mounthere);
+ 	}
+ #endif /* DEVFS */
++#if defined(PANDORA)
++	{
++		/* k66: the iOS data disk on its mount point (boot-arg pandora_data_mount), before launchd. */
++		extern void pandora_data_mount(void);
++		pandora_data_mount();
++	}
++#endif
+ 
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 6699698..e43a429 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -286,6 +286,12 @@ vfs_iskernelmount(mount_t mp)
+ 	return (mp->mnt_kern_flag & MNTK_KERNEL_MOUNT) ? TRUE : FALSE;
+ }
+ 
++#if defined(PANDORA)
++/* k66: pandora_data_mount's kernel mount of a device-path filesystem (HFS on /dev/ufsdata0): fsmountargs is a
++ * char ** to a kernel-space device path, the filesystem gets no arguments (as KERNEL_MOUNT_BASESYSTEMROOT). */
++#define PANDORA_KERNEL_MOUNT_DEV 0x80000000u
++#endif
++
+ __private_extern__
+ int
+ kernel_mount(const char *fstype, vnode_t pvp, vnode_t vp, const char *path,
+@@ -1173,6 +1179,9 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+ 	 */
+ 	if (kernelmount && (vfsp->vfc_vfsflags & VFC_VFSLOCALARGS) &&
+ 	    ((internal_flags & KERNEL_MOUNT_VOLBYROLE_MASK) == 0) &&
++#if defined(PANDORA)
++	    ((internal_flags & PANDORA_KERNEL_MOUNT_DEV) == 0) &&
++#endif
+ 	    ((internal_flags & KERNEL_MOUNT_BASESYSTEMROOT) == 0)) {
+ 		error = EINVAL;  /* unsupported request */
+ 		goto out1;
+@@ -1307,6 +1316,14 @@ update:
+ 	if (vfsp->vfc_vfsflags & VFC_VFSLOCALARGS &&
+ 	    !(internal_flags & (KERNEL_MOUNT_SNAPSHOT | KERNEL_MOUNT_VOLBYROLE_MASK))) {
+ 		boolean_t do_copyin_devpath = true;
++#if defined(PANDORA)
++		if (kernelmount && (internal_flags & PANDORA_KERNEL_MOUNT_DEV)) {
++			char **devnamepp = (char **)fsmountargs;
++			devpath = CAST_USER_ADDR_T(*devnamepp);
++			do_copyin_devpath = false;
++			fsmountargs = USER_ADDR_NULL;
++		}
++#endif
+ #if CONFIG_BASESYSTEMROOT
+ 		if (internal_flags & KERNEL_MOUNT_BASESYSTEMROOT) {
+ 			// KERNEL_MOUNT_BASESYSTEMROOT implies subtle behavior worh nothing:
+@@ -1351,6 +1368,11 @@ update:
+ 			struct nameidata nd;
+ 
+ 			enum uio_seg seg = UIO_USERSPACE;
++#if defined(PANDORA)
++			if (kernelmount && (internal_flags & PANDORA_KERNEL_MOUNT_DEV)) {
++				seg = UIO_SYSSPACE;
++			}
++#endif
+ #if CONFIG_BASESYSTEMROOT
+ 			if (internal_flags & KERNEL_MOUNT_BASESYSTEMROOT) {
+ 				seg = UIO_SYSSPACE;
+@@ -14581,6 +14603,50 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ }
+ 
+ #if defined(PANDORA)
++/*
++ * k66: boot-arg pandora_data_mount=PATH mounts the iOS data disk (/dev/ufsdata0, bsd/dev/sweet_ufs.c, HFS) on PATH,
++ * an existing directory of the root, from bsd_init before the first user process: nosuid, nodev. Nothing happens
++ * without the boot-arg or without the device; a failure is logged and the boot goes on with PATH as it was.
++ */
++void pandora_data_mount(void);
++
++void
++pandora_data_mount(void)
++{
++	char path[128] = "";
++	char *dev = (char *)"/dev/ufsdata0";
++	struct nameidata nd;
++	vfs_context_t ctx = vfs_context_kernel();
++	int error;
++
++	if (!PE_parse_boot_arg_str("pandora_data_mount", path, sizeof(path)) || path[0] != '/') {
++		return;
++	}
++	NDINIT(&nd, LOOKUP, OP_MOUNT, FOLLOW, UIO_SYSSPACE, CAST_USER_ADDR_T(dev), ctx);
++	if ((error = namei(&nd))) {
++		printf("PANDORA DATA: %s not there (%d): %s not mounted\n", dev, error, path);
++		return;
++	}
++	vnode_put(nd.ni_vp);
++	nameidone(&nd);
++	NDINIT(&nd, LOOKUP, OP_MOUNT, FOLLOW | AUDITVNPATH1 | WANTPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	if ((error = namei(&nd))) {
++		printf("PANDORA DATA: mount point %s: lookup error %d\n", path, error);
++		return;
++	}
++	if (vnode_vtype(nd.ni_vp) != VDIR) {
++		printf("PANDORA DATA: mount point %s is not a directory\n", path);
++		error = ENOTDIR;
++	} else {
++		error = mount_common("hfs", nd.ni_dvp, nd.ni_vp, &nd.ni_cnd, CAST_USER_ADDR_T(&dev),
++		    MNT_NOSUID | MNT_NODEV, KERNEL_MOUNT_KMOUNT | KERNEL_MOUNT_NOAUTH | PANDORA_KERNEL_MOUNT_DEV, NULL, ctx);
++	}
++	vnode_put(nd.ni_vp);
++	vnode_put(nd.ni_dvp);
++	nameidone(&nd);
++	printf("PANDORA DATA: mount hfs %s on %s -> %d\n", dev, path, error);
++}
++
+ /* For bsd/dev/pandora_files.c: mkdir of a kernel-space path as the mkdir syscall makes it (patch 0185). */
+ int pandora_mkdir(const char *path, int mode);
+ 
