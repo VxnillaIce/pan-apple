@@ -1,0 +1,233 @@
+# k74: boot-arg pandora_mpss (1 PAS queries, 2 start) boots the modem as qcom_q6v5_pas sm8750_mpss_resource (pas 4, DTB 0x26, crash reason 421, load_state modem, mss.lvl 320; DT carveouts mpss 0x8aa00000+0xeb00000, dtb 0x99500000+0x80000; SMP2P <435 428> on IPCC client 2), waits for ready, starts GLINK. No DSM assign, bus vote or rmtfs yet; CX never voted. Default off.
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+index ca820cc..5a387ec 100644
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -941,7 +941,11 @@ static struct edge ed_adsp = {.name = "ADSP", .pid = AD_PID, .item_in = AD_ITEM_
+ 	                      .item_out = AD_ITEM_P2P_OUT, .item_crash = AD_ITEM_CRASH, .client = 3};
+ static struct edge ed_soccp = {.name = "SOCCP", .pid = SO_PID, .item_in = SO_ITEM_P2P_IN,
+ 	                       .item_out = SO_ITEM_P2P_OUT, .item_crash = SO_ITEM_CRASH, .client = 13};
+-static struct edge *const ad_edges[2] = {&ed_adsp, &ed_soccp};
++/* k74: the modem (pandora_mpss), DT qcom,smp2p-modem qcom,smem <435 428>, IPCC client 2, crash reason 421. */
++static struct edge ed_mpss = {.name = "MPSS", .pid = 1, .item_in = 435, .item_out = 428, .item_crash = 421, .client = 2};
++static bool mp_handed;
++#define AD_EDGES 3u
++static struct edge *const ad_edges[AD_EDGES] = {&ed_adsp, &ed_soccp, &ed_mpss};
+ 
+ static vm_offset_t ad_smem_va, ad_mutex;
+ static QcomSmem ad_smem;
+@@ -1076,7 +1080,7 @@ ipcc_poll(void)
+ 		ad_wr(ad_ipcc, IPCC_RECV_CLEAR, id);
+ 		taken++;
+ 		bool known = false;
+-		for (unsigned i = 0; i < 2 && !known; i++) {
++		for (unsigned i = 0; i < AD_EDGES && !known; i++) {
+ 			struct edge *e = ad_edges[i];
+ 			if (id == ((e->client << 16) | IPCC_SIG_SMP2P)) {
+ 				__atomic_fetch_add(&e->bells[0], 1, __ATOMIC_RELAXED);
+@@ -1267,6 +1271,10 @@ p2p_service(struct edge *e)
+ 		(void)arc_vote("lmx.lvl", 0);
+ 		(void)bcm_vote("LP0", 0);
+ 	}
++	if (e == &ed_mpss && (value & SLAVE_HANDOVER) && !mp_handed) {
++		mp_handed = true;                  /* k74: the modem holds its own MSS vote now */
++		(void)arc_vote("mss.lvl", 0);
++	}
+ }
+ 
+ /* ---- GLINK ------------------------------------------------------------------------------ */
+@@ -2674,6 +2682,103 @@ adsp_boot(void)
+ 	(void)b_dtb;
+ }
+ 
++/* ---- the modem (MPSS), k74 -------------------------------------------------------------- */
++
++/*
++ * Boot-arg pandora_mpss: 1 = TrustZone queries for the modem's PAS ids only, 2 = also load and start the modem
++ * pandora_mpss_delay seconds after the thread starts (default 45, after the ADSP). First step of the baseband
++ * guide (unixnu.com/porting/baseband; QcomBaseband expects the board to start the modem and supply SMEM/SMP2P,
++ * GLINK/QRTR and rmtfs). As drivers/remoteproc/qcom_q6v5_pas.c sm8750_mpss_resource: pas 4, DTB pas 0x26, crash
++ * reason SMEM item 421, load_state "modem", proxy domains cx and mss. From this phone's DT
++ * (remoteproc-mss@04080000, qcom,canoe-modem-pas): firmware modem.mdt + modem_dtb.mdt, carveouts mpss
++ * 0x8aa00000 + 0xeb00000 and q6_mpss_dtb 0x99500000 + 0x80000, cx-uV-uA 384, mx-supply pmh0110_d_s1 (msslvl)
++ * 320, SMP2P qcom,smem <435 428> on IPCC client 2. Not done in this step: the DSM carveouts' hyp assignment
++ * (dsm_partition_1/2, Linux region_assign to VMID MSS_MSA), the DDR bus vote and rmtfs; a crash-reason string
++ * from SMEM item 421 says which the modem misses first. CX is never voted here: the apps, GPU and display share
++ * it and an apps-DRV vote of 0 would drop theirs.
++ */
++#define MP_PAS_MAIN      4u
++#define MP_PAS_DTB       0x26u
++#define MP_MEM_PA        0x8aa00000ull
++#define MP_MEM_SIZE      0xeb00000ull
++#define MP_DTB_PA        0x99500000ull
++#define MP_DTB_SIZE      0x80000ull
++#define MP_MSS_LEVEL     320u
++
++
++static void
++mpss_boot(void)
++{
++	int err;
++	uint64_t b_dtb = 0, b_main = 0, t0;
++	struct scm_res r;
++	unsigned wait_ms = 10000;
++	(void)PE_parse_boot_argn("pandora_mpss_wait", &wait_ms, sizeof(wait_ms));
++	if (fw_mount()) {
++		printf("PANDORA MPSS: firmware partition not mounted\n");
++		return;
++	}
++	ed_mpss.t0 = mach_absolute_time();
++	if ((err = p2p_setup(&ed_mpss, "before the start"))) {
++		return;
++	}
++	if ((err = qmp_send("{class: image, res: load_state, name: modem, val: on}"))) {
++		printf("PANDORA MPSS: load_state failed %d\n", err);
++	}
++	(void)arc_vote("mss.lvl", MP_MSS_LEVEL);
++	static const unsigned ids[] = {MP_PAS_MAIN, MP_PAS_DTB};
++	for (unsigned i = 0; i < 2; i++) {
++		struct scm_res s, q;
++		scm_smc(SCM_FN(2, 7), SCM_ARGS(1), ids[i], 0, 0, 0, &q);
++		scm_smc(SCM_FN(2, 6), SCM_ARGS(1), ids[i], 0, 0, 0, &s);
++		printf("PANDORA MPSS: pas %#x supported a0 %#llx a1 %#llx, shutdown -> a0 %#llx a1 %#llx\n",
++		    ids[i], q.a0, q.a1, s.a0, s.a1);
++	}
++	if ((err = pas_load("modem_dtb", true, MP_PAS_DTB, MP_DTB_PA, MP_DTB_SIZE, &b_dtb)) ||
++	    (err = pas_auth(MP_PAS_DTB))) {
++		printf("PANDORA MPSS: DTB image failed %d\n", err);
++	}
++	if ((err = pas_load("modem", true, MP_PAS_MAIN, MP_MEM_PA, MP_MEM_SIZE, &b_main))) {
++		printf("PANDORA MPSS: main image failed %d\n", err);
++		goto undo;
++	}
++	t0 = ed_mpss.t0 = mach_absolute_time();
++	if ((err = pas_auth(MP_PAS_MAIN))) {
++		printf("PANDORA MPSS: main image failed %d\n", err);
++		goto undo;
++	}
++	printf("PANDORA MPSS: modem released from reset\n");
++	uint64_t until;
++	clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &until);
++	while (!(ed_mpss.slave & (SLAVE_READY | SLAVE_FATAL)) && mach_absolute_time() < until) {
++		ipcc_poll();
++		p2p_service(&ed_mpss);
++		ad_sleep(1);
++	}
++	smem_survey(&ed_mpss, "after the wait");
++	if (!(ed_mpss.slave & SLAVE_READY) || (ed_mpss.slave & SLAVE_FATAL)) {
++		printf("PANDORA MPSS: not ready after %llu ms (slave-kernel %#x)\n", ad_ms(t0), ed_mpss.slave);
++		smem_crash_reason(&ed_mpss);
++		/* Stopped as qcom_pas_start's error path. */
++		scm_smc(SCM_FN(2, 6), SCM_ARGS(1), MP_PAS_MAIN, 0, 0, 0, &r);
++		printf("PANDORA MPSS: pas %u shutdown -> a0 %#llx a1 %#llx\n", MP_PAS_MAIN, r.a0, r.a1);
++		goto undo;
++	}
++	printf("PANDORA MPSS: ready after %llu ms (slave-kernel %#x)\n", ad_ms(t0), ed_mpss.slave);
++	/* GLINK up so the modem's opens (IPCRTR for QRTR, DS) are seen and logged; nobody serves them yet. */
++	(void)gl_start(&ed_mpss, false);
++	return;
++undo:
++	scm_smc(SCM_FN(2, 6), SCM_ARGS(1), MP_PAS_DTB, 0, 0, 0, &r);
++	printf("PANDORA MPSS: pas %u shutdown -> a0 %#llx a1 %#llx\n", MP_PAS_DTB, r.a0, r.a1);
++	if (!mp_handed) {
++		(void)arc_vote("mss.lvl", 0);
++	}
++	(void)qmp_send("{class: image, res: load_state, name: modem, val: off}");
++	(void)b_main;
++	(void)b_dtb;
++}
++
+ /* ---- the apps SMMU and the buffer the audio DSP reads ------------------------------------ */
+ 
+ /*
+@@ -2856,8 +2961,8 @@ adsp_thread(void *arg, wait_result_t result)
+ 	/* k18 backport (main 0226-0299): the speaker path is on by default, as the kernel18 cmdline has no room
+ 	 * for its boot-args (pandora_adsp=2 pandora_spk=3 pandora_spk_live=1); pandora_adsp=0 or pandora_spk=0 turn
+ 	 * it off. pandora_battery stays off: SweetBattery keeps its own path. */
+-	int mode = 2, battery = 0;
+-	unsigned delay_s = 20, bdelay_s = 5;
++	int mode = 2, battery = 0, mpss = 0;
++	unsigned delay_s = 20, bdelay_s = 5, mdelay_s = 45;
+ 	(void)arg;
+ 	(void)result;
+ 	spk.level = 3;
+@@ -2866,6 +2971,8 @@ adsp_thread(void *arg, wait_result_t result)
+ 	(void)PE_parse_boot_argn("pandora_adsp_delay", &delay_s, sizeof(delay_s));
+ 	(void)PE_parse_boot_argn("pandora_battery", &battery, sizeof(battery));
+ 	(void)PE_parse_boot_argn("pandora_battery_delay", &bdelay_s, sizeof(bdelay_s));
++	(void)PE_parse_boot_argn("pandora_mpss", &mpss, sizeof(mpss));
++	(void)PE_parse_boot_argn("pandora_mpss_delay", &mdelay_s, sizeof(mdelay_s));
+ 	(void)PE_parse_boot_argn("pandora_spk", &spk.level, sizeof(spk.level));
+ 	(void)PE_parse_boot_argn("pandora_spk_live", &spk_live, sizeof(spk_live));
+ 	if (mode < 2) {
+@@ -2885,19 +2992,20 @@ adsp_thread(void *arg, wait_result_t result)
+ 		scm_smc(SCM_FN(0xc, 0x1c), SCM_ARGS(0), 0, 0, 0, 0, &r);
+ 		printf("PANDORA ADSP: shm_bridge_enable -> a0 %#llx a1 %#llx\n", r.a0, r.a1);
+ 	}
+-	if (mode < 2 && !battery) {
++	if (mode < 2 && !battery && !mpss) {
+ 		printf("PANDORA ADSP: done\n");
+ 		(void)thread_terminate(current_thread());
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+-	uint64_t adsp_at, batt_at, fast_until, next_report;
++	uint64_t adsp_at, batt_at, mpss_at, fast_until, next_report;
++	clock_interval_to_deadline(mdelay_s * 1000u, NSEC_PER_MSEC, &mpss_at);
+ 	clock_interval_to_deadline(delay_s * 1000u, NSEC_PER_MSEC, &adsp_at);
+ 	clock_interval_to_deadline(bdelay_s * 1000u, NSEC_PER_MSEC, &batt_at);
+ 	clock_interval_to_deadline(60000, NSEC_PER_MSEC, &fast_until);
+ 	clock_interval_to_deadline(5000, NSEC_PER_MSEC, &next_report);
+-	bool adsp_done = mode < 2, batt_done = !battery;
++	bool adsp_done = mode < 2, batt_done = !battery, mpss_done = !mpss;
+ 	if (rproc_map()) {
+-		adsp_done = batt_done = true;
++		adsp_done = batt_done = mpss_done = true;
+ 	} else {
+ 		ad_irq_start();
+ 		smmu_survey(spk.level > 0);
+@@ -2914,8 +3022,21 @@ adsp_thread(void *arg, wait_result_t result)
+ 			adsp_boot();
+ 			clock_interval_to_deadline(30000, NSEC_PER_MSEC, &fast_until);
+ 		}
++		if (!mpss_done && now >= mpss_at) {
++			mpss_done = true;
++			if (mpss >= 2) {
++				mpss_boot();
++			} else {
++				static const unsigned mp_ids[] = {MP_PAS_MAIN, MP_PAS_DTB};
++				for (unsigned i = 0; i < 2; i++) {
++					scm_smc(SCM_FN(2, 7), SCM_ARGS(1), mp_ids[i], 0, 0, 0, &r);
++					printf("PANDORA MPSS: pas_is_supported(%#x) -> a0 %#llx a1 %#llx\n", mp_ids[i], r.a0, r.a1);
++				}
++			}
++			clock_interval_to_deadline(30000, NSEC_PER_MSEC, &fast_until);
++		}
+ 		ipcc_poll();
+-		for (unsigned i = 0; i < 2; i++) {
++		for (unsigned i = 0; i < AD_EDGES; i++) {
+ 			p2p_service(ad_edges[i]);
+ 			gl_service(ad_edges[i]);
+ 		}
+@@ -2923,7 +3044,7 @@ adsp_thread(void *arg, wait_result_t result)
+ 		spk_step();
+ 		bm_step();
+ 		now = mach_absolute_time();
+-		for (unsigned i = 0; i < 2; i++) {
++		for (unsigned i = 0; i < AD_EDGES; i++) {
+ 			gl_report(ad_edges[i], now >= next_report);
+ 		}
+ 		if (now >= next_report) {
+@@ -2944,10 +3065,11 @@ pandora_adsp_init(void)
+ 	pandora_wifi_init();        /* WCN7860 driver: opt-in pandora_wifi=1, own thread, starts after 20 s */
+ 	pandora_bt_init();          /* k63: Bluetooth UART/HCI, opt-in pandora_bt=1..20, own thread */
+ 	thread_t thread;
+-	int on = 2, battery = 0;                 /* k18 backport: on by default (adsp_thread) */
++	int on = 2, battery = 0, mpss = 0;       /* k18 backport: on by default (adsp_thread) */
+ 	(void)PE_parse_boot_argn("pandora_adsp", &on, sizeof(on));
+ 	(void)PE_parse_boot_argn("pandora_battery", &battery, sizeof(battery));
+-	if (!on && !battery) {
++	(void)PE_parse_boot_argn("pandora_mpss", &mpss, sizeof(mpss));
++	if (!on && !battery && !mpss) {
+ 		return;
+ 	}
+ 	if (kernel_thread_start(adsp_thread, NULL, &thread) == KERN_SUCCESS) {
