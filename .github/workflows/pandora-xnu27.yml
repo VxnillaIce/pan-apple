@@ -49,6 +49,8 @@ jobs:
         run: |
           x=/Applications/Xcode_26.6.app; [ -d "$x" ] || x=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
           echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"; echo "using $x"
+          # Part of the cache key: objects from one compiler are never reused with another.
+          echo "XCODE_ID=$(basename "$x" .app)-$(xcodebuild -version | tail -1 | awk '{print $NF}')" >> "$GITHUB_ENV"
       - name: Install host tools
         run: |
           brew install llvm lld dtc
@@ -56,6 +58,15 @@ jobs:
       - name: Toolchain
         run: |
           sw_vers; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; clang --version | head -n 1
+      # The work tree (patched XNU source, compile records, objects of both kernels, archives) from the last run.
+      # UniXNU gives unchanged sources their old timestamps when it re-patches, so make rebuilds only what changed, and
+      # the bootstrap pass is skipped once its compile records exist. A new entry is saved after every run.
+      - name: Restore the work tree
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.WORK }}
+          key: xnu27-work-${{ env.XCODE_ID }}-${{ github.run_id }}
+          restore-keys: xnu27-work-${{ env.XCODE_ID }}-
       - name: Configure and fetch
         run: |
           ./unixnu defconfig "$DEFCONFIG" -D device
@@ -64,6 +75,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./unixnu build kernel --skip-prelink -D device
+      - name: Save the work tree
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.WORK }}
+          key: xnu27-work-${{ env.XCODE_ID }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Collect the open-source outputs
         if: always()
         run: |
