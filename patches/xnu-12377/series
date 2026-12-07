@@ -4,3 +4,4 @@ pandora-cssc-emulation.patch
 pandora-platform-sleep-hook.patch
 pandora-log.patch
 pandora-fbcon.patch
+pandora-pmgr-nub.patch
