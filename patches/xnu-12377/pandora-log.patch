@@ -135,7 +135,7 @@ new file mode 100644
 +#include <vm/vm_kern_xnu.h>
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
-+#include <libkern/libkern.h>
++#include <string.h>
 +#include <sys/errno.h>
 +#include <arm64/pandora_log.h>
 +
