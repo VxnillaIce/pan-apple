@@ -99,7 +99,7 @@ diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_log.c
-@@ -0,0 +1,722 @@
+@@ -0,0 +1,741 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) persistent console log for the iOS 27 kernel.
 + *
@@ -199,6 +199,8 @@ new file mode 100644
 +static unsigned pl_next;
 +static uint64_t pl_blocks;
 +static bool pl_ready;
++/* Sense key, ASC and ASCQ of the last CHECK CONDITION (UFS autosense in the response UPIU), 0 when none. */
++static uint32_t pl_sense;
 +static uint64_t pl_flushed, pl_seq;
 +static uint32_t pl_secs = 3;
 +
@@ -347,7 +349,8 @@ new file mode 100644
 +static int
 +ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 +{
-+	/* The command whitelist: TEST UNIT READY, READ(10), SYNCHRONIZE CACHE(10), and WRITE(10) inside the log file. */
++	/* The command whitelist: TEST UNIT READY, READ(10), SYNCHRONIZE CACHE(10), START STOP UNIT with START=1 (no media
++	 * access; only for "initializing command required"), and WRITE(10) inside the log file. */
 +	bool ok;
 +	if (write) {
 +		ok = cdb_len == 10 && cdb[0] == 0x2a && pl_ready &&
@@ -356,7 +359,8 @@ new file mode 100644
 +		    (uint64_t)cdb[7] << 8 | cdb[8]);
 +	} else {
 +		ok = (cdb_len == 6 && cdb[0] == 0x00 && len == 0) || (cdb_len == 10 && cdb[0] == 0x28) ||
-+		    (cdb_len == 10 && cdb[0] == 0x35 && len == 0);
++		    (cdb_len == 10 && cdb[0] == 0x35 && len == 0) ||
++		    (cdb_len == 6 && cdb[0] == 0x1b && cdb[4] == 0x01 && len == 0);
 +	}
 +	if (!ok || len > BOUNCE_SIZE) {
 +		printf("PANDORA LOG: refused SCSI 0x%02x (%u bytes)\n", cdb_len ? cdb[0] : 0xff, len);
@@ -421,9 +425,16 @@ new file mode 100644
 +		dma_sync(DMA_BOUNCE, len);
 +	}
 +	uint32_t ocs = utrd->dw2 & 0xff;
++	pl_sense = 0;
++	if (ocs == 0 && ucd->resp[0] == 0x21 && ucd->resp[6] == 0 && ucd->resp[7] == 0x02 &&
++	    ((uint32_t)ucd->resp[10] << 8 | ucd->resp[11]) >= 2 + 14 && ((uint32_t)ucd->resp[32] << 8 | ucd->resp[33]) >= 14) {
++		/* Data segment: sense length (2 bytes), then fixed-format sense data. */
++		const uint8_t *sense = &ucd->resp[34];
++		pl_sense = (uint32_t)(sense[2] & 0x0f) << 16 | (uint32_t)sense[12] << 8 | sense[13];
++	}
 +	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
-+		printf("PANDORA LOG: UFS command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
-+		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		printf("PANDORA LOG: UFS command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x sense %x/%02x/%02x\n",
++		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7], pl_sense >> 16, (pl_sense >> 8) & 0xff, pl_sense & 0xff);
 +		return EIO;
 +	}
 +	return 0;
@@ -795,9 +806,17 @@ new file mode 100644
 +		printf("PANDORA LOG: UFS hibernate exit: %x\n", error);
 +	}
 +	if (!error) {
-+		static const uint8_t tur[6] = { 0x00 };
-+		/* The first command after the bootloader may report a unit attention. */
-+		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++		static const uint8_t tur[6] = { 0x00 }, start[6] = { 0x1b, 0, 0, 0, 0x01, 0 };
++		/* After our host reset the unit may report unit attention (6/29/xx), becoming ready (2/04/01), or want an
++		 * initializing command (2/04/02: START STOP UNIT, sent once). Up to 20 tries, 10 ms apart. */
++		bool started = false;
++		for (int i = 0; i < 20 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++			if (pl_sense == 0x020402 && !started) {
++				started = true;
++				int s = ufs_scsi(start, sizeof(start), 0, false);
++				printf("PANDORA LOG: START STOP UNIT: %d\n", s);
++			}
++			delay(10000);
 +		}
 +	}
 +	if (!error) {
