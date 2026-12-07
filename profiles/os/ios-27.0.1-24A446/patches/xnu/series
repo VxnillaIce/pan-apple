@@ -1,0 +1,7 @@
+# Pandora (Xiaomi 17 Pro, SM8850) as iPhone 17 Pro (iPhone18,1) on iOS 27.0.1.
+# OS patch paths for xnu-12377.121.6, one per line in application order.
+# No Darwin 26 XNU source is published yet; 24A446 runs on xnu-12377 with the Darwin 26 system calls and KPIs added.
+arch:../../../patches/xnu-12377/zzz-boot-progress.patch
+arch:../../../patches/xnu-12377/darwin26-syscalls.patch
+arch:../../../patches/xnu-12377/darwin26-kpi.patch
+arch:../../../patches/xnu-12377/darwin26-shared-region.patch
