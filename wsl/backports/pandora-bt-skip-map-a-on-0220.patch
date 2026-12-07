@@ -1,0 +1,35 @@
+# k72: boot-arg pandora_bt_noa=1 skips Bluetooth level 20 phase A (TME-L map A over UART); one experiment on whether the ROM needs TME-L from the host. Default unchanged.
+diff --git a/bsd/dev/pandora_bt.c b/bsd/dev/pandora_bt.c
+index 2150094..c17bca4 100644
+--- a/bsd/dev/pandora_bt.c
++++ b/bsd/dev/pandora_bt.c
+@@ -341,6 +341,7 @@ static struct bt_win bt_wins[] = {
+ enum { BT_W_VOTE, BT_W_RCG, BT_W_HALT, BT_W_SE, BT_W_SWCTRL, BT_W_UART, BT_W_WRAPPER, BT_W_COUNT };
+ 
+ static int bt_level, bt_wait;
++static unsigned bt_skip_map_a;   /* k72: pandora_bt_noa=1 skips level 20 phase A (TME-L over UART) */
+ static unsigned bt_rate;
+ static int bt_uart_stop(void);
+ 
+@@ -5081,6 +5082,13 @@ bt_peri_level20(void)
+ 	 * Android's captured map carried no 34-prefixed RX, but our ROM is not
+ 	 * Android's: the v2055-A boot put A's tail at 0.501 s and then lost 0x19
+ 	 * and GetVer altogether. Ask map A first, before interpreting B. */
++	/* k72: with pandora_bt_noa=1 phase A is not sent: one experiment on whether this ROM needs TME-L from the
++	 * host at all (k70: the Wi-Fi firmware refused it over WLFW with QMI 0x53, hardware restricted). */
++	if (bt_skip_map_a) {
++		printf("PANDORA BT: level 20: phase A (TME-L map A) skipped by pandora_bt_noa=1\n");
++		pandora_log_sync();
++		err = 0;
++	} else
+ 	err = bt_peri_tlv_stage(pandora_peri_tmel_elf,
+ 	    pandora_peri_tmel_elf_len, "PERI TME-L map A", 0x03,
+ 	    BT_PERI_ASEG_LAST_ACK_MS);
+@@ -5470,6 +5478,7 @@ void
+ pandora_bt_init(void)
+ {
+ 	(void)PE_parse_boot_argn("pandora_bt", &bt_level, sizeof(bt_level));
++	(void)PE_parse_boot_argn("pandora_bt_noa", &bt_skip_map_a, sizeof(bt_skip_map_a));
+ 	if (!bt_level) {
+ 		return;
+ 	}
