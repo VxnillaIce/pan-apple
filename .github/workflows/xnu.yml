@@ -308,6 +308,7 @@ jobs:
           cp wsl/backports/pandora-bt-fat12-on-0220.patch dxb/patches/0269-pandora-bt-fat12.patch
           cp wsl/backports/pandora-data-disk-on-0220.patch dxb/patches/0270-pandora-data-disk.patch
           cp wsl/backports/pandora-data-mount-on-0220.patch dxb/patches/0271-pandora-data-mount.patch
+          cp wsl/backports/pandora-data-seed-on-0220.patch dxb/patches/0272-pandora-data-seed.patch
           # The staging scripts only run for SWEET; FUXI and PANDORA use the same staged sources
           sed -i '' 's/\[\[ "\${MACHINE_CONFIG:-}" == SWEET \]\]/[[ "${MACHINE_CONFIG:-}" =~ ^(SWEET|FUXI|PANDORA)$ ]]/' dxb/patches/*.sh
           grep -h 'MACHINE_CONFIG:-' dxb/patches/*.sh

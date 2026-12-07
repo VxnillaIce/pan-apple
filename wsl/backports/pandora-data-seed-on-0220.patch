@@ -1,0 +1,337 @@
+# k67: boot-arg pandora_data_seed=SRC: once, copy SRC (dirs, files, owners, modes, flags, times, xattrs; every file compared) into the data disk mounted directly inside SRC, then write .pandora-seeded.
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index e43a429..7d44048 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14610,6 +14610,321 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+  */
+ void pandora_data_mount(void);
+ 
++/*
++ * k67: boot-arg pandora_data_seed=SRC, with the data disk mounted on a directory directly inside SRC (the test mount
++ * SRC/Recordings): copy every directory and regular file of SRC except that mount point into the data disk, with
++ * owner, group, mode, flags, times and extended attributes, read every copied file back and compare it, give the
++ * data disk's root SRC's owner, mode and times, recreate the mount point's own (empty) directory, and only then write
++ * the marker .pandora-seeded. A data disk that has the marker is never seeded again; SRC is only read.
++ */
++#define PDS_BUF   (256u << 10)
++#define PDS_DIRBUF 8192u
++#define PDS_DEPTH 16
++struct pds {
++	vfs_context_t ctx;
++	char *a, *b;                    /* PDS_BUF each */
++	uint32_t dirs, files, xattrs, skipped;
++	uint64_t bytes;
++};
++
++static void
++pds_wanted(struct vnode_attr *va)
++{
++	VATTR_INIT(va);
++	VATTR_WANTED(va, va_mode);
++	VATTR_WANTED(va, va_uid);
++	VATTR_WANTED(va, va_gid);
++	VATTR_WANTED(va, va_flags);
++	VATTR_WANTED(va, va_create_time);
++	VATTR_WANTED(va, va_modify_time);
++	VATTR_WANTED(va, va_access_time);
++}
++
++/* owner, mode, flags, times of src onto dst (times last, after everything that changes them) */
++static int
++pds_setattrs(vnode_t src, vnode_t dst, struct pds *ps)
++{
++	struct vnode_attr sa, da;
++	int error;
++
++	pds_wanted(&sa);
++	if ((error = vnode_getattr(src, &sa, ps->ctx))) {
++		return error;
++	}
++	VATTR_INIT(&da);
++	VATTR_SET(&da, va_uid, sa.va_uid);
++	VATTR_SET(&da, va_gid, sa.va_gid);
++	VATTR_SET(&da, va_mode, sa.va_mode & ALLPERMS);
++	if (VATTR_IS_SUPPORTED(&sa, va_flags) && sa.va_flags) {
++		VATTR_SET(&da, va_flags, sa.va_flags);
++	}
++	if (VATTR_IS_SUPPORTED(&sa, va_create_time)) {
++		VATTR_SET(&da, va_create_time, sa.va_create_time);
++	}
++	VATTR_SET(&da, va_modify_time, sa.va_modify_time);
++	VATTR_SET(&da, va_access_time, sa.va_access_time);
++	return vnode_setattr(dst, &da, ps->ctx);
++}
++
++static int
++pds_xattrs(vnode_t src, vnode_t dst, struct pds *ps)
++{
++	size_t size = 0, got;
++	int error = vn_listxattr(src, NULL, &size, XATTR_NOSECURITY, ps->ctx);
++	if (error == ENOATTR || error == ENOTSUP || (!error && !size)) {
++		return 0;
++	}
++	if (error || size > PDS_BUF) {
++		return error ? error : E2BIG;
++	}
++	char *names = ps->b;            /* free here: files are compared after their xattrs are copied */
++	uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	uio_addiov(u, CAST_USER_ADDR_T(names), size);
++	error = vn_listxattr(src, u, &got, XATTR_NOSECURITY, ps->ctx);
++	got = size - (size_t)uio_resid(u);
++	uio_free(u);
++	for (size_t at = 0; !error && at < got;) {
++		const char *name = names + at;
++		size_t len = strnlen(name, got - at);
++		if (len == got - at) {
++			return EINVAL;
++		}
++		at += len + 1;
++		size_t vsize = 0;
++		u = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(u, CAST_USER_ADDR_T(ps->a), PDS_BUF);
++		error = vn_getxattr(src, name, u, &vsize, XATTR_NOSECURITY, ps->ctx);
++		vsize = PDS_BUF - (size_t)uio_resid(u);
++		uio_free(u);
++		if (error) {
++			printf("PANDORA DATA: seed: getxattr %s: %d\n", name, error);
++			break;
++		}
++		u = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++		uio_addiov(u, CAST_USER_ADDR_T(ps->a), vsize);
++		error = vn_setxattr(dst, name, u, XATTR_NOSECURITY, ps->ctx);
++		uio_free(u);
++		if (error) {
++			printf("PANDORA DATA: seed: setxattr %s: %d\n", name, error);
++		} else {
++			ps->xattrs++;
++		}
++	}
++	return error;
++}
++
++static int
++pds_io(enum uio_rw rw, vnode_t vp, char *buf, int len, off_t off, struct pds *ps)
++{
++	int resid = 0;
++	int error = vn_rdwr(rw, vp, buf, len, off, UIO_SYSSPACE, 0, vfs_context_ucred(ps->ctx), &resid,
++	    vfs_context_proc(ps->ctx));
++	return error ? error : (resid ? EIO : 0);
++}
++
++static int
++pds_file(const char *src, const char *dst, struct pds *ps)
++{
++	vnode_t sv = NULLVP, dv = NULLVP;
++	off_t size = 0, off;
++	int error;
++
++	if ((error = vnode_open(src, FREAD, 0, 0, &sv, ps->ctx))) {
++		return error;
++	}
++	if ((error = vnode_open(dst, O_CREAT | O_TRUNC | FREAD | FWRITE, 0600, 0, &dv, ps->ctx))) {
++		vnode_close(sv, FREAD, ps->ctx);
++		return error;
++	}
++	error = vnode_size(sv, &size, ps->ctx);
++	for (off = 0; !error && off < size; off += PDS_BUF) {
++		int n = (int)MIN((off_t)PDS_BUF, size - off);
++		error = pds_io(UIO_READ, sv, ps->a, n, off, ps);
++		if (!error) {
++			error = pds_io(UIO_WRITE, dv, ps->a, n, off, ps);
++		}
++	}
++	if (!error) {
++		error = pds_xattrs(sv, dv, ps);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(dv, MNT_WAIT, ps->ctx);
++	}
++	off_t dsize = -1;
++	if (!error && (error = vnode_size(dv, &dsize, ps->ctx)) == 0 && dsize != size) {
++		error = EIO;
++	}
++	for (off = 0; !error && off < size; off += PDS_BUF) {       /* compare every byte */
++		int n = (int)MIN((off_t)PDS_BUF, size - off);
++		error = pds_io(UIO_READ, sv, ps->a, n, off, ps);
++		if (!error) {
++			error = pds_io(UIO_READ, dv, ps->b, n, off, ps);
++		}
++		if (!error && memcmp(ps->a, ps->b, n)) {
++			printf("PANDORA DATA: seed: %s differs at 0x%llx\n", dst, (unsigned long long)off);
++			error = EIO;
++		}
++	}
++	if (!error) {
++		error = pds_setattrs(sv, dv, ps);
++	}
++	vnode_close(dv, FREAD | FWRITE, ps->ctx);
++	vnode_close(sv, FREAD, ps->ctx);
++	if (!error) {
++		ps->files++;
++		ps->bytes += (uint64_t)size;
++	}
++	return error;
++}
++
++static int
++pds_mkdir(const char *path, struct pds *ps)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, 0700);
++	int error = mkdir1at(ps->ctx, CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++	return error == EEXIST ? 0 : error;
++}
++
++static int
++pds_dir(const char *src, const char *dst, const char *skip, int depth, struct pds *ps)
++{
++	vnode_t sv = NULLVP;
++	int error, eof = 0;
++	off_t cookie = 0;
++
++	if (depth > PDS_DEPTH) {
++		return ELOOP;
++	}
++	if ((error = vnode_lookup(src, 0, &sv, ps->ctx))) {
++		return error;
++	}
++	char *dbuf = kalloc_data(PDS_DIRBUF + 2 * MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	char *s2 = dbuf + PDS_DIRBUF, *d2 = s2 + MAXPATHLEN;
++	while (!error && !eof) {
++		int num = 0;
++		uio_t u = uio_create(1, cookie, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(u, CAST_USER_ADDR_T(dbuf), PDS_DIRBUF);
++		error = VNOP_READDIR(sv, u, 0, &eof, &num, ps->ctx);
++		size_t got = PDS_DIRBUF - (size_t)uio_resid(u);
++		cookie = uio_offset(u);
++		uio_free(u);
++		if (error || !got) {
++			break;
++		}
++		for (char *at = dbuf; !error && at + offsetof(struct dirent, d_name) <= dbuf + got;) {
++			struct dirent *d = (struct dirent *)at;
++			if (!d->d_reclen) {
++				break;
++			}
++			at += d->d_reclen;
++			if (!d->d_ino || (d->d_namlen == 1 && d->d_name[0] == '.') ||
++			    (d->d_namlen == 2 && d->d_name[0] == '.' && d->d_name[1] == '.') ||
++			    (skip && d->d_namlen == strlen(skip) && !strncmp(d->d_name, skip, d->d_namlen))) {
++				continue;
++			}
++			if (snprintf(s2, MAXPATHLEN, "%s/%.*s", src, d->d_namlen, d->d_name) >= MAXPATHLEN ||
++			    snprintf(d2, MAXPATHLEN, "%s/%.*s", dst, d->d_namlen, d->d_name) >= MAXPATHLEN) {
++				error = ENAMETOOLONG;
++			} else if (d->d_type == DT_DIR) {
++				error = pds_mkdir(d2, ps);
++				if (!error) {
++					error = pds_dir(s2, d2, NULL, depth + 1, ps);
++				}
++			} else if (d->d_type == DT_REG) {
++				error = pds_file(s2, d2, ps);
++			} else {
++				printf("PANDORA DATA: seed: %s is not a file or directory (type %u): not copied\n", s2, d->d_type);
++				ps->skipped++;
++			}
++			if (error) {
++				printf("PANDORA DATA: seed: %s: error %d\n", s2, error);
++			}
++		}
++	}
++	if (!error) {                    /* the directory's own owner, mode, xattrs and times, after its contents */
++		vnode_t dv = NULLVP;
++		if ((error = vnode_lookup(dst, 0, &dv, ps->ctx)) == 0) {
++			error = pds_xattrs(sv, dv, ps);
++			if (!error) {
++				error = pds_setattrs(sv, dv, ps);
++			}
++			vnode_put(dv);
++		}
++		if (!error) {
++			ps->dirs++;
++		}
++	}
++	kfree_data(dbuf, PDS_DIRBUF + 2 * MAXPATHLEN);
++	vnode_put(sv);
++	return error;
++}
++
++static void
++pandora_data_seed(const char *mnt)
++{
++	char src[128] = "", marker[160];
++	vnode_t vp = NULLVP;
++	struct pds ps = { .ctx = vfs_context_kernel() };
++	int error;
++
++	if (!PE_parse_boot_arg_str("pandora_data_seed", src, sizeof(src)) || src[0] != '/') {
++		return;
++	}
++	size_t sl = strlen(src);
++	const char *skip = mnt + sl + 1;
++	if (strncmp(mnt, src, sl) || mnt[sl] != '/' || !*skip || strchr(skip, '/')) {
++		printf("PANDORA DATA: seed: mount point %s is not a directory directly inside %s: not seeding\n", mnt, src);
++		return;
++	}
++	snprintf(marker, sizeof(marker), "%s/.pandora-seeded", mnt);
++	if (vnode_lookup(marker, 0, &vp, ps.ctx) == 0) {
++		vnode_put(vp);
++		printf("PANDORA DATA: seed: %s exists: already seeded\n", marker);
++		return;
++	}
++	ps.a = kalloc_data(PDS_BUF, Z_WAITOK);
++	ps.b = kalloc_data(PDS_BUF, Z_WAITOK);
++	printf("PANDORA DATA: seed: copying %s (except %s) into the data disk\n", src, skip);
++	error = pds_dir(src, mnt, skip, 0, &ps);           /* also gives the data disk's root src's attributes */
++	if (!error) {                                       /* the mount point's own directory, empty, as src's */
++		char path[160];
++		vnode_t sv = NULLVP, dv = NULLVP;
++		snprintf(path, sizeof(path), "%s/%s", mnt, skip);
++		error = pds_mkdir(path, &ps);
++		if (!error && (error = vnode_lookup(src, 0, &sv, ps.ctx)) == 0) {
++			if ((error = vnode_lookup(path, 0, &dv, ps.ctx)) == 0) {
++				struct vnode_attr va;
++				pds_wanted(&va);
++				if ((error = vnode_getattr(sv, &va, ps.ctx)) == 0) {
++					struct vnode_attr da;
++					VATTR_INIT(&da);
++					VATTR_SET(&da, va_uid, va.va_uid);
++					VATTR_SET(&da, va_gid, va.va_gid);
++					VATTR_SET(&da, va_mode, 0755);
++					error = vnode_setattr(dv, &da, ps.ctx);
++				}
++				vnode_put(dv);
++			}
++			vnode_put(sv);
++		}
++	}
++	if (!error && (error = vnode_open(marker, O_CREAT | O_EXCL | FWRITE, 0644, 0, &vp, ps.ctx)) == 0) {
++		int n = snprintf(ps.a, PDS_BUF, "seeded from %s: %u directories, %u files, %llu bytes, %u xattrs\n",
++		    src, ps.dirs, ps.files, ps.bytes, ps.xattrs);
++		error = pds_io(UIO_WRITE, vp, ps.a, n, 0, &ps);
++		if (!error) {
++			error = VNOP_FSYNC(vp, MNT_WAIT, ps.ctx);
++		}
++		vnode_close(vp, FWRITE, ps.ctx);
++	}
++	printf("PANDORA DATA: seed: %u directories, %u files, %llu bytes, %u xattrs, %u not copied -> %d%s\n",
++	    ps.dirs, ps.files, ps.bytes, ps.xattrs, ps.skipped, error, error ? " (no marker: tried again next boot)" : "");
++	kfree_data(ps.a, PDS_BUF);
++	kfree_data(ps.b, PDS_BUF);
++}
++
+ void
+ pandora_data_mount(void)
+ {
+@@ -14645,6 +14960,9 @@ pandora_data_mount(void)
+ 	vnode_put(nd.ni_dvp);
+ 	nameidone(&nd);
+ 	printf("PANDORA DATA: mount hfs %s on %s -> %d\n", dev, path, error);
++	if (!error) {
++		pandora_data_seed(path);
++	}
+ }
+ 
+ /* For bsd/dev/pandora_files.c: mkdir of a kernel-space path as the mkdir syscall makes it (patch 0185). */
