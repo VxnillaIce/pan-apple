@@ -35,7 +35,7 @@ index 58abb4f..8a604c6 100644
  			    usbnet_rx_frames, usbnet_rx_drops, usbnet_tx_frames, usbnet_tx_drops);
  		}
 diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
-index 82ed95e..cf37725 100644
+index 82ed95e..dd92a03 100644
 --- a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
 +++ b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
 @@ -20,6 +20,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, uint32
@@ -46,7 +46,7 @@ index 82ed95e..cf37725 100644
  
  #define NATIVE_CONTEXT_BYTES DWC3_CONTEXT_BYTES
  #define GCC_BYTES QUD_GCC_BYTES
-@@ -476,9 +477,50 @@ static int clean_tables(void *cookie, void *cpu, QUSB_U32 bytes)
+@@ -476,9 +477,48 @@ static int clean_tables(void *cookie, void *cpu, QUSB_U32 bytes)
      if (deadline_expired()) return 0;
      return cache_sync(cpu, bytes, DWC3_TO_DEVICE, usb_tables, sizeof(usb_tables));
  }
@@ -79,14 +79,12 @@ index 82ed95e..cf37725 100644
 +        uint32_t e = usb_trace_ring[tail % USB_TRACE_RING].event;
 +        uint64_t ns;
 +        absolutetime_to_nanoseconds(usb_trace_ring[tail % USB_TRACE_RING].at, &ns);
-+        printf("PANDORA USB EVENT: %llu.%03llu %s a 0x%08x b 0x%08x
-+", ns / 1000000000ull, ns / 1000000ull % 1000ull,
++        printf("PANDORA USB EVENT: %llu.%03llu %s a 0x%08x b 0x%08x\n", ns / 1000000000ull, ns / 1000000ull % 1000ull,
 +            e == 99 ? "CONTROLLER FAILED (poll result a)" : e < 9 ? names[e] : "?",
 +            usb_trace_ring[tail % USB_TRACE_RING].a, usb_trace_ring[tail % USB_TRACE_RING].b);
 +        __atomic_store_n(&usb_trace_tail, ++tail, __ATOMIC_RELEASE);
 +    }
-+    if (usb_trace_lost) { printf("PANDORA USB EVENT: %u events lost
-+", usb_trace_lost); usb_trace_lost = 0; }
++    if (usb_trace_lost) { printf("PANDORA USB EVENT: %u events lost\n", usb_trace_lost); usb_trace_lost = 0; }
 +}
  static void core_trace(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t b)
  {
@@ -97,7 +95,7 @@ index 82ed95e..cf37725 100644
      native.status.last_trace = (uint32_t)event;
      native.status.trace_a = a; native.status.trace_b = b;
      native.status.traces++;
-@@ -1026,6 +1068,7 @@ static int poll_owned(void)
+@@ -1026,6 +1066,7 @@ static int poll_owned(void)
      native.status.last_poll_events = ret < 0 ? 0u : (uint32_t)ret;
      buffer_status_owned();
      if (ret < 0 || native.status.io_failed) {

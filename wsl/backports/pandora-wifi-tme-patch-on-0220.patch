@@ -1,9 +1,9 @@
 # k69: Wi-Fi WLFW sends the TME-L patch like Android cnss2 for Peach: tmel_peach_20.elf in a kept DMA buffer, QMI_WLFW_TME_LITE_INFO_REQ_V01 0x5b {0x01 file 0, 0x02 addr, 0x03 size} after target capability, before regdb. Refusal non-fatal and reported; status exported to pandora_bt.c.
 diff --git a/bsd/dev/pandora_bt.c b/bsd/dev/pandora_bt.c
-index 7a23ba9..c4441d5 100644
+index 7a23ba9..2150094 100644
 --- a/bsd/dev/pandora_bt.c
 +++ b/bsd/dev/pandora_bt.c
-@@ -5042,12 +5042,17 @@ bt_peri_bulk_drain(unsigned window_ms, const char *what)
+@@ -5042,12 +5042,16 @@ bt_peri_bulk_drain(unsigned window_ms, const char *what)
  
  /* Level 20 orchestrator: after the level-19 download chain passes, reset
   * the PERI, then replay the Android trace's three map phases in order. */
@@ -15,17 +15,16 @@ index 7a23ba9..c4441d5 100644
  	int err;
  
 +	/* k69: on Android the Wi-Fi driver (cnss2) hands TME-L to the firmware over WLFW; only record it here. */
-+	printf("PANDORA BT: level 20: Wi-Fi TME-L patch status %u
-+", pandora_wifi_tme_status);
++	printf("PANDORA BT: level 20: Wi-Fi TME-L patch status %u\n", pandora_wifi_tme_status);
 +
  	printf("PANDORA BT: level 20: TME-L map A %u B (TLV) + B %u B + C %u B (HCI 0xfc00) (" BT_PERI_VER ")\n",
  	    (unsigned)pandora_peri_tmel_elf_len,
  	    (unsigned)pandora_peri_tmel_mbn_len,
 diff --git a/bsd/dev/qcom/PeachWlfw.c b/bsd/dev/qcom/PeachWlfw.c
-index 8f15cbb..237644f 100644
+index 8f15cbb..ed55e78 100644
 --- a/bsd/dev/qcom/PeachWlfw.c
 +++ b/bsd/dev/qcom/PeachWlfw.c
-@@ -396,6 +396,33 @@ static int download_dma_file(PeachWlfw *w, const char *name, unsigned message)
+@@ -396,6 +396,34 @@ static int download_dma_file(PeachWlfw *w, const char *name, unsigned message)
      return 0;
  }
  
@@ -36,6 +35,7 @@ index 8f15cbb..237644f 100644
 + * 0 = WLFW_TME_LITE_PATCH_FILE_V01), 0x02 addr (u64), 0x03 size (u32). Android's Bluetooth HAL never sends TME-L over
 + * the UART: the 370 ms from BT_EN to the SoC version leave no room for it. Read-only file from the firmware partition.
 + */
++extern unsigned pandora_wifi_tme_status;
 +unsigned pandora_wifi_tme_status;       /* 0 not tried, 1 accepted, 2 refused or failed (pandora_bt.c reads it) */
 +static int download_tme_patch(PeachWlfw *w)
 +{
@@ -59,7 +59,7 @@ index 8f15cbb..237644f 100644
  /* cnss2/qmi.c's QDSS config download, also required by TB323FU's WCN7860
   * ath12k port (0024). This phone's captured Android log selects the v2
   * fallback below. These are this phone's files, read from its active slot. */
-@@ -474,6 +501,13 @@ int peach_wlfw_bootstrap(PeachWlfw *w)
+@@ -474,6 +502,13 @@ int peach_wlfw_bootstrap(PeachWlfw *w)
      if (!p || len != 4 || w->error) return PeachWlfwProtocol;
      w->soc_id = u32(p);
      report(w, "WLFW chip/board", w->chip_id, w->board_id);
