@@ -65,6 +65,26 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  
  #if CONFIG_DTRACE
  
+diff --git a/osfmk/mach/arm/thread_status.h b/osfmk/mach/arm/thread_status.h
+--- a/osfmk/mach/arm/thread_status.h
++++ b/osfmk/mach/arm/thread_status.h
+@@ -323,6 +323,16 @@
+ 
+ #ifdef XNU_KERNEL_PRIVATE
+ 
++/*
++ * Pandora: the FEAT_CSSC emulator in sleh.c writes kernel and user saved state on every kernel configuration,
++ * RELEASE included. The definitions below repeat those of the CONFIG_DTRACE block identically.
++ */
++#define HAS_ADD_SAVED_STATE_PC          1
++#define HAS_SET_SAVED_STATE_PC          1
++#define HAS_SET_SAVED_STATE_LR          1
++#define HAS_SET_SAVED_STATE_REG         1
++#define HAS_MASK_SAVED_STATE_CPSR       1
++
+ #if CONFIG_DTRACE
+ #define HAS_ADD_SAVED_STATE_PC          1
+ #define HAS_SET_SAVED_STATE_PC          1
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
