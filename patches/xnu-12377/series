@@ -1,1 +1,4 @@
 # SoC patch paths for xnu-12377, one per line in application order.
+# Only the bsd_init.c hunk of sm8550-common sheng-platform-power.patch: the OS patch zzz-boot-progress.patch
+# expects its context. Guarded by XNU_SHENG_PMGR, never defined here, so it compiles to nothing.
+pmgr-hook-anchor.patch
