@@ -1,0 +1,105 @@
+# k68: Apple80211 POWER 0 = administrative radio off (leave/cancel join, refuse joins and scans with ENETDOWN, report powered 0, post POWER_CHANGED); POWER 1 clears it. Failed leave returns its error (no fake success).
+diff --git a/bsd/dev/qcom/PeachApple80211.c b/bsd/dev/qcom/PeachApple80211.c
+index fff8818..7821546 100644
+--- a/bsd/dev/qcom/PeachApple80211.c
++++ b/bsd/dev/qcom/PeachApple80211.c
+@@ -287,11 +287,13 @@ static int set(const AppleRequest *r)
+         if (r->length < sizeof(power)) return EINVAL;
+         int err = copyin(r->data, power, sizeof(power));
+         if (err) return err;
++        if (power[0] != 1 || power[1] != 1 || power[2] > 1) return EINVAL;
++        /* Power 0 is an administrative radio off (leave, no joins or scans; the firmware stays
++         * loaded and transmits nothing), not a hardware teardown, which is still not implemented. */
++        int err = peach_net_radio(power[2]);
++        if (err || !power[2]) return err;
+         PeachNetInfo info; peach_net_info(&info);
+-        /* Idempotent power-on only. Do not acknowledge power-off or
+-         * restart before hardware teardown/drain has been implemented. */
+-        return power[0] == 1 && power[1] == 1 && power[2] == 1 && info.powered &&
+-            info.state != PeachNetFailed ? 0 : EOPNOTSUPP;
++        return info.powered && info.state != PeachNetFailed ? 0 : EOPNOTSUPP;
+     }
+     return EOPNOTSUPP;
+ }
+diff --git a/bsd/dev/qcom/PeachApple80211.h b/bsd/dev/qcom/PeachApple80211.h
+index fdf3c08..93c7e56 100644
+--- a/bsd/dev/qcom/PeachApple80211.h
++++ b/bsd/dev/qcom/PeachApple80211.h
+@@ -2,7 +2,7 @@
+ #ifndef PEACH_APPLE80211_H
+ #define PEACH_APPLE80211_H
+ #include <sys/types.h>
+-enum { PeachAppleScanDone = 10, PeachAppleJoinDone = 9 };
++enum { PeachApplePowerChanged = 1, PeachAppleScanDone = 10, PeachAppleJoinDone = 9 };
+ int peach_apple80211_ioctl(u_long, void *);
+ void peach_apple80211_event(unsigned);
+ void peach_apple80211_link(unsigned status, int rssi); /* 0 manual down, 1 up, 2 lost */
+diff --git a/bsd/dev/qcom/PeachNet.c b/bsd/dev/qcom/PeachNet.c
+index 9a355ee..8fa7920 100644
+--- a/bsd/dev/qcom/PeachNet.c
++++ b/bsd/dev/qcom/PeachNet.c
+@@ -30,6 +30,9 @@ static PeachNetInfo net_info_data;
+ static PeachWmiBss net_bss[PEACH_WMI_BSS_ENTRIES];
+ static PeachWmiScanChannel net_channels[PEACH_WMI_SCAN_CHANNELS];
+ static unsigned net_channel_count, net_join_pending, net_scan_pending, net_leave_pending;
++/* Administrative radio off (Settings Wi-Fi switch, Apple80211 POWER 0): no joins or scans are accepted and the
++ * interface is left; the firmware stays loaded, nothing is transmitted. Cleared by POWER 1. */
++static unsigned net_radio_off;
+ static PeachNetRequest net_request;
+ static mbuf_t net_queue[TX_QUEUE], net_pending;
+ static unsigned net_head, net_count, net_online;
+@@ -66,6 +69,7 @@ int peach_net_request(const PeachNetRequest *request)
+         ((net_snapshot.state != PeachNetReady && net_snapshot.state != PeachNetOnline &&
+           !finishing_leave && !cancelling_join && !during_scan) ||
+          (net_request.action && !replace) || (net_scan_pending && !during_scan)) ? EBUSY : 0;
++    if (!err && net_radio_off && opt != PeachControlLeave) err = ENETDOWN;
+     unsigned cancelled = 0;
+     if (!err) {
+         net_request = *request;
+@@ -186,8 +190,33 @@ void peach_net_info(PeachNetInfo *out)
+ {
+     lck_mtx_lock(&net_lock); *out = net_info_data;
+     out->state = net_snapshot.state; out->error = net_snapshot.error;
++    out->powered = net_info_data.powered && !net_radio_off;
+     lck_mtx_unlock(&net_lock);
+ }
++int peach_net_radio(unsigned on)
++{
++    lck_mtx_lock(&net_lock);
++    if (net_snapshot.state == PeachNetFailed) { lck_mtx_unlock(&net_lock); return ENXIO; }
++    unsigned was_off = net_radio_off, state = net_snapshot.state;
++    net_radio_off = !on;
++    lck_mtx_unlock(&net_lock);
++    if (!on == was_off) return 0;
++    int err = 0;
++    if (!on && (state == PeachNetOnline || state == PeachNetAssociating || state == PeachNetHandshake)) {
++        PeachNetRequest leave = { .action = PeachControlLeave };
++        err = peach_net_request(&leave);
++    }
++    if (err) {                       /* not off: say so (EBUSY lets the caller retry), never pretend */
++        lck_mtx_lock(&net_lock); net_radio_off = was_off; lck_mtx_unlock(&net_lock);
++        printf("PANDORA WIFI: radio off refused: leave from state %u -> %d
++", state, err);
++        return err;
++    }
++    printf("PANDORA WIFI: radio %s (administrative, state %u)
++", on ? "on" : "off", state);
++    peach_apple80211_event(PeachApplePowerChanged);
++    return 0;
++}
+ int peach_net_bss(unsigned index, PeachWmiBss *out)
+ {
+     lck_mtx_lock(&net_lock);
+diff --git a/bsd/dev/qcom/PeachNet.h b/bsd/dev/qcom/PeachNet.h
+index 07edd65..9787fd3 100644
+--- a/bsd/dev/qcom/PeachNet.h
++++ b/bsd/dev/qcom/PeachNet.h
+@@ -21,6 +21,8 @@ int peach_net_take_request(PeachNetRequest *);
+ void peach_net_status(const PeachWmi *, unsigned state, int error);
+ void peach_net_selection(const PeachWmiBss *, unsigned security);
+ void peach_net_info(PeachNetInfo *);
++/* Administrative radio switch: 0 leaves the network and refuses joins/scans (ENETDOWN), 1 allows them again. */
++int peach_net_radio(unsigned on);
+ int peach_net_bss(unsigned index, PeachWmiBss *);
+ unsigned peach_net_channels(PeachWmiScanChannel *, unsigned capacity);
+ int peach_net_attach(const unsigned char mac[6]);
