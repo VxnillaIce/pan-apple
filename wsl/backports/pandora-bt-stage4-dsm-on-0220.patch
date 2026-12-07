@@ -1,0 +1,1438 @@
+# k77: modem DSM regions assigned to MSS_MSA before the start (k75 hung 0.3 s after the modem became ready); level 21 pandora_bt_baud=4000000 (code 0x0f, level 18's 64 MHz path); PaganiBt stage 4 bridge (BtBridge/BtStandIn vendored, iokit PandoraBtHost.cpp) behind pandora_bt_host=1 with /chosen/pandora-bt-address.
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 883ded9..2da8b56 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -136,6 +136,8 @@ bsd/dev/pagani_bt/BtDownload.c		standard
+ bsd/dev/pagani_bt/BtTlv.c		standard
+ bsd/dev/pagani_bt/BtH4.c		standard
+ bsd/dev/pagani_bt/BtIbs.c		standard
++bsd/dev/pagani_bt/BtBridge.c		standard
++bsd/dev/pagani_bt/BtStandIn.c		standard
+ bsd/dev/pandora_amp.c			standard
+ bsd/dev/pandora_selftest.c		standard
+ bsd/dev/pandora_adsp.c			standard
+diff --git a/bsd/dev/pagani_bt/BtBridge.c b/bsd/dev/pagani_bt/BtBridge.c
+new file mode 100644
+index 0000000..c562439
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtBridge.c
+@@ -0,0 +1,471 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++#include "BtBridge.h"
++#include "BtStandIn.h"
++#include "BtTlv.h"
++#include "BtUtil.h"
++
++enum {NoteConnect, NoteRefused, NoteGone, NoteVsc, NoteReady, NoteUp, NoteRefusedCommand, NoteGuard};
++enum {kRingMask = PbBridgeRingBytes - 1};
++
++static void lock(PbBridge *b) {b->io->lock(b->io->ctx, 1);}
++static void unlock(PbBridge *b) {b->io->lock(b->io->ctx, 0);}
++static uint64_t now_ms(PbBridge *b) {return b->io->now_ms(b->io->ctx);}
++
++static uint32_t ring_used(const PbRing *r) {return r->tail - r->head;}
++static uint32_t ring_free(const PbRing *r) {return PbBridgeRingBytes - ring_used(r);}
++static void ring_clear(PbRing *r) {r->head = r->tail;}
++/* 一条记录：2 字节长度，后面是内容。 */
++static void ring_in(PbRing *r, const uint8_t *data, uint32_t bytes)
++{
++    for (uint32_t i = 0; i < bytes; ++i) r->data[r->tail++ & kRingMask] = data[i];
++}
++static int ring_put(PbRing *r, const uint8_t *data, uint32_t bytes)
++{
++    if (ring_free(r) < bytes + 2) return 0;
++    const uint8_t size[2] = {(uint8_t)bytes, (uint8_t)(bytes >> 8)};
++    ring_in(r, size, 2);
++    ring_in(r, data, bytes);
++    return 1;
++}
++/* 读出最前面一条，不取走。空的时候返回 0。 */
++static uint32_t ring_peek(const PbRing *r, uint8_t *out)
++{
++    if (!ring_used(r)) return 0;
++    const uint32_t bytes = (uint32_t)r->data[r->head & kRingMask] | (uint32_t)r->data[(r->head + 1) & kRingMask] << 8;
++    for (uint32_t i = 0; i < bytes; ++i) out[i] = r->data[(r->head + 2 + i) & kRingMask];
++    return bytes;
++}
++static void ring_drop(PbRing *r, uint32_t bytes) {r->head += bytes + 2;}
++
++/* 持锁时留的话，锁外由 report 说出去。满了就丢，只记个数。 */
++static void note(PbBridge *b, uint32_t kind, uint32_t x, uint32_t y)
++{
++    if (b->note_tail - b->note_head == PbBridgeNotes) {
++        b->notes_lost++;
++        return;
++    }
++    PbBridgeNote *n = &b->notes[b->note_tail++ % PbBridgeNotes];
++    n->kind = kind;
++    n->a = x;
++    n->b = y;
++}
++static void say(PbBridge *b, const PbBridgeNote *n)
++{
++    char line[160];
++    PbText t;
++    pb_text_start(&t, line, sizeof line);
++    switch (n->kind) {
++    case NoteConnect:
++        pb_text_str(&t, "[bt] client connected");
++        pb_text_kd(&t, "pid", n->a);
++        pb_text_kd(&t, "unit", n->b);
++        break;
++    case NoteRefused:
++        pb_text_str(&t, "[bt] client refused");
++        pb_text_kd(&t, "pid", n->a);
++        break;
++    case NoteGone:
++        pb_text_str(&t, "[bt] client gone");
++        pb_text_kd(&t, "ready", n->a);
++        pb_text_kd(&t, "failed_starts", n->b);
++        break;
++    case NoteVsc:
++        pb_text_str(&t, "[bt] vsc answered locally");
++        pb_text_kx(&t, "opcode", n->a);
++        pb_text_kd(&t, "kinds", n->b);
++        break;
++    case NoteReady:
++        pb_text_str(&t, "[bt] stack init finished");
++        pb_text_kd(&t, "ms", n->a);
++        break;
++    case NoteUp:
++        pb_text_str(&t, "[bt] bridge up");
++        pb_text_kd(&t, "held_bytes", n->a);
++        pb_text_kd(&t, "client", n->b);
++        break;
++    case NoteRefusedCommand:
++        pb_text_str(&t, "[bt] controller refused");
++        pb_text_kx(&t, "opcode", n->a);
++        pb_text_kx(&t, "status", n->b);
++        break;
++    default:                                /* NoteGuard */
++        pb_text_str(&t, "[bt] GUARD");
++        pb_text_kd(&t, "why", n->a);
++        pb_text_kd(&t, "pending", n->b);
++        pb_text_str(&t, " last");
++        for (unsigned i = PbBridgeRecent; i > 0; --i) {
++            if (b->recent_count < i) continue;
++            pb_text_char(&t, ' ');
++            pb_text_hex(&t, b->recent[(b->recent_count - i) % PbBridgeRecent]);
++        }
++        break;
++    }
++    if (b->io->log) b->io->log(b->io->ctx, line);
++}
++static void report(PbBridge *b)
++{
++    for (;;) {
++        lock(b);
++        if (b->note_head == b->note_tail) {
++            unlock(b);
++            return;
++        }
++        const PbBridgeNote n = b->notes[b->note_head++ % PbBridgeNotes];
++        unlock(b);
++        say(b, &n);
++    }
++}
++
++static void trip(PbBridge *b, unsigned why)
++{
++    if (b->guard) return;
++    b->guard = (uint8_t)why;
++    b->link = PbLinkDead;
++    b->kill_pid = b->client ? b->pid : 0;
++    ring_clear(&b->to_uart);
++    note(b, NoteGuard, why, b->pending);
++    b->io->wake_room(b->io->ctx);
++}
++
++/* 把上行环里的帧交给客户端，放不下的留着。 */
++static void flush_client(PbBridge *b)
++{
++    while (ring_used(&b->to_client)) {
++        if (!b->client) {
++            ring_clear(&b->to_client);
++            return;
++        }
++        const uint32_t bytes = ring_peek(&b->to_client, b->scratch);
++        const int rc = b->io->client_put(b->io->ctx, b->unit, b->scratch, bytes);
++        if (rc > 0) {
++            b->put_full++;
++            return;
++        }
++        ring_drop(&b->to_client, bytes);
++        if (rc < 0) b->put_lost++;
++        else b->frames_up++;
++    }
++}
++
++/* 等 ring 腾出 bytes 字节的一条记录。等的时候放开锁，所以回来要重新看状态。 */
++static int room_for(PbBridge *b, PbRing *r, uint32_t bytes)
++{
++    const uint64_t until = now_ms(b) + PbBridgeRoomMs;
++    while (ring_free(r) < bytes + 2) {
++        if (!b->client || b->link == PbLinkDead || now_ms(b) >= until) return 0;
++        b->io->wait_room(b->io->ctx, PbBridgeWaitStepMs);
++        if (r == &b->to_client) flush_client(b);
++    }
++    return 1;
++}
++
++static void answer(PbBridge *b, const uint8_t *reply, uint32_t bytes)
++{
++    if (room_for(b, &b->to_client, bytes) && ring_put(&b->to_client, reply, bytes)) flush_client(b);
++    else b->tx_dropped++;
++}
++
++static void remember_vsc(PbBridge *b, uint16_t opcode)
++{
++    b->vsc_answered++;
++    for (uint32_t i = 0; i < b->vsc_kinds; ++i) if (b->vsc[i] == opcode) return;
++    if (b->vsc_kinds < PbBridgeVscMax) b->vsc[b->vsc_kinds++] = opcode;
++    note(b, NoteVsc, opcode, b->vsc_kinds);
++}
++
++/* 初始化表的最后一条发出去了：这个客户端活着走完了 HCI 初始化。 */
++static void stack_ready(PbBridge *b, uint64_t now)
++{
++    if (!b->client) return;
++    b->ready = 1;
++    b->failed_starts = 0;
++    if (!b->ready_noted) {
++        b->ready_noted = 1;
++        note(b, NoteReady, (uint32_t)(now - b->connected_at), 0);
++    }
++}
++
++/* 客户端写完了一包。 */
++static void from_client_packet(PbBridge *b)
++{
++    const uint8_t *p = b->from_client.buf;
++    const uint32_t bytes = b->from_client.have;
++    uint8_t reply[PbStandInMax];
++    uint32_t reply_bytes = 0;
++    uint16_t vendor = 0;
++    if (p[0] == PbH4Cmd) b->recent[b->recent_count++ % PbBridgeRecent] = (uint16_t)(p[1] | (uint16_t)p[2] << 8);
++    /* 成帧已经保证了包的长度，这里只有回和不回两种 */
++    if (pb_h4_filter_tx(p, bytes, reply, &reply_bytes, &vendor) == PbFilterAnswered) {
++        remember_vsc(b, vendor);
++        answer(b, reply, reply_bytes);
++    } else if (b->link == PbLinkStandIn) {
++        if (p[0] == PbH4Cmd) {
++            if (p[1] == (uint8_t)PbOpErroneousData && p[2] == (uint8_t)(PbOpErroneousData >> 8)) stack_ready(b, now_ms(b));
++            reply_bytes = pb_standin_reply(p, bytes, b->address, reply);
++            if (reply_bytes) answer(b, reply, reply_bytes);
++        }
++    } else if (b->link == PbLinkDead) {
++        b->tx_dropped++;
++    } else if (room_for(b, &b->to_uart, bytes) && ring_put(&b->to_uart, p, bytes)) {
++        b->io->kick(b->io->ctx);
++    } else {
++        b->tx_dropped++;
++    }
++}
++
++/* 一包发下去了。 */
++static void after_write(PbBridge *b, uint64_t now)
++{
++    b->packets_out++;
++    const uint8_t *p = b->out;
++    if (p[0] != PbH4Cmd) return;
++    const uint16_t opcode = (uint16_t)(p[1] | (uint16_t)p[2] << 8);
++    if (opcode == PbOpHostCompleted) return;
++    if (!b->pending) b->pending_at = now;
++    b->pending++;
++    if (opcode == PbOpErroneousData) stack_ready(b, now);
++}
++
++/* Command Complete 和 Command Status 结清一条命令，opcode 0 只是控制器在报额度。返回 1：这是内核自己那条 HCI_Reset 的应答，不上交。 */
++static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now)
++{
++    uint16_t opcode;
++    uint8_t status = 0;
++    if (f[0] != PbH4Evt) return 0;
++    if (f[1] == PbEvtCommandComplete && bytes >= 6) {
++        opcode = (uint16_t)(f[4] | (uint16_t)f[5] << 8);
++        if (bytes >= 7) status = f[6];
++    } else if (f[1] == PbEvtCommandStatus && bytes >= 7) {
++        opcode = (uint16_t)(f[5] | (uint16_t)f[6] << 8);
++        status = f[3];
++    } else {
++        return 0;
++    }
++    if (!opcode) return 0;
++    /* 初始化表里 0x0c33、0x0c5b 这些 Android 没发过，控制器不认的话 bluetoothd 会 abort：第一轮要看得见是哪一条 */
++    if (status && b->refused_logged < PbBridgeLogRefusals) {
++        b->refused_logged++;
++        note(b, NoteRefusedCommand, opcode, status);
++    }
++    b->pending_at = now;
++    if (opcode == PbOpReset) {
++        b->pending = 0;                 /* 控制器复位了，别的命令不会再有应答 */
++        if (b->own_reset) {
++            b->own_reset = 0;
++            return 1;
++        }
++    } else if (b->pending) {
++        b->pending--;
++    }
++    return 0;
++}
++
++static void on_frame(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now)
++{
++    b->frames_in++;
++    if (pb_frame_crashed(f, bytes)) {
++        trip(b, PbGuardCrash);
++        return;
++    }
++    const int own = command_answered(b, f, bytes, now);
++    const int verdict = pb_h4_filter_rx(f, bytes);
++    if (verdict == PbFilterDrop) {
++        b->frames_dropped++;
++    } else if (verdict != PbFilterPass) {
++        b->frames_bad++;
++    } else if (!b->client || own) {
++        b->frames_no_client++;
++    } else if (!ring_put(&b->to_client, f, bytes)) {
++        b->up_full++;                   /* PbBridgeReadRoom 管着，到不了这里 */
++    }
++}
++
++static void feed(PbBridge *b, const uint8_t *data, uint32_t bytes, uint64_t now)
++{
++    for (uint32_t i = 0; i < bytes && b->link == PbLinkUp; ++i) {
++        const int r = pb_h4_rx_byte(&b->rx, data[i]);
++        if (r == PbH4Ibs) {
++            if (pb_ibs_rx(&b->ibs, b->rx.buf[0], now) & PbIbsSendAck) b->ack_due = 1;
++        } else if (r == PbH4Frame) {
++            on_frame(b, b->rx.buf, b->rx.have, now);
++        }
++    }
++    flush_client(b);
++}
++
++/* 时间都是加出来比：客户端线程可能刚写过比 now 新的 connected_at，减法会回绕。 */
++static void check_guards(PbBridge *b, uint64_t now)
++{
++    if (b->pending && now >= b->pending_at + PbBridgeCommandMs) trip(b, PbGuardCommand);
++    const uint64_t from = b->connected_at > b->up_at ? b->connected_at : b->up_at;
++    if (b->client && !b->ready && now >= from + PbBridgeInitMs) trip(b, PbGuardInit);
++    if (b->failed_starts >= PbBridgeFailedStarts) trip(b, PbGuardStarts);
++}
++
++void pb_bridge_init(PbBridge *b, const PbBridgeIo *io, const uint8_t address[6], int stand_in)
++{
++    pb_zero(b, sizeof *b);
++    b->io = io;
++    b->link = stand_in ? PbLinkStandIn : PbLinkStarting;
++    if (address) pb_copy(b->address, address, 6);
++    pb_h4_rx_reset(&b->rx);
++    pb_h4_tx_reset(&b->from_client);
++    pb_ibs_init(&b->ibs, PbIbsTriesHal, 0);
++}
++
++int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid)
++{
++    int rc = PbBridgeOk;
++    lock(b);
++    if (b->link == PbLinkDead) {
++        b->refused++;
++        note(b, NoteRefused, (uint32_t)pid, 0);
++        rc = PbBridgeRefused;
++    } else if (b->client) {
++        rc = PbBridgeBusy;
++    } else {
++        b->client = 1;
++        b->unit = unit;
++        b->pid = pid;
++        b->ready = b->ready_noted = 0;
++        b->connected_at = now_ms(b);
++        b->connections++;
++        pb_h4_tx_reset(&b->from_client);
++        ring_clear(&b->to_client);
++        if (b->logged_connections < PbBridgeLogConnections) {
++            b->logged_connections++;
++            note(b, NoteConnect, (uint32_t)pid, unit);
++        }
++    }
++    unlock(b);
++    report(b);
++    return rc;
++}
++
++void pb_bridge_disconnect(PbBridge *b, uint32_t unit)
++{
++    /* 还没发的全部作废。控制器上可能还有连接和扫描：发一条 HCI_Reset 让它停下，应答不上交。下一个客户端自己还会再发一条 */
++    static const uint8_t reset[4] = {PbH4Cmd, (uint8_t)PbOpReset, (uint8_t)(PbOpReset >> 8), 0};
++    lock(b);
++    if (!b->client || b->unit != unit) {
++        unlock(b);
++        return;
++    }
++    b->client = 0;
++    ring_clear(&b->to_client);
++    ring_clear(&b->to_uart);
++    if (b->link == PbLinkUp) {
++        if (!b->ready) b->failed_starts++;
++        b->own_reset = (uint8_t)ring_put(&b->to_uart, reset, sizeof reset);
++        b->io->kick(b->io->ctx);
++    }
++    if (b->logged_connections < PbBridgeLogConnections) note(b, NoteGone, b->ready, b->failed_starts);
++    b->io->wake_room(b->io->ctx);
++    unlock(b);
++    report(b);
++}
++
++void pb_bridge_write(PbBridge *b, uint32_t unit, const uint8_t *data, uint32_t bytes)
++{
++    lock(b);
++    for (uint32_t i = 0; i < bytes && b->client && b->unit == unit; ++i)
++        if (pb_h4_tx_byte(&b->from_client, data[i]) == PbH4Frame) from_client_packet(b);
++    unlock(b);
++    report(b);
++}
++
++void pb_bridge_up(PbBridge *b, const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes)
++{
++    lock(b);
++    if (b->link == PbLinkStarting) {
++        const uint64_t now = now_ms(b);
++        if (rx) b->rx = *rx;
++        b->link = PbLinkUp;
++        b->up_at = b->active_at = now;
++        note(b, NoteUp, ring_used(&b->to_uart), b->client);
++        feed(b, rest, rest_bytes, now);
++        b->io->kick(b->io->ctx);
++    }
++    unlock(b);
++    report(b);
++}
++
++void pb_bridge_fail(PbBridge *b)
++{
++    lock(b);
++    trip(b, PbGuardBringup);
++    unlock(b);
++    report(b);
++}
++
++int pb_bridge_step(PbBridge *b)
++{
++    const PbBridgeIo *io = b->io;
++    int moved = 0;
++    lock(b);
++    if (b->link != PbLinkUp) {
++        const int stop = b->link == PbLinkDead;
++        unlock(b);
++        return stop ? PbBridgeStop : PbBridgeIdlePollMs;
++    }
++    const uint32_t bytes = ring_peek(&b->to_uart, b->out);
++    if (bytes) {
++        ring_drop(&b->to_uart, bytes);
++        io->wake_room(io->ctx);
++    }
++    unlock(b);
++    if (bytes) {
++        /* 这里写的时候不取串口：单线程，靠 RFR 硬件流控顶住，一包在 8 Mbps 下不到 1.5 ms */
++        const int rc = io->uart_write(io->ctx, b->out, bytes, PbBridgeWriteMs);
++        const uint64_t now = now_ms(b);
++        lock(b);
++        if (rc) trip(b, PbGuardWrite);
++        else after_write(b, now);
++        unlock(b);
++        moved = 1;
++    }
++    for (unsigned round = 0; round < PbBridgeReadRounds; ++round) {
++        lock(b);
++        const int stopped = b->link != PbLinkUp;
++        const int room = ring_free(&b->to_client) >= PbBridgeReadRoom;
++        if (!stopped && !room) {
++            b->rx_paused++;
++            flush_client(b);
++        }
++        unlock(b);
++        if (stopped || !room) break;
++        const uint32_t got = io->uart_read(io->ctx, b->in, sizeof b->in);
++        if (!got) break;
++        const uint64_t now = now_ms(b);
++        lock(b);
++        feed(b, b->in, got, now);
++        const int ack = b->ack_due;
++        b->ack_due = 0;
++        unlock(b);
++        moved = 1;
++        if (ack) {
++            /* 帧边界上才发得：这时候发送方向没有包在途 */
++            const uint8_t byte = PbIbsWakeAck;
++            const int rc = io->uart_write(io->ctx, &byte, 1, PbBridgeWriteMs);
++            if (rc) {
++                lock(b);
++                trip(b, PbGuardWrite);
++                unlock(b);
++            }
++        }
++    }
++    const uint64_t now = now_ms(b);
++    int sleep_ms;
++    lock(b);
++    if (moved) b->active_at = now;
++    flush_client(b);
++    if (b->link == PbLinkUp) check_guards(b, now);
++    if (b->link != PbLinkUp) sleep_ms = PbBridgeStop;
++    else if (ring_used(&b->to_uart)) sleep_ms = 0;
++    else if (b->pending || now < b->active_at + PbBridgeActiveMs) sleep_ms = PbBridgeBusyPollMs;
++    else sleep_ms = b->client ? PbBridgeIdlePollMs : PbBridgeNoClientPollMs;
++    unlock(b);
++    report(b);
++    return sleep_ms;
++}
+diff --git a/bsd/dev/pagani_bt/BtBridge.h b/bsd/dev/pagani_bt/BtBridge.h
+new file mode 100644
+index 0000000..fb02e09
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtBridge.h
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* 阶段 4：真 bluetoothd 和控制器之间的桥（README.md 的阶段 4）。协议栈一侧是流式控制套接字 com.apple.uart.sk.bluetooth，控制器一侧是 GENI 串口，
++ * 中间过 H4 成帧和过滤（BtH4.h）。这里不碰硬件也不碰内核接口，全部走 PbBridgeIo，内核的外壳在 PaganiBtHost.cpp，测试接假 bluetoothd 和控制器模型。
++ *
++ * 发送：写来的字节切成包。OGF 0x3f 就地回 Command Complete（状态 0x01），在 bluetoothd 自己的线程上当场回：它同步等，15 s 等不到就 VSC stall 崩溃，
++ *       这条路不经过串口，控制器死了也照回。其余进发送环，工作线程发出去。
++ * 接收：工作线程取字节，成帧，IBS 就地处理（0xfd 回 0xfc），0x34、0xff 事件、ACL 句柄 0x2edc 丢掉，其余进上行环，按帧交给 client_put。放不下（ENOBUFS）
++ *       就留在环里下一轮再试，上行环快满时不再取串口：字节留在 FIFO 里，RFR 硬件流控叫控制器等，一帧都不丢。
++ * 主机方向常醒：不发 0xfe，所以发送前不用 0xfd（BtIbs.h），功耗留到阶段 7。
++ *
++ * 控制器还没起来（Starting）：连接照收，命令留在发送环里，起来之后再发。连接里绝不等：bluetoothd 在 connect 时持着协议栈的大锁。等得太久由
++ * bluetoothd 自己的计时处理（Command Complete 10 s，Reset 失败它不管，第二条失败就崩溃），launchd 十秒后重开，下一次就接上了。
++ *
++ * 守卫：bluetoothd 卡住或崩溃循环时不能拖住 SpringBoard。它的传输打不开、HCI 初始化失败都是 abort（sub_10016BBC8、sub_10016C020 到 sub_100107728），拒绝连接
++ * 只会变成崩溃循环，控制器没了它也不会自己停下，所以判定和收尾都在这里。下面任何一条成立就 trip：这次开机蓝牙作废，link 变 Dead，以后的连接都拒绝。
++ *   PbGuardBringup  阶段 2 的上电或下载失败
++ *   PbGuardWrite    串口写失败（CTS 一直不放）
++ *   PbGuardCommand  一条发下去的命令 PbBridgeCommandMs 没有应答，比 bluetoothd 的 10 s 先到
++ *   PbGuardCrash    控制器报崩溃转储
++ *   PbGuardInit     连上之后 PbBridgeInitMs 走不到初始化表的最后一步，bluetoothd 卡在不知道哪里
++ *   PbGuardStarts   连续 PbBridgeFailedStarts 个 bluetoothd 走不完初始化就退了（崩溃循环）
++ * 外壳接到 trip 后撤掉 bluetooth 服务和 MobileGestalt 的两个键，再 SIGKILL 连着的进程：同步 XPC 立刻出错返回，launchd 重开的 bluetoothd 在 start 里
++ * 找不到服务，No bluetooth on this device，退出码 0 不再重开；MobileBluetooth 的 BTSessionAttachWithQueue 看不到服务直接返回 9，不发任何 XPC。最后的状态和没开阶段 4 一样。
++ *
++ * 替身（pagani-bt=40）：不起工作线程，不碰任何寄存器，命令由 BtStandIn.c 当场回。用来先单独验证 bluetoothd、控制套接字、服务节点、text-fixups 和 SpringBoard 的关系。
++ *
++ * 线程：pb_bridge_connect、write、disconnect 在客户端线程上（kern_control 回调，套接字锁已放开），pb_bridge_step 在工作线程上，只有它碰串口。共享状态全在
++ * io->lock 下，串口和日志都在锁外。client_put 在锁内调用：kern_control 调回调之前都放开了套接字锁，这把锁不会嵌在套接字锁里面，顺序只有这把锁在外。 */
++#ifndef PAGANI_BT_BRIDGE_H
++#define PAGANI_BT_BRIDGE_H
++#include <stdint.h>
++#include "BtH4.h"
++#include "BtIbs.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum PbLink {PbLinkStarting, PbLinkUp, PbLinkDead, PbLinkStandIn};
++enum PbGuard {PbGuardNone, PbGuardBringup, PbGuardWrite, PbGuardCommand, PbGuardCrash, PbGuardInit, PbGuardStarts};
++enum {
++    PbBridgeOk = 0, PbBridgeBusy = -1, PbBridgeRefused = -2,    /* pb_bridge_connect */
++    PbBridgeStop = -1,                                          /* pb_bridge_step：trip 了，线程该收尾 */
++};
++enum {
++    PbBridgeRingBytes = 16384,      /* 2 的幂。8 个 1024 字节的 ACL 额度放得下，协议栈按额度发，正常不会满 */
++    PbBridgeReadRoom = 4096,        /* 上行环剩这么多才取串口：取一次最多凑齐一个 PbH4FrameMax 的帧加 256 字节的小帧 */
++    PbBridgeReadRounds = 8,         /* 一步最多取几轮：连续收的时候也要回去看发送 */
++    PbBridgeCommandMs = 4000,       /* 比 bluetoothd 的 10 s（配置表 46 的 +3）短，判定权留在这里 */
++    PbBridgeInitMs = 30000,
++    PbBridgeFailedStarts = 5,
++    PbBridgeWriteMs = 1000,
++    PbBridgeRoomMs = 1000,          /* 客户端线程等环腾地方的上限 */
++    PbBridgeWaitStepMs = 50,
++    PbBridgeActiveMs = 64,          /* 最近这么久有过字节：1 ms 一轮 */
++    PbBridgeBusyPollMs = 1, PbBridgeIdlePollMs = 16, PbBridgeNoClientPollMs = 100,
++    PbBridgeVscMax = 64, PbBridgeRecent = 16, PbBridgeNotes = 32,
++    PbBridgeLogConnections = 32,    /* 崩溃循环别冲掉 ramoops */
++    PbBridgeLogRefusals = 16,
++};
++
++typedef struct {
++    void *ctx;
++    void (*lock)(void *ctx, int take);
++    uint64_t (*now_ms)(void *ctx);
++    /* 工作线程，锁外。阻塞到发完，失败返回非 0 */
++    int (*uart_write)(void *ctx, const uint8_t *data, uint32_t bytes, unsigned timeout_ms);
++    /* 工作线程，锁外。不阻塞，max 至少 256 */
++    uint32_t (*uart_read)(void *ctx, uint8_t *data, uint32_t max);
++    /* 持锁。把一帧交给客户端，要么全收要么不收。0 收下；大于 0 现在放不下，下一轮再试；小于 0 客户端已经没了，丢掉 */
++    int (*client_put)(void *ctx, uint32_t unit, const uint8_t *data, uint32_t bytes);
++    /* 持锁：工作线程睡着时叫醒它 */
++    void (*kick)(void *ctx);
++    /* 持锁，睡的时候放开锁：等环腾地方，最多 ms；醒来时又持锁 */
++    void (*wait_room)(void *ctx, unsigned ms);
++    /* 持锁：叫醒 wait_room */
++    void (*wake_room)(void *ctx);
++    void (*log)(void *ctx, const char *line);   /* 锁外 */
++} PbBridgeIo;
++
++typedef struct {
++    uint32_t head, tail;            /* 自由增长，取模用掩码 */
++    uint8_t data[PbBridgeRingBytes];
++} PbRing;
++
++typedef struct {uint32_t kind, a, b;} PbBridgeNote;
++
++typedef struct {
++    const PbBridgeIo *io;
++    uint8_t link, guard, client, ready, ready_noted, ack_due, own_reset;
++    uint32_t unit;
++    int pid, kill_pid;              /* kill_pid：trip 时连着的进程，0 没有 */
++    uint64_t connected_at, up_at, pending_at, active_at;
++    uint32_t pending;               /* 发下去、还没等到 Command Complete 或 Command Status 的命令数 */
++    uint32_t failed_starts;
++    uint8_t address[6];             /* 线上顺序，替身的 Read_BD_ADDR 用 */
++    PbH4Tx from_client;             /* 客户端线程独占，disconnect 由 kern_control 排在 send 之后 */
++    PbH4Rx rx;                      /* 工作线程独占 */
++    PbIbs ibs;
++    PbRing to_uart, to_client;
++    uint8_t scratch[PbH4FrameMax];  /* 持锁时用 */
++    uint8_t out[PbH4FrameMax];      /* 工作线程独占 */
++    uint8_t in[256];                /* 工作线程独占 */
++    uint16_t recent[PbBridgeRecent];
++    uint32_t recent_count;
++    uint16_t vsc[PbBridgeVscMax];
++    uint32_t vsc_kinds, vsc_answered;
++    PbBridgeNote notes[PbBridgeNotes];
++    uint32_t note_head, note_tail, notes_lost;
++    uint32_t connections, refused, logged_connections, refused_logged;
++    uint32_t packets_out, frames_in, frames_up, frames_dropped, frames_bad, frames_no_client, put_full, put_lost;
++    uint32_t tx_dropped, rx_paused, up_full;
++} PbBridge;
++
++/* address 是线上顺序，可以为空。stand_in 非 0：替身，不用工作线程。其余情况从 Starting 开始。 */
++void pb_bridge_init(PbBridge *b, const PbBridgeIo *io, const uint8_t address[6], int stand_in);
++/* 客户端线程。PbBridgeOk，PbBridgeBusy 已有客户端，PbBridgeRefused 这次开机蓝牙作废。 */
++int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid);
++void pb_bridge_disconnect(PbBridge *b, uint32_t unit);
++/* 客户端线程：写来的字节，边界任意。 */
++void pb_bridge_write(PbBridge *b, uint32_t unit, const uint8_t *data, uint32_t bytes);
++/* 下载完成：接过成帧状态和下载路径多读的字节，开始工作。 */
++void pb_bridge_up(PbBridge *b, const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes);
++/* 上电或下载失败。 */
++void pb_bridge_fail(PbBridge *b);
++/* 工作线程的一步。大于等于 0：下一步之前最多睡这么多毫秒（kick 能提前叫醒）；PbBridgeStop：trip 了。 */
++int pb_bridge_step(PbBridge *b);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/pagani_bt/BtStandIn.c b/bsd/dev/pagani_bt/BtStandIn.c
+new file mode 100644
+index 0000000..608a28e
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtStandIn.c
+@@ -0,0 +1,86 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++#include "BtStandIn.h"
++#include "BtH4.h"
++#include "BtTlv.h"
++#include "BtUtil.h"
++
++enum {
++    kOpInquiryCancel = 0x0402, kOpLocalCommands = 0x1002, kOpLocalFeatures = 0x1003, kOpExtendedFeatures = 0x1004, kOpBufferSize = 0x1005,
++    kCommandBytes = 64,
++};
++typedef struct {uint16_t opcode; uint8_t bytes; const uint8_t *data;} Answer;
++
++/* Android 不发 Read_Local_Features，kFeatures 是 Read_Local_Extended_Features 第 0 页的内容，规范上两者相同。 */
++static const uint8_t kVersion[] = {0x00, 0x0e, 0x00, 0x00, 0x0e, 0x1d, 0x00, 0x21, 0x7e};
++static const uint8_t kFeatures[] = {0x00, 0xff, 0xfe, 0x0f, 0xfe, 0xd8, 0x3f, 0x5b, 0x87};
++static const uint8_t kBuffer[] = {0x00, 0x00, 0x04, 0xf0, 0x08, 0x00, 0x04, 0x00};
++static const uint8_t kLeBuffer[] = {0x00, 0xfb, 0x00, 0x10};
++static const uint8_t kLeBuffer2[] = {0x00, 0xfb, 0x00, 0x10, 0xc8, 0x00, 0x04};
++static const uint8_t kLeFeatures[] = {0x00, 0xff, 0xf9, 0x01, 0xff, 0xbe, 0x65, 0x00, 0x00};
++static const uint8_t kLeStates[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0x03, 0x00, 0x00};
++static const uint8_t kLeAcceptList[] = {0x00, 0x80};
++static const uint8_t kLeResolving[] = {0x00, 0x20};
++static const uint8_t kLeDefaultData[] = {0x00, 0x1b, 0x00, 0x48, 0x01};
++static const uint8_t kLeMaxData[] = {0x00, 0xfb, 0x00, 0x90, 0x42, 0xfb, 0x00, 0x90, 0x42};
++static const uint8_t kLePeriodicList[] = {0x00, 0x03};
++#define ANSWER(op, table) {op, (uint8_t)sizeof table, table}
++static const Answer kAnswers[] = {
++    ANSWER(PbOpLocalVersion, kVersion), ANSWER(kOpLocalFeatures, kFeatures), ANSWER(kOpBufferSize, kBuffer), ANSWER(0x2002, kLeBuffer),
++    ANSWER(0x2060, kLeBuffer2), ANSWER(0x2003, kLeFeatures), ANSWER(0x201c, kLeStates), ANSWER(0x200f, kLeAcceptList),
++    ANSWER(0x202a, kLeResolving), ANSWER(0x2023, kLeDefaultData), ANSWER(0x202f, kLeMaxData), ANSWER(0x204a, kLePeriodicList),
++};
++/* 跟踪里的前 14 字节，后面 0xff 占位（BtStandIn.h）。 */
++static const uint8_t kCommandsHead[14] = {0xff, 0xff, 0xfb, 0x03, 0xce, 0xff, 0xef, 0xff, 0xff, 0xff, 0xff, 0x1f, 0xfe, 0x0f};
++/* 扩展特性：第 1、2 页也是跟踪里的。 */
++static const uint8_t kPage1[8] = {0x02, 0, 0, 0, 0, 0, 0, 0};
++static const uint8_t kPage2[8] = {0x5d, 0x03, 0, 0, 0, 0, 0, 0};
++/* 走 Command Status 的 LE 命令：连接、更新、加密、PHY、ECDH、周期同步。 */
++static const uint16_t kLeStatusOnly[] = {0x200d, 0x2013, 0x2016, 0x2019, 0x2025, 0x2026, 0x2032, 0x2043, 0x2044};
++
++static uint32_t complete(uint8_t *out, uint16_t opcode, const uint8_t *params, uint32_t bytes)
++{
++    const uint8_t head[6] = {PbH4Evt, PbEvtCommandComplete, (uint8_t)(3 + bytes), 1, (uint8_t)opcode, (uint8_t)(opcode >> 8)};
++    pb_copy(out, head, sizeof head);
++    pb_copy(out + sizeof head, params, bytes);
++    return (uint32_t)sizeof head + bytes;
++}
++
++static int status_only(uint16_t opcode)
++{
++    if ((opcode >> 10) == 1) return opcode != kOpInquiryCancel;
++    for (unsigned i = 0; i < sizeof kLeStatusOnly / sizeof kLeStatusOnly[0]; ++i) if (kLeStatusOnly[i] == opcode) return 1;
++    return 0;
++}
++
++uint32_t pb_standin_reply(const uint8_t *p, uint32_t bytes, const uint8_t address[6], uint8_t *out)
++{
++    const uint16_t opcode = (uint16_t)(p[1] | (uint16_t)p[2] << 8);
++    uint8_t params[1 + kCommandBytes];
++    pb_zero(params, sizeof params);
++    if (opcode == PbOpHostCompleted) return 0;  /* 规范上没有应答 */
++    if (status_only(opcode)) {
++        const uint8_t event[7] = {PbH4Evt, PbEvtCommandStatus, 4, PbStandInDisallowed, 1, (uint8_t)opcode, (uint8_t)(opcode >> 8)};
++        pb_copy(out, event, sizeof event);
++        return sizeof event;
++    }
++    for (unsigned i = 0; i < sizeof kAnswers / sizeof kAnswers[0]; ++i)
++        if (kAnswers[i].opcode == opcode) return complete(out, opcode, kAnswers[i].data, kAnswers[i].bytes);
++    if (opcode == PbOpBdAddr) {
++        pb_copy(params + 1, address, 6);
++        return complete(out, opcode, params, 7);
++    }
++    if (opcode == kOpLocalCommands) {
++        for (uint32_t i = sizeof kCommandsHead; i < kCommandBytes; ++i) params[1 + i] = 0xff;
++        pb_copy(params + 1, kCommandsHead, sizeof kCommandsHead);
++        return complete(out, opcode, params, 1 + kCommandBytes);
++    }
++    if (opcode == kOpExtendedFeatures) {
++        const uint8_t page = bytes >= 5 ? p[4] : 0;
++        params[1] = page;
++        params[2] = 2;                      /* 最大页号 */
++        pb_copy(params + 3, page == 1 ? kPage1 : page == 2 ? kPage2 : kFeatures + 1, 8);
++        return complete(out, opcode, params, 11);
++    }
++    return complete(out, opcode, params, 1);    /* 写类命令：状态 0 */
++}
+diff --git a/bsd/dev/pagani_bt/BtStandIn.h b/bsd/dev/pagani_bt/BtStandIn.h
+new file mode 100644
+index 0000000..0c935d6
+--- /dev/null
++++ b/bsd/dev/pagani_bt/BtStandIn.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* pagani-bt=40 的替身控制器：不碰任何硬件，HCI 命令当场回。只为了走完 bluetoothd 的初始化，用来单独验证 iOS 一侧（控制套接字、服务节点、text-fixups、
++ * SpringBoard），不是模拟器：没有连接，没有扫描结果，ACL 全部丢掉。
++ *
++ * 读类命令的返回值是这台手机的控制器在 Android 上答的（hsuart 跟踪 15.33..15.36 s），写类命令一律状态 0。例外写在表旁边：Read_Local_Supported_Commands
++ * 的应答在跟踪里只留了前 14 字节，后面 50 字节这里按“全支持”填，这是占位，不是事实。
++ * 走 Command Status 的命令（OGF 1 和几条 LE 命令）回 Command Status，状态 0x0c（现在不允许）：没有后续事件，协议栈不会空等。 */
++#ifndef PAGANI_BT_STAND_IN_H
++#define PAGANI_BT_STAND_IN_H
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {PbStandInMax = 80, PbStandInDisallowed = 0x0c};
++/* packet 是一条完整的 HCI 命令（含 01）。应答写进 out（至少 PbStandInMax 字节），返回字节数，0 表示这条没有应答。address 是线上顺序。 */
++uint32_t pb_standin_reply(const uint8_t *packet, uint32_t bytes, const uint8_t address[6], uint8_t *out);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/pagani_bt/PaganiBtBoard.h b/bsd/dev/pagani_bt/PaganiBtBoard.h
+index 36e9a89..2b7056c 100644
+--- a/bsd/dev/pagani_bt/PaganiBtBoard.h
++++ b/bsd/dev/pagani_bt/PaganiBtBoard.h
+@@ -14,11 +14,20 @@
+ 
+ /* Baud table as PaganiBt; Pandora level 21 runs at 115200 (no switch), so only the code 0x00 row is used. */
+ typedef struct {uint32_t baud, rcgHz; uint8_t source, div2x; uint16_t m, n; uint8_t seDiv, code;} PbRate;
+-static const PbRate kPbRates[4] = {
++static const PbRate kPbRates[5] = {
+     {115200, 7372800, 6, 2, 384, 15625, 4, 0x00},
+     {3000000, 48000000, 6, 2, 4, 25, 1, 0x0e},
+     {3200000, 51200000, 6, 2, 64, 375, 1, 0x11},
+     {8000000, 128000000, 1, 2, 16, 75, 1, 0x15},
++    {4000000, 64000000, 6, 2, 16, 75, 1, 0x0f},   /* Pandora k77: Android's rate (k63b17 switch) */
+ };
+-#define PB_RATE_COUNT 4u
++#define PB_RATE_COUNT 5u
++
++/* Stage 4 (k77), as PaganiBt's board header: the names bluetoothd and MobileGestalt look for. */
++#define PB_CONTROL_NAME "com.apple.uart.sk.bluetooth"
++#define PB_SERVICE_NAME "bluetooth"
++#define PB_KEY_ADDRESS "mac-address-bluetooth0"
++#define PB_KEY_LE "bluetooth-le"
++enum {PbTransportH4 = 1, PbControlSendBytes = 8192, PbControlRecvBytes = 65536};
++
+ #endif
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+index c4edc48..505f396 100644
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -807,6 +807,68 @@ mdt_segment(const char *base, bool part, const struct fw_file *mdt, const struct
+ 	return ENOENT;
+ }
+ 
++/*
++ * k75: /chosen pandora-pil-shm (package-image.py PANDORA_PIL_SHM=1): 256 KiB below 4 GiB, write-combined, kept for the
++ * boot. 0x00000 the modem DTB's metadata, 0x20000 the main image's (each at most 0x1f000), 0x3f000 the k77 memory-assign
++ * descriptor page.
++ */
++static vm_offset_t pil_va;
++static uint64_t pil_pa, pil_size;
++
++static void
++pil_map(void)
++{
++	DTEntry chosen;
++	const uint64_t *r;
++	unsigned int sz;
++	if (pil_va) {
++		return;
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "pandora-pil-shm", (void const **)&r, &sz) == kSuccess && sz == 16 &&
++	    r[1] >= 0x40000 && !((r[0] | r[1]) & 0xfff) && r[0] + r[1] <= (1ull << 32)) {
++		pil_pa = r[0];
++		pil_size = r[1];
++		pil_va = ad_map(pil_pa, pil_size, VM_WIMG_WCOMB);
++	}
++	printf("PANDORA ADSP: pandora-pil-shm %#llx + %#llx mapped at %#lx\n", pil_pa, pil_size, (unsigned long)pil_va);
++}
++
++/*
++ * k77: hand one region from HLOS to the modem (MSS_MSA, read-write), as Linux's qcom_scm_assign_mem does for the modem's
++ * DSM regions before the start (qcom_q6v5_pas.c adsp_assign_memory_region, region_assign_idx 3 and 4 of the canoe
++ * modem's memory-region list: dsm_partition_1 and _2). Seven arguments, QCOM_SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL)
++ * = 0x1117: the first three in x2..x4, x5 the address of the other four (qcom_scm-smc.c, SCM_SMC_FIRST_EXT_IDX). The
++ * descriptors are in the low reservation like the metadata: k74 showed TrustZone refusing a blob near 0x8c0000000.
++ * Success is a0 0 and a1 0 (__qcom_scm_assign_mem returns ret ?: result[0]).
++ */
++static int
++mp_assign(uint64_t pa, uint64_t size)
++{
++	struct scm_res r;
++	pil_map();
++	if (!pil_va) {
++		return ENXIO;
++	}
++	uint8_t *page = (uint8_t *)(pil_va + 0x3f000);
++	uint64_t ppa = pil_pa + 0x3f000;
++	bzero(page, 4096);
++	((volatile uint64_t *)page)[0] = pa;               /* +0   qcom_scm_mem_map_info {addr, size} */
++	((volatile uint64_t *)page)[1] = size;
++	*(volatile uint32_t *)(page + 64) = 3u;             /* +64  source VMID: HLOS */
++	*(volatile uint32_t *)(page + 128) = 15u;           /* +128 qcom_scm_current_perm_info: MSS_MSA */
++	*(volatile uint32_t *)(page + 132) = 6u;            /*      QCOM_SCM_PERM_RW (ctx 0, ctx_size 0) */
++	((volatile uint64_t *)(page + 240))[0] = 4;         /* +240 extended arguments: source list size */
++	((volatile uint64_t *)(page + 240))[1] = ppa + 128; /*      destination list */
++	((volatile uint64_t *)(page + 240))[2] = 24;        /*      its size */
++	((volatile uint64_t *)(page + 240))[3] = 0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	scm_smc(SCM_FN(0x0c, 0x16), 0x1117, ppa, 16, ppa + 64, ppa + 240, &r);
++	printf("PANDORA MPSS: assign %#llx+%#llx HLOS -> MSS_MSA rw (descriptors at %#llx) -> a0 %#llx a1 %#llx\n", pa, size,
++	    ppa, r.a0, r.a1);
++	return r.a0 || r.a1 ? EIO : 0;
++}
++
+ /*
+  * One image: metadata to TrustZone through an SHM bridge, init, mem setup, segments into
+  * the carveout. The bridge handle is returned for deletion after the reset.
+@@ -879,23 +941,8 @@ pas_load(const char *base, bool part, unsigned pas, uint64_t mem_pa, uint64_t me
+ 	 * panics for one outside the kernel's direct map; the mapping is not cacheable, so a dsb is enough.
+ 	 */
+ 	if (pas == 4u || pas == 0x26u) {
+-		static vm_offset_t pil_va;
+-		static uint64_t pil_pa, pil_size;
+-		if (!pil_va) {
+-			DTEntry chosen;
+-			const uint64_t *r;
+-			unsigned int sz;
+-			if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+-			    SecureDTGetProperty(chosen, "pandora-pil-shm", (void const **)&r, &sz) == kSuccess && sz == 16 &&
+-			    r[1] >= 0x40000 && !((r[0] | r[1]) & 0xfff) && r[0] + r[1] <= (1ull << 32)) {
+-				pil_pa = r[0];
+-				pil_size = r[1];
+-				pil_va = ad_map(pil_pa, pil_size, VM_WIMG_WCOMB);
+-			}
+-			printf("PANDORA ADSP: pandora-pil-shm %#llx + %#llx mapped at %#lx\n", pil_pa, pil_size,
+-			    (unsigned long)pil_va);
+-		}
+-		if (pil_va && md_size <= 0x20000) {
++		pil_map();
++		if (pil_va && md_size <= 0x1f000) {
+ 			uint64_t off = pas == 4u ? 0x20000 : 0;
+ 			md = pil_va + off;
+ 			md_pa = pil_pa + off;
+@@ -2808,6 +2855,10 @@ adsp_boot(void)
+ #define MP_DTB_PA        0x99500000ull
+ #define MP_DTB_SIZE      0x80000ull
+ #define MP_MSS_LEVEL     320u
++#define MP_DSM1_PA       0x84a00000ull   /* dsm_partition_1_region, memory-region index 3 */
++#define MP_DSM1_SIZE     0x5500000ull
++#define MP_DSM2_PA       0x89f00000ull   /* dsm_partition_2_region, index 4 */
++#define MP_DSM2_SIZE     0xa80000ull
+ 
+ 
+ static void
+@@ -2830,6 +2881,10 @@ mpss_boot(void)
+ 		printf("PANDORA MPSS: load_state failed %d\n", err);
+ 	}
+ 	(void)arc_vote("mss.lvl", MP_MSS_LEVEL);
++	if ((err = mp_assign(MP_DSM1_PA, MP_DSM1_SIZE)) || (err = mp_assign(MP_DSM2_PA, MP_DSM2_SIZE))) {
++		printf("PANDORA MPSS: DSM regions not assigned (%d): the modem is not started\n", err);
++		goto undo;
++	}
+ 	static const unsigned ids[] = {MP_PAS_MAIN, MP_PAS_DTB};
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct scm_res s, q;
+diff --git a/bsd/dev/pandora_bt.c b/bsd/dev/pandora_bt.c
+index da735e8..3584e8e 100644
+--- a/bsd/dev/pandora_bt.c
++++ b/bsd/dev/pandora_bt.c
+@@ -108,6 +108,7 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ #include <vm/vm_kern.h>
+ #include <vm/pmap.h>
+ 
+@@ -5139,11 +5140,23 @@ bt21_read(void *ctx, uint8_t *data, uint32_t max)
+ 	return n;
+ }
+ 
+-/* Only the baud switch uses these; level 21 stays at 115200 (cfg.baud 115200 skips the switch). */
++/*
++ * k77: the engine's baud switch (BtDownload.c baud_switch: rfr(0), request at the old rate, settle, host_baud, rfr(1),
++ * read the answer at the new rate) with level 18's device-proven pieces. RFR hold/release as msm_geni_serial_set_manual_flow
++ * (hold 0x80000000, udelay(10), 0x80000002; release 0). 4 Mbps is Android's own rate (code 0x0f, the k63b17/18 switch):
++ * GCC table F(64000000, GPLL0_EVEN, 1, 16, 75), then bt_uart_init(4000000) gives divider 1 (ser_clk_cfg 0x11).
++ */
+ static int
+ bt21_rfr(void *ctx, int ready)
+ {
+-	(void)ctx; (void)ready;
++	(void)ctx;
++	if (ready) {
++		bt_wr(BT_W_SE, SE_UART_RFR, 0);
++	} else {
++		bt_wr(BT_W_SE, SE_UART_RFR, 0x80000000u);
++		delay(10);
++		bt_wr(BT_W_SE, SE_UART_RFR, 0x80000002u);
++	}
+ 	return 0;
+ }
+ 
+@@ -5151,7 +5164,51 @@ static int
+ bt21_host_baud(void *ctx, uint32_t baud)
+ {
+ 	(void)ctx;
+-	return baud == 115200u ? 0 : -1;
++	if (baud == 115200u) {
++		return 0;
++	}
++	if (baud != 4000000u) {
++		return -1;
++	}
++	bt_wr(BT_W_RCG, BT_SE5_HALT, bt_rd(BT_W_RCG, BT_SE5_HALT) | 1u);
++	if (bt_wait_on(BT_W_HALT, BT_HALT_M_AHB, "m_ahb") ||
++	    bt_wait_on(BT_W_HALT, BT_HALT_S_AHB, "s_ahb") ||
++	    bt_wait_on(BT_W_HALT, BT_HALT_CORE, "core") ||
++	    bt_wait_on(BT_W_HALT, BT_HALT_CORE2X, "core_2x") ||
++	    bt_wait_on(BT_W_RCG, BT_SE5_HALT, "se5")) {
++		return -1;
++	}
++	if (bt_uart_stop()) {
++		return -1;
++	}
++	const uint32_t m = 16, n = 75;
++	const uint32_t nm = (~(n - m)) & BT_RCG_MND_MASK;
++	const uint32_t nd = (~n) & BT_RCG_MND_MASK;
++	bt_wr(BT_W_RCG, BT_RCG + BT_RCG_M, (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_M) & ~BT_RCG_MND_MASK) | m);
++	bt_wr(BT_W_RCG, BT_RCG + BT_RCG_N, (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_N) & ~BT_RCG_MND_MASK) | nm);
++	bt_wr(BT_W_RCG, BT_RCG + BT_RCG_D, (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_D) & ~BT_RCG_MND_MASK) | nd);
++	uint32_t cfg = bt_rd(BT_W_RCG, BT_RCG + BT_RCG_CFG);
++	const uint32_t mask = 0x371fu | BT_RCG_HW_CTRL;
++	cfg = (cfg & ~mask) | (6u << 8) | BT_RCG_DUAL_EDGE | BT_RCG_HW_CTRL | 1u;
++	bt_wr(BT_W_RCG, BT_RCG + BT_RCG_CFG, cfg);
++	bt_wr(BT_W_RCG, BT_RCG + BT_RCG_CMD, bt_rd(BT_W_RCG, BT_RCG + BT_RCG_CMD) | 1u);
++	unsigned waited;
++	for (waited = 0; waited < 5000 && (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_CMD) & 1u); waited++) {
++		delay(1);
++	}
++	if (waited == 5000 || (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_CFG) & mask) != (cfg & mask) ||
++	    (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_M) & BT_RCG_MND_MASK) != m ||
++	    (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_N) & BT_RCG_MND_MASK) != nm ||
++	    (bt_rd(BT_W_RCG, BT_RCG + BT_RCG_D) & BT_RCG_MND_MASK) != nd) {
++		printf("PANDORA BT: level 21: 64 MHz RCG update/readback failed\n");
++		return -1;
++	}
++	bt_rate = bt_rcg_rate();
++	if (bt_rate != 64000000u) {
++		printf("PANDORA BT: level 21: 64 MHz nominal rate unexpected %u\n", bt_rate);
++		return -1;
++	}
++	return bt_uart_init(4000000, false) ? -1 : 0;
+ }
+ 
+ static void
+@@ -5161,6 +5218,46 @@ bt21_log(void *ctx, const char *line)
+ 	printf("PANDORA BT: L21 %s\n", line);
+ }
+ 
++/* k77: PaganiBt stage 4 (iokit/Kernel/arm/PandoraBtHost.cpp + pagani_bt/BtBridge.c) uses the level 21 transport. */
++int pagani_bt_uart_write(const uint8_t *data, uint32_t bytes, unsigned timeout_ms);
++uint32_t pagani_bt_uart_read(uint8_t *data, uint32_t max);
++int pagani_bt_host_publish(const uint8_t address[6], uint32_t baud, int stand_in);
++void pagani_bt_host_run(const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes);
++void pagani_bt_host_failed(void);
++
++int
++pagani_bt_uart_write(const uint8_t *data, uint32_t bytes, unsigned timeout_ms)
++{
++	return bt21_write(NULL, data, bytes, timeout_ms);
++}
++
++uint32_t
++pagani_bt_uart_read(uint8_t *data, uint32_t max)
++{
++	return bt21_read(NULL, data, max);
++}
++
++/*
++ * The controller's address for stage 4: /chosen/pandora-bt-address (package-image.py PANDORA_BT_ADDRESS, Android's own
++ * Bluetooth address as Settings shows it, most significant byte first), turned into the wire order the NVM and the
++ * bridge use. The template ADT's unique-chip-id is zero, so PaganiBt's derivation has no seed here.
++ */
++static int
++bt21_address(uint8_t wire[6])
++{
++	DTEntry chosen;
++	const uint8_t *a;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-bt-address", (void const **)&a, &size) != kSuccess || size != 6 || (a[0] & 1)) {
++		return 0;
++	}
++	for (unsigned i = 0; i < 6; i++) {
++		wire[i] = a[5 - i];
++	}
++	return 1;
++}
++
+ static uint8_t bt21_peri_nvm[BT_NVM_MAX], bt21_bt_nvm[BT_NVM_MAX];   /* the engine edits NVM copies in place */
+ static PbDl bt21_dl;
+ 
+@@ -5175,6 +5272,8 @@ bt_level21(void)
+ 	PbDl *d = &bt21_dl;
+ 	uint64_t t0 = bt21_now_ms(NULL);
+ 	int rc;
++	unsigned host = 0;
++	static uint8_t address[6];
+ 
+ 	if (pandora_peri_nvm_bin_len > sizeof(bt21_peri_nvm) || pandora_peri_tmel_nvm_len > sizeof(bt21_bt_nvm)) {
+ 		printf("PANDORA BT: level 21: NVM larger than its copy\n");
+@@ -5184,13 +5283,33 @@ bt_level21(void)
+ 	memcpy(bt21_bt_nvm, pandora_peri_tmel_nvm, pandora_peri_tmel_nvm_len);
+ 	memset(&cfg, 0, sizeof(cfg));
+ 	cfg.baud = 115200;
++	{
++		unsigned baud = 0;
++		if (PE_parse_boot_argn("pandora_bt_baud", &baud, sizeof(baud)) && baud == 4000000u) {
++			cfg.baud = baud;   /* k77: Android's 4 Mbps (code 0x0f) after the PERI version */
++		}
++	}
+ 	cfg.peri = pandora_peri_fw_mbn;            cfg.peri_bytes = pandora_peri_fw_mbn_len;     /* gngperifw20.mbn */
+ 	cfg.peri_nvm = bt21_peri_nvm;              cfg.peri_nvm_bytes = pandora_peri_nvm_bin_len; /* gngperinv20.bin */
+ 	cfg.tmel = pandora_peri_tmel_elf;          cfg.tmel_bytes = pandora_peri_tmel_elf_len;   /* tmel_peach_20.elf */
+ 	cfg.bt = pandora_peri_tmel_mbn;            cfg.bt_bytes = pandora_peri_tmel_mbn_len;     /* gngbtfw20.mbn */
+ 	cfg.bt_nvm = bt21_bt_nvm;                  cfg.bt_nvm_bytes = pandora_peri_tmel_nvm_len;  /* gngbtnv20.bin */
+-	printf("PANDORA BT: level 21: PaganiBt boot sequence at 115200 (peri %u + nvm %u, tmel %u, bt %u + nvm %u B)\n",
+-	    cfg.peri_bytes, cfg.peri_nvm_bytes, cfg.tmel_bytes, cfg.bt_bytes, cfg.bt_nvm_bytes);
++	printf("PANDORA BT: level 21: PaganiBt boot sequence at %u baud (peri %u + nvm %u, tmel %u, bt %u + nvm %u B)\n",
++	    cfg.baud, cfg.peri_bytes, cfg.peri_nvm_bytes, cfg.tmel_bytes, cfg.bt_bytes, cfg.bt_nvm_bytes);
++	if (PE_parse_boot_argn("pandora_bt_host", &host, sizeof(host)) && host) {
++		host = 0;
++		if (!bt21_address(address)) {
++			printf("PANDORA BT: level 21: no /chosen/pandora-bt-address: stage 4 not published\n");
++		} else if ((rc = pagani_bt_host_publish(address, cfg.baud, 0))) {
++			printf("PANDORA BT: level 21: stage 4 not published (rc %d)\n", rc);
++		} else {
++			host = 1;
++			cfg.bdaddr = address;
++			printf("PANDORA BT: level 21: stage 4 published (com.apple.uart.sk.bluetooth, IOService bluetooth, "
++			    "%02x:%02x:%02x:%02x:%02x:%02x, %u baud)\n", address[5], address[4], address[3], address[2], address[1],
++			    address[0], cfg.baud);
++		}
++	}
+ 	pandora_log_sync();
+ 	pb_dl_init(d, &x, &cfg);
+ 	rc = pb_dl_wake(d);
+@@ -5204,6 +5323,20 @@ bt_level21(void)
+ 	    "frames %u, ignored %u)\n", rc ? "FAILED" : "PASS (HCI up)", d->step, d->error,
+ 	    bt21_now_ms(NULL) - t0, d->peri_status, d->tmel_status, d->activated, d->frames, d->ignored);
+ 	pandora_log_sync();
++	if (host) {
++		if (!rc) {
++			rc = pb_dl_handover(d);
++		}
++		if (rc) {
++			pagani_bt_host_failed();
++		} else {
++			printf("PANDORA BT: level 21: controller handed to the stage 4 bridge\n");
++			pandora_log_sync();
++			pagani_bt_host_run(&d->h4, d->rx + d->rx_pos, d->rx_len - d->rx_pos);   /* returns only after a trip */
++		}
++		pandora_log_sync();
++		return rc ? EIO : 0;
++	}
+ 	if (!rc) {
+ 		rc = pb_dl_le_scan(d, 5);
+ 		printf("PANDORA BT: level 21 LE passive scan 5 s: result %d, %u advertising report(s)\n", rc, d->adverts);
+diff --git a/iokit/Kernel/arm/PandoraBtHost.cpp b/iokit/Kernel/arm/PandoraBtHost.cpp
+new file mode 100644
+index 0000000..8351458
+--- /dev/null
++++ b/iokit/Kernel/arm/PandoraBtHost.cpp
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026, UniXNU contributors. All rights reserved.
++// Pandora k77: UniXNU-Pagani-Drivers PaganiBtHost.cpp (rev 3d570b7), the iOS-facing half of PaganiBt's stage 4, ported to
++// the Pandora kernel. All decisions are in bsd/dev/pagani_bt/BtBridge.c; this file only wires the kernel interfaces:
++//   control com.apple.uart.sk.bluetooth: SOCK_STREAM, not CTL_FLAG_PRIVILEGED (bluetoothd runs as mobile); no getopt/setopt
++//     (its TIOCGETA/TIOCSETA ignore the result).
++//   /chosen/mac-address-bluetooth0 and /product/bluetooth-le: MobileGestalt's bluetooth and bluetooth-le keys.
++//   IOService "bluetooth" under IOResources (bluetoothd and MobileBluetooth match it by name); local-mac-address,
++//     transport-encoding and transport-speed are OSData (bluetoothd reads them with CFDataGetBytes; an OSNumber crashes it).
++// When the bridge's guard trips, retract() removes those three, then the connected process gets SIGKILL (BtBridge.h).
++// Pandora changes: logging goes to printf ("PANDORA BT: ..."), there is no pagani_bt_status array, and the UART calls go
++// to pandora_bt.c's level 21 transport.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <libkern/c++/OSData.h>
++#include <kern/clock.h>
++#include <sys/errno.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/signal.h>
++extern "C" {
++#include "../../../bsd/dev/pagani_bt/BtBridge.h"
++#include "../../../bsd/dev/pagani_bt/BtTlv.h"
++#include "../../../bsd/dev/pagani_bt/BtUtil.h"
++#include "../../../bsd/dev/pagani_bt/PaganiBtBoard.h"
++int pagani_bt_uart_write(const uint8_t *data, uint32_t bytes, unsigned timeout_ms);
++uint32_t pagani_bt_uart_read(uint8_t *data, uint32_t max);
++int proc_selfpid(void);
++void proc_signal(int pid, int signum);
++int pagani_bt_host_publish(const uint8_t address[6], uint32_t baud, int stand_in);
++void pagani_bt_host_run(const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes);
++void pagani_bt_host_failed(void);
++}
++
++namespace {
++enum : uint32_t {
++	kStatsFirstMs = 60000, kStatsEveryMs = 600000,
++};
++
++PbBridge *gBridge;
++IOLock *gLock;
++kern_ctl_ref gControl;
++IOService *gService;
++uint32_t gKicked, gRoomEvent;
++
++void
++say(const char *line)
++{
++	printf("PANDORA BT: %s\n", line);
++}
++
++uint64_t
++nowMs()
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000;
++}
++
++uint64_t
++deadlineAfter(unsigned ms)
++{
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
++	return deadline;
++}
++
++// ---- bridge callbacks ----
++void
++ioLock(void *, int take)
++{
++	if (take) {
++		IOLockLock(gLock);
++	} else {
++		IOLockUnlock(gLock);
++	}
++}
++uint64_t ioNow(void *) { return nowMs(); }
++int ioUartWrite(void *, const uint8_t *data, uint32_t bytes, unsigned timeout_ms) { return pagani_bt_uart_write(data, bytes, timeout_ms); }
++uint32_t ioUartRead(void *, uint8_t *data, uint32_t max) { return pagani_bt_uart_read(data, max); }
++int
++ioClientPut(void *, uint32_t unit, const uint8_t *data, uint32_t bytes)
++{
++	const errno_t error = ctl_enqueuedata(gControl, unit, const_cast<uint8_t *>(data), bytes, 0);
++	if (!error) {
++		return 0;
++	}
++	return error == ENOBUFS || error == ENOMEM ? 1 : -1;
++}
++void
++ioKick(void *)
++{
++	gKicked = 1;
++	IOLockWakeup(gLock, &gKicked, true);
++}
++void ioWaitRoom(void *, unsigned ms) { IOLockSleepDeadline(gLock, &gRoomEvent, deadlineAfter(ms), THREAD_UNINT); }
++void ioWakeRoom(void *) { IOLockWakeup(gLock, &gRoomEvent, false); }
++void ioLog(void *, const char *line) { say(line); }
++const PbBridgeIo kIo = {nullptr, ioLock, ioNow, ioUartWrite, ioUartRead, ioClientPut, ioKick, ioWaitRoom, ioWakeRoom, ioLog};
++
++// ---- kern_control: callbacks run on bluetoothd's thread with the socket lock dropped, so they may sleep ----
++errno_t
++ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
++{
++	const int rc = pb_bridge_connect(gBridge, sac->sc_unit, proc_selfpid());
++	if (rc == PbBridgeBusy) {
++		return EBUSY;
++	}
++	if (rc) {
++		return ECONNREFUSED;
++	}
++	*unitinfo = gBridge;
++	return 0;
++}
++// ctl_connect also calls this when the connect was refused; unitinfo is NULL then and the connected client must stay.
++errno_t
++ctlDisconnect(kern_ctl_ref, u_int32_t unit, void *unitinfo)
++{
++	if (unitinfo) {
++		pb_bridge_disconnect(gBridge, unit);
++	}
++	return 0;
++}
++errno_t
++ctlSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t chain, int)
++{
++	for (mbuf_t m = chain; m; m = mbuf_next(m)) {
++		if (mbuf_len(m)) {
++			pb_bridge_write(gBridge, unit, static_cast<const uint8_t *>(mbuf_data(m)), uint32_t(mbuf_len(m)));
++		}
++	}
++	mbuf_freem(chain);
++	return 0;
++}
++
++bool
++registerControl()
++{
++	struct kern_ctl_reg control;
++	bzero(&control, sizeof control);
++	strlcpy(control.ctl_name, PB_CONTROL_NAME, sizeof control.ctl_name);
++	control.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
++	control.ctl_sendsize = PbControlSendBytes;
++	control.ctl_recvsize = PbControlRecvBytes;
++	control.ctl_connect = ctlConnect;
++	control.ctl_disconnect = ctlDisconnect;
++	control.ctl_send = ctlSend;
++	return ctl_register(&control, &gControl) == 0;
++}
++
++bool putU32(IORegistryEntry *entry, const char *key, uint32_t value) { return entry->setProperty(key, &value, sizeof value); }
++
++bool
++publishKeys(const uint8_t written[6])
++{
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
++	const bool ok = chosen && product && chosen->setProperty(PB_KEY_ADDRESS, const_cast<uint8_t *>(written), 6) &&
++	    putU32(product, PB_KEY_LE, 1);
++	OSSafeReleaseNULL(chosen);
++	OSSafeReleaseNULL(product);
++	return ok;
++}
++
++bool
++publishService(const uint8_t written[6], uint32_t baud)
++{
++	IOService *home = IOService::getResourceService();
++	IOService *node = new IOService;
++	if (node && !node->init()) {
++		node->release();
++		node = nullptr;
++	}
++	if (!node || !home) {
++		OSSafeReleaseNULL(node);
++		return false;
++	}
++	static const char name[] = PB_SERVICE_NAME;
++	node->setName(PB_SERVICE_NAME);
++	bool ok = node->setProperty("name", const_cast<char *>(name), sizeof name);
++	ok = ok && node->setProperty("local-mac-address", const_cast<uint8_t *>(written), 6);
++	ok = ok && putU32(node, "transport-encoding", PbTransportH4) && putU32(node, "transport-speed", baud);
++	ok = ok && node->attach(home);
++	if (ok && !node->start(home)) {
++		node->detach(home);
++		ok = false;
++	}
++	if (ok) {
++		node->registerService();
++		gService = node;        // held by the resource service's attachment; used by retract, never released here
++	} else {
++		node->release();
++	}
++	return ok;
++}
++
++void
++retract()
++{
++	if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
++		chosen->removeProperty(PB_KEY_ADDRESS);
++		chosen->release();
++	}
++	if (IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane)) {
++		product->removeProperty(PB_KEY_LE);
++		product->release();
++	}
++	if (gService) {
++		gService->terminate();
++		gService = nullptr;
++	}
++}
++
++void
++logStats()
++{
++	const PbBridge *b = gBridge;
++	char line[200];
++	PbText t;
++	pb_text_start(&t, line, sizeof line);
++	pb_text_str(&t, "[bt] bridge");
++	pb_text_kd(&t, "link", b->link);
++	pb_text_kd(&t, "conn", b->connections);
++	pb_text_kd(&t, "out", b->packets_out);
++	pb_text_kd(&t, "up", b->frames_up);
++	pb_text_kd(&t, "drop", b->frames_dropped);
++	pb_text_kd(&t, "vsc", b->vsc_answered);
++	pb_text_kd(&t, "kinds", b->vsc_kinds);
++	pb_text_kd(&t, "full", b->put_full);
++	pb_text_kd(&t, "paused", b->rx_paused);
++	pb_text_kd(&t, "bad", b->from_client.junk + b->from_client.oversize + b->frames_bad);
++	pb_text_kd(&t, "starts_failed", b->failed_starts);
++	pb_text_kd(&t, "refused", b->refused);
++	say(line);
++}
++
++// Retract first, then kill: the bluetoothd launchd restarts then finds a phone without Bluetooth.
++void
++finish()
++{
++	retract();
++	logStats();
++	const int pid = gBridge->kill_pid;
++	char line[160];
++	PbText t;
++	pb_text_start(&t, line, sizeof line);
++	pb_text_str(&t, "[bt] stage 4 withdrawn: no bluetooth until reboot");
++	pb_text_kd(&t, "why", gBridge->guard);
++	pb_text_kd(&t, "pid", pid);
++	say(line);
++	if (pid > 0) {
++		proc_signal(pid, SIGKILL);
++	}
++}
++
++void
++hostSleep(unsigned ms)
++{
++	IOLockLock(gLock);
++	if (!gKicked) {
++		IOLockSleepDeadline(gLock, &gKicked, deadlineAfter(ms), THREAD_UNINT);
++	}
++	gKicked = 0;
++	IOLockUnlock(gLock);
++}
++}  // namespace
++
++extern "C" int
++pagani_bt_host_publish(const uint8_t address[6], uint32_t baud, int stand_in)
++{
++	uint8_t written[6];
++	pb_bdaddr_written(address, written);
++	gBridge = static_cast<PbBridge *>(IOMallocZero(sizeof(PbBridge)));
++	gLock = IOLockAlloc();
++	if (!gBridge || !gLock) {
++		return -12;
++	}
++	pb_bridge_init(gBridge, &kIo, address, stand_in);
++	if (!registerControl()) {
++		return -13;
++	}
++	if (!publishKeys(written) || !publishService(written, baud)) {
++		retract();
++		(void)ctl_deregister(gControl);
++		gControl = nullptr;
++		return -14;
++	}
++	return 0;
++}
++
++extern "C" void
++pagani_bt_host_run(const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes)
++{
++	pb_bridge_up(gBridge, rx, rest, rest_bytes);
++	uint64_t stats = nowMs() + kStatsFirstMs;
++	for (;;) {
++		const int ms = pb_bridge_step(gBridge);
++		if (ms < 0) {
++			break;
++		}
++		if (nowMs() >= stats) {
++			stats = nowMs() + kStatsEveryMs;
++			logStats();
++		}
++		if (ms) {
++			hostSleep(unsigned(ms));
++		}
++	}
++	finish();
++}
++
++extern "C" void
++pagani_bt_host_failed(void)
++{
++	pb_bridge_fail(gBridge);
++	finish();
++}
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 84950fe..bba578f 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@ iokit/Kernel/arm/PandoraBaseband.cpp                             optional iokitc
+ iokit/Kernel/arm/PandoraBusy.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/PeachWLAN.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/PandoraUsbNet.cpp                               optional iokitcpp
++iokit/Kernel/arm/PandoraBtHost.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/PandoraNetworkStack.cpp                          optional iokitcpp

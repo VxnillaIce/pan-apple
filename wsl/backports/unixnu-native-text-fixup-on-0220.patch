@@ -1,9 +1,9 @@
-# k76: UniXNU native-text-fixup (BSD-2-Clause-Patent, refs/UniXNU f383c9f patches/xnu/native-text-fixup.patch) on xnu-8796 + 0105/0127/0210/0284: /chosen/text-fixups or text-fixup0..7, applied to a code-signed page only after it validated and only when the original bytes match.
+# k76: UniXNU native-text-fixup (BSD-2-Clause-Patent, refs/UniXNU f383c9f patches/xnu/native-text-fixup.patch) on xnu-8796 + 0105/0127/0210: /chosen/text-fixups or text-fixup0..7, applied to a code-signed page only after it validated and only when the original bytes match.
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index 3a54491..21970bf 100644
+index 8e0137d..166dc94 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
-@@ -6047,6 +6047,172 @@ cs_validate_hash(
+@@ -6016,6 +6016,172 @@ cs_validate_hash(
  	return validated;
  }
  
