@@ -1,3 +1,4 @@
 # Board patch paths for xnu-12377, one per line in application order.
+pandora-ios27-bringup.patch
 pandora-cssc-emulation.patch
 pandora-platform-sleep-hook.patch
