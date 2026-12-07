@@ -3,4 +3,4 @@ name = "sm8850"
 kind = "soc"
 git = "https://github.com/VxnillaIce/pan-apple"
 # Branch unixnu/soc-sm8850.
-commit = "5824040e6091268cb9c5b4e9efd67a84728cde13"
+commit = "a2c143e08a8a3de5be898d2510b18ee7880a83b0"
