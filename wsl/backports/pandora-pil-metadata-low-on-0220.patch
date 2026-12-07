@@ -1,0 +1,74 @@
+# k75: the modem's PIL metadata (pas 4, 0x26) goes in /chosen pandora-pil-shm below 4 GiB (package-image.py PANDORA_PIL_SHM=1, 0xb0100000+256K), write-combined, one 128K slot per id; k74's kernel-heap blob near 0x8c0000000 got INIT_IMAGE -3145797. Other ids unchanged.
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+index a9af133..c4edc48 100644
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -866,11 +866,50 @@ pas_load(const char *base, bool part, unsigned pas, uint64_t mem_pa, uint64_t me
+ 		return EINVAL;
+ 	}
+ 	vm_offset_t md = 0;
+-	if (kmem_alloc_contig(kernel_map, &md, (vm_size_t)md_size, PAGE_MASK, 0, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		return ENOMEM;
++	uint64_t md_pa = 0;
++	bool low = false;
++	/*
++	 * k75: the modem's metadata below 4 GiB. Linux allocates every PIL metadata blob with dma_alloc_coherent on
++	 * the SCM device, whose default DMA mask is 32 bits, so TrustZone always sees a low address; k74 handed it
++	 * kmem_alloc_contig memory near 0x8c0000000 and the modem's two ids answered INIT_IMAGE -3145797 (invalid
++	 * parameter, as the Xiaomi 17 Ultra port found) while the ADSP's id happens to accept it. The loader keeps
++	 * /chosen pandora-pil-shm (package-image.py PANDORA_PIL_SHM=1) in DRAM XNU never uses; one 128 KiB slot per
++	 * modem id, mapped write-combined (normal memory: memcpy is safe, unlike the device mapping that faulted
++	 * there), and kept: TrustZone reads it until AUTH_AND_RESET. No flush_dcache64 on it: that takes a PA and
++	 * panics for one outside the kernel's direct map; the mapping is not cacheable, so a dsb is enough.
++	 */
++	if (pas == 4u || pas == 0x26u) {
++		static vm_offset_t pil_va;
++		static uint64_t pil_pa, pil_size;
++		if (!pil_va) {
++			DTEntry chosen;
++			const uint64_t *r;
++			unsigned int sz;
++			if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++			    SecureDTGetProperty(chosen, "pandora-pil-shm", (void const **)&r, &sz) == kSuccess && sz == 16 &&
++			    r[1] >= 0x40000 && !((r[0] | r[1]) & 0xfff) && r[0] + r[1] <= (1ull << 32)) {
++				pil_pa = r[0];
++				pil_size = r[1];
++				pil_va = ad_map(pil_pa, pil_size, VM_WIMG_WCOMB);
++			}
++			printf("PANDORA ADSP: pandora-pil-shm %#llx + %#llx mapped at %#lx\n", pil_pa, pil_size,
++			    (unsigned long)pil_va);
++		}
++		if (pil_va && md_size <= 0x20000) {
++			uint64_t off = pas == 4u ? 0x20000 : 0;
++			md = pil_va + off;
++			md_pa = pil_pa + off;
++			bzero((void *)md, (size_t)md_size);
++			low = true;
++		}
++	}
++	if (!low) {
++		if (kmem_alloc_contig(kernel_map, &md, (vm_size_t)md_size, PAGE_MASK, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			return ENOMEM;
++		}
++		md_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)md));
+ 	}
+-	uint64_t md_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)md));
+ 	memcpy((void *)md, hdr, ehdr_size);
+ 	if (ehdr_size + hash_size == mdt.size) {
+ 		memcpy((void *)(md + ehdr_size), hdr + ehdr_size, hash_size);
+@@ -879,7 +918,12 @@ pas_load(const char *base, bool part, unsigned pas, uint64_t mem_pa, uint64_t me
+ 	} else if ((err = mdt_segment(base, part, &mdt, &ph[hash], hash, (void *)(md + ehdr_size)))) {
+ 		return err;
+ 	}
+-	flush_dcache64((addr64_t)md_pa, (unsigned)md_size, TRUE);
++	if (low) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++	} else {
++		flush_dcache64((addr64_t)md_pa, (unsigned)md_size, TRUE);
++	}
++	printf("PANDORA ADSP: pas %u metadata at %#llx (%s)\n", pas, md_pa, low ? "pandora-pil-shm" : "kernel heap");
+ 	/*
+ 	 * No SHM bridge of our own: the SM8850 kernel's qcom_scm_pas_init_image says the
+ 	 * hypervisor creates the bridge for PIL metadata itself and that a buffer already in
