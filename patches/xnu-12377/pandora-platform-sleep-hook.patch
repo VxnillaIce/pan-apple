@@ -1,0 +1,16 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,12 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++/*
++ * Pandora: the board-kernel symbol that drivers/ArmCpu links against (its README: platform-sleep=1 needs the board
++ * kernel to supply arm64_platform_sleep_hook). Only the definition, without sheng's call sites in cpu_sleep, so
++ * sleep is unchanged from stock until a platform-sleep bring-up adds them.
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
