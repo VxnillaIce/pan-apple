@@ -99,7 +99,7 @@ diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_log.c
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,722 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) persistent console log for the iOS 27 kernel.
 + *
@@ -107,14 +107,14 @@ new file mode 100644
 + * reduced to the log only: no root device, no block device nodes, no other drivers.
 + *
 + * - Every console byte (_cnputs and console_write_unbuffered in osfmk/console/serial_console.c, so the panic text
-+ *   too) goes to a 1 MiB ring in RAM, each line stamped "[ssssss.mmm] " with the time since the first byte.
++ *   too) goes to a ring in RAM (256 KiB static, 4 MiB from pandora_log_init on), each line stamped "[ssssss.mmm] " with the time since the first byte.
 + * - pandora_log_init(), called before PE_init_iokit, takes over the UFS host that the bootloader left running
 + *   (polled, slot 0, our own request list), wakes the link from HIBERN8, finds GPT partition "userdata" on LUN 0 and
 + *   loads the pinned log file's extents from ADT /chosen "pandora-log-extents" (u64 triples {file block, partition
 + *   block, blocks}, 4 KiB units) and "pandora-log-blocks".
 + * - A thread writes new ring blocks and then the header to the file every pandora_logsecs seconds (default 3). The
 + *   file layout is the iOS 16 one, so tools/pandora_log.py and the pinfile readers decode it unchanged:
-+ *     block 0: "PANDORLG" | u32 version 1 | u32 ring size | u64 total bytes | u64 flush seq; blocks 1..256: ring.
++ *     block 0: "PANDORLG" | u32 version 1 | u32 ring size | u64 total bytes | u64 flush seq; blocks 1..: ring.
 + * - A panic flushes once more from panic_spin_forever() (debug=0xc halts there); an iOS restart or halt request
 + *   flushes and then resets with PSCI SYSTEM_RESET, as the iOS 16 kernel does.
 + *
@@ -207,11 +207,17 @@ new file mode 100644
 +
 +/* ---- console ring ---- */
 +
-+/* 1 MiB: the native __DATA must fit the slot of Apple's __DATA in the kernelcache (0x308000; 4 MiB did not fit). */
-+#define PL_RING_SIZE    (1u << 20)
-+#define PL_RING_BLOCKS  (PL_RING_SIZE / UFS_BLOCK)
++/*
++ * The native __DATA must fit the slot that Apple's __DATA leaves below the first retained kext data in the
++ * kernelcache: 0x1e8000 bytes against 0x154000 of XNU's own (24A446, 2026-12-08), so a static 4 MiB or 1 MiB ring
++ * makes the prelink fail. Boot output goes to a 256 KiB static ring; pandora_log_init() moves it into a 4 MiB
++ * allocated ring (both sizes powers of two, so byte n stays at n % size).
++ */
++#define PL_EARLY_SIZE   (256u << 10)
++#define PL_RING_MAX     (4u << 20)
 +
-+static char pl_ring[PL_RING_SIZE];
++static char pl_early[PL_EARLY_SIZE];
++static char *volatile pl_ring = pl_early;
 +static uint64_t _Atomic pl_total;
 +static uint64_t pl_t0;
 +static bool pl_bol = true;
@@ -222,10 +228,35 @@ new file mode 100644
 +	if (size <= 0) {
 +		return;
 +	}
++	char *ring = pl_ring;
++	/* The mask follows the ring actually read, so a writer racing pl_grow never indexes past it. */
++	uint64_t mask = (ring == pl_early ? PL_EARLY_SIZE : PL_RING_MAX) - 1;
 +	uint64_t at = os_atomic_add_orig(&pl_total, (uint64_t)size, relaxed);
 +	for (int i = 0; i < size; i++) {
-+		pl_ring[(at + (uint64_t)i) % PL_RING_SIZE] = c[i];
++		ring[(at + (uint64_t)i) & mask] = c[i];
 +	}
++}
++
++/* Boot CPU, interrupts off, before IOKit: nothing else writes the ring. Bytes older than the early ring are lost. */
++static void
++pl_grow(void)
++{
++	vm_offset_t big = 0;
++	if (kmem_alloc(kernel_map, &big, PL_RING_MAX, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("PANDORA LOG: no 4 MiB ring, keeping the 256 KiB one\n");
++		return;
++	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	uint64_t total = os_atomic_load(&pl_total, relaxed);
++	uint64_t from = total > PL_EARLY_SIZE ? total - PL_EARLY_SIZE : 0;
++	for (uint64_t n = from; n < total; n++) {
++		((char *)big)[n % PL_RING_MAX] = pl_early[n % PL_EARLY_SIZE];
++	}
++	pl_ring = (char *)big;
++	__builtin_arm_dmb(0xb);
++	ml_set_interrupts_enabled(istate);
++	printf("PANDORA LOG: ring now 4 MiB; %llu early bytes, %llu lost\n", total, from);
 +}
 +
 +static void
@@ -568,7 +599,7 @@ new file mode 100644
 +	}
 +	unsigned n = size / (3 * sizeof(uint64_t));
 +	uint64_t want = *blocks, pos = 0;
-+	if (want < 1 + PL_RING_BLOCKS) {
++	if (want < 1 + PL_RING_MAX / UFS_BLOCK) {
 +		printf("PANDORA LOG: log file too small (%llu blocks)\n", want);
 +		return EINVAL;
 +	}
@@ -617,26 +648,28 @@ new file mode 100644
 +		return 0;
 +	}
 +	void *bounce = (void *)(pu.dma + DMA_BOUNCE);
-+	uint64_t pos = total - pl_flushed >= PL_RING_SIZE ? total - PL_RING_SIZE : pl_flushed;
++	char *ring = pl_ring;
++	uint32_t ring_size = ring == pl_early ? PL_EARLY_SIZE : PL_RING_MAX, ring_blocks = ring_size / UFS_BLOCK;
++	uint64_t pos = total - pl_flushed >= ring_size ? total - ring_size : pl_flushed;
 +	int error = 0;
 +	while (pos < total && !error) {
-+		uint32_t off = (uint32_t)(pos % PL_RING_SIZE);
++		uint32_t off = (uint32_t)(pos % ring_size);
 +		uint32_t blk = off / UFS_BLOCK;
 +		uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
 +		uint64_t lba, run;
 +		if (!pl_map(1 + blk, &lba, &run)) {
 +			return EINVAL;
 +		}
-+		uint32_t n = (uint32_t)MIN(MIN(MIN(need, (uint64_t)(PL_RING_BLOCKS - blk)), run),
++		uint32_t n = (uint32_t)MIN(MIN(MIN(need, (uint64_t)(ring_blocks - blk)), run),
 +		    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
-+		memcpy(bounce, pl_ring + (uint64_t)blk * UFS_BLOCK, (size_t)n * UFS_BLOCK);
++		memcpy(bounce, ring + (uint64_t)blk * UFS_BLOCK, (size_t)n * UFS_BLOCK);
 +		error = ufs_rw_blocks(lba, n, true);
 +		pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
 +	}
 +	if (!error) {
 +		struct pl_header h = {
 +			.magic = { 'P', 'A', 'N', 'D', 'O', 'R', 'L', 'G' },
-+			.version = 1, .size = PL_RING_SIZE, .total = total, .seq = ++pl_seq,
++			.version = 1, .size = ring_size, .total = total, .seq = ++pl_seq,
 +		};
 +		uint64_t lba, run;
 +		if (!pl_map(0, &lba, &run)) {
@@ -752,6 +785,8 @@ new file mode 100644
 +		printf("PANDORA LOG: DMA memory at 0x%llx is unusable\n", pu.dma_pa);
 +		return;
 +	}
++
++	pl_grow();
 +
 +	lck_mtx_lock(&pandora_log_lock);
 +	error = ufs_take_over_host();
