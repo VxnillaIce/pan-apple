@@ -1,0 +1,136 @@
+# k70: USB reset/disconnect drops en2's link (its ring filled and dropped millions of frames after a cable pull), a failed ENDTRANSFER there is counted and idled instead of failing the controller (as Linux), and controller events (device events, command failures, timeouts, first 64 SETUPs, controller failure) go to a ring printed from the en2 thread outside the poll.
+diff --git a/bsd/dev/pandora_usbnet.c b/bsd/dev/pandora_usbnet.c
+index 58abb4f..8a604c6 100644
+--- a/bsd/dev/pandora_usbnet.c
++++ b/bsd/dev/pandora_usbnet.c
+@@ -57,6 +57,7 @@ static uint32_t usbnet_rx_drops, usbnet_tx_drops, usbnet_rx_frames, usbnet_tx_fr
+ static const unsigned char usbnet_mac[6] = { 0x02, 0x50, 0x41, 0xce, 0x44, 0x02 };   /* host side is ...:01 */
+ 
+ extern void qcom_usb_debug_poll(void);
++extern void qcom_usb_trace_drain(void);
+ extern vnode_t rootvnode;
+ extern int pandora_usbnet_publish(const char *name, const unsigned char *mac);
+ 
+@@ -266,7 +267,7 @@ static void
+ usbnet_thread(void *arg __unused, wait_result_t w __unused)
+ {
+ 	uint64_t last_report = 0, now, report_every;
+-	uint32_t reported_rx = 0, reported_tx = 0;
++	uint32_t reported_rx = 0, reported_tx = 0, reported_drops = 0;
+ 	clock_interval_to_absolutetime_interval(30, NSEC_PER_SEC, &report_every);
+ 	int err;
+ 	/* ifnet_allocate needs DLIL, which bsd_init brings up before it mounts root. */
+@@ -305,9 +306,12 @@ usbnet_thread(void *arg __unused, wait_result_t w __unused)
+ 			usbnet_input_one(usbnet_frame, len);
+ 		}
+ 		now = mach_absolute_time();
++		qcom_usb_trace_drain();          /* k70: controller events, printed outside the USB poll */
+ 		if (now - last_report > report_every &&
+-		    (usbnet_rx_frames != reported_rx || usbnet_tx_frames != reported_tx)) {
++		    (usbnet_rx_frames != reported_rx || usbnet_tx_frames != reported_tx ||
++		    usbnet_tx_drops != reported_drops)) {
+ 			last_report = now; reported_rx = usbnet_rx_frames; reported_tx = usbnet_tx_frames;
++			reported_drops = usbnet_tx_drops;
+ 			printf("PANDORA USB NET: en2 in %u frames (%u dropped), out %u frames (%u dropped)\n",
+ 			    usbnet_rx_frames, usbnet_rx_drops, usbnet_tx_frames, usbnet_tx_drops);
+ 		}
+diff --git a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+index 82ed95e..cf37725 100644
+--- a/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
++++ b/bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c
+@@ -20,6 +20,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, uint32
+ #include <vm/pmap.h>
+ #include <kern/cpu_number.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>      /* k70: mach_absolute_time, absolutetime_to_nanoseconds for the event ring */
+ 
+ #define NATIVE_CONTEXT_BYTES DWC3_CONTEXT_BYTES
+ #define GCC_BYTES QUD_GCC_BYTES
+@@ -476,9 +477,50 @@ static int clean_tables(void *cookie, void *cpu, QUSB_U32 bytes)
+     if (deadline_expired()) return 0;
+     return cache_sync(cpu, bytes, DWC3_TO_DEVICE, usb_tables, sizeof(usb_tables));
+ }
++/*
++ * k70: controller events for the log. core_trace runs inside the poll with the USB lock held, and the console itself
++ * goes out over this USB link, so it only fills this ring; qcom_usb_trace_drain() prints it from the en2 thread,
++ * outside the poll. Kept: device events (reset, disconnect, connect done, link state), command failures, timeouts,
++ * bad events, the first 64 SETUP packets, and the controller failure.
++ */
++#define USB_TRACE_RING 64u
++static struct { uint32_t event, a, b; uint64_t at; } usb_trace_ring[USB_TRACE_RING];
++static uint32_t usb_trace_head, usb_trace_tail, usb_trace_lost, usb_trace_setups;
++static void usb_trace_push(uint32_t event, uint32_t a, uint32_t b)
++{
++    uint32_t head = usb_trace_head;
++    if (head - __atomic_load_n(&usb_trace_tail, __ATOMIC_ACQUIRE) >= USB_TRACE_RING) { usb_trace_lost++; return; }
++    usb_trace_ring[head % USB_TRACE_RING].event = event;
++    usb_trace_ring[head % USB_TRACE_RING].a = a;
++    usb_trace_ring[head % USB_TRACE_RING].b = b;
++    usb_trace_ring[head % USB_TRACE_RING].at = mach_absolute_time();
++    __atomic_store_n(&usb_trace_head, head + 1, __ATOMIC_RELEASE);
++}
++void qcom_usb_trace_drain(void);
++void qcom_usb_trace_drain(void)
++{
++    static const char *const names[] = { "?", "id", "timeout", "command failed", "device event", "setup",
++                                         "unsupported", "bad event", "ready" };
++    uint32_t tail = usb_trace_tail;
++    while (tail != __atomic_load_n(&usb_trace_head, __ATOMIC_ACQUIRE)) {
++        uint32_t e = usb_trace_ring[tail % USB_TRACE_RING].event;
++        uint64_t ns;
++        absolutetime_to_nanoseconds(usb_trace_ring[tail % USB_TRACE_RING].at, &ns);
++        printf("PANDORA USB EVENT: %llu.%03llu %s a 0x%08x b 0x%08x
++", ns / 1000000000ull, ns / 1000000ull % 1000ull,
++            e == 99 ? "CONTROLLER FAILED (poll result a)" : e < 9 ? names[e] : "?",
++            usb_trace_ring[tail % USB_TRACE_RING].a, usb_trace_ring[tail % USB_TRACE_RING].b);
++        __atomic_store_n(&usb_trace_tail, ++tail, __ATOMIC_RELEASE);
++    }
++    if (usb_trace_lost) { printf("PANDORA USB EVENT: %u events lost
++", usb_trace_lost); usb_trace_lost = 0; }
++}
+ static void core_trace(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t b)
+ {
+     (void)cookie;
++    if (event == DWC3_TRACE_DEVICE_EVENT || event == DWC3_TRACE_COMMAND || event == DWC3_TRACE_TIMEOUT ||
++        event == DWC3_TRACE_BAD_EVENT || (event == DWC3_TRACE_SETUP && usb_trace_setups++ < 64u))
++        usb_trace_push((uint32_t)event, a, b);
+     native.status.last_trace = (uint32_t)event;
+     native.status.trace_a = a; native.status.trace_b = b;
+     native.status.traces++;
+@@ -1026,6 +1068,7 @@ static int poll_owned(void)
+     native.status.last_poll_events = ret < 0 ? 0u : (uint32_t)ret;
+     buffer_status_owned();
+     if (ret < 0 || native.status.io_failed) {
++        usb_trace_push(99, (uint32_t)ret, native.status.io_failed);
+         native.status.core_result = ret;
+         native.status.error = native.deadline_active && native.deadline_expired ? QCOM_USB_DEBUG_DEADLINE_EXPIRED :
+                                                       QCOM_USB_DEBUG_CORE_POLL_FAILED;
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+index 3a2efa9..b46c394 100644
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -676,12 +676,21 @@ static int device_event(struct dwc3 *d, unsigned event)
+     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
+         d->configured = d->dtr = d->zlp_pending = 0;
+         d->ncm_alt = d->ncm_notify = 0;
++        pandora_usbnet_link(0);     /* k70: en2 down with the data interface, or its ring fills and drops */
+         rx_reset(d);
+-        if (end_noncontrol(d)) return -4;
++        /* k70: as Linux dwc3_stop_active_transfers, a failed ENDTRANSFER here (the transfer may already be retired
++         * after a cable pull) is counted and the endpoint is idled; it no longer fails the whole controller. */
++        for (i = EP_NOTIFY; i < EP_COUNT; i++) {
++            if (end_transfer(d, i)) {
++                d->active[i] = 0;
++                trace(d, DWC3_TRACE_COMMAND, 0xe0000000u | i, event);
++            }
++        }
++        d->zlp_pending = 0;
+         /* EP0 SETUP/STATUS have special hardware rules; only an active DATA
+          * transfer needs ENDTRANSFER before resetting the control state. */
+-        if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) return -4;
+-        if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) return -4;
++        if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) trace(d, DWC3_TRACE_COMMAND, 0xe0000001u, event);
++        if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) trace(d, DWC3_TRACE_COMMAND, 0xe0000000u, event);
+         for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;
+         wr(d, DWC3_DALEPENA, 3);
+         wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
