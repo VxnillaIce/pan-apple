@@ -1,0 +1,3 @@
+# Pandora (Xiaomi 17 Pro, SM8850) as iPhone 17 Pro. TODO: check every patch below applies to xnu-12377.1.9 (written for 12377.121.6).
+# OS patch paths for xnu-12377.121.6, one per line in application order.
+arch:../../../patches/xnu-12377/zzz-boot-progress.patch
