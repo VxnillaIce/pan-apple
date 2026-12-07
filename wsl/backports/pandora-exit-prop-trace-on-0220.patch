@@ -1,9 +1,63 @@
-# k79/k80: sweetiolog also logs property reads; pandora_exitlog=name logs exit status, reason and (k80) the exiting thread's user backtrace via sweet_crash_log.
+# k79-k81: sweetiolog logs property reads; pandora_exitlog=name logs exit status/reason, the user backtrace (k80) and, at the exit() syscall, x0/x1/x19-x22/fp/lr plus strings at x19-x22 (k81).
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index cbff06e..98832ff 100644
+index cbff06e..300c8cb 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2115,6 +2115,65 @@ skipcheck:
+@@ -1428,10 +1428,53 @@ os_fault_with_payload(struct proc *cur_proc,
+  * exit --
+  *	Death of process.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <mach/arm/thread_status.h>
++static bool pandora_exitlog_match(proc_t p);
++/*
++ * k81: at the exit() syscall of a pandora_exitlog process, print the user registers (x0, x1, x19..x22, fp, lr) and the
++ * strings that x19..x22 point to. A daemon's own fatal helper keeps its reason and context there (bluetoothd
++ * 0x100090734: x20 = reason, x19 = context, then _exit(1)).
++ */
++extern kern_return_t thread_getstatus(thread_t act, int flavor, thread_state_t tstate, mach_msg_type_number_t *count);
++
++static void
++pandora_exitlog_regs(proc_t p, int rval)
++{
++	if (!pandora_exitlog_match(p)) {
++		return;
++	}
++	arm_thread_state64_t ts;
++	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
++	if (thread_getstatus(current_thread(), ARM_THREAD_STATE64, (thread_state_t)&ts, &count) != KERN_SUCCESS) {
++		printf("EXITREGS %s: no thread state\n", p->p_comm);
++		return;
++	}
++	printf("EXITREGS %s pid %d rval %d: x0 %#llx x1 %#llx x19 %#llx x20 %#llx x21 %#llx x22 %#llx fp %#llx lr %#llx\n",
++	    p->p_comm, proc_getpid(p), rval, ts.__x[0], ts.__x[1], ts.__x[19], ts.__x[20], ts.__x[21], ts.__x[22],
++	    (uint64_t)ts.__fp, (uint64_t)ts.__lr);
++	for (int r = 19; r <= 22; r++) {
++		uint64_t a = ts.__x[r];
++		char str[96];
++		size_t done = 0;
++		if (a < 0x100000000ull || a > 0x0000000fffffffffull) {
++			continue;
++		}
++		if (copyinstr((user_addr_t)a, str, sizeof(str), &done) == 0 || done > 1) {
++			str[sizeof(str) - 1] = '\0';
++			printf("EXITREGS %s x%d -> \"%s\"\n", p->p_comm, r, str);
++		}
++	}
++}
++#endif
++
+ __attribute__((noreturn))
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	pandora_exitlog_regs(p, uap->rval);
++#endif
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 
+@@ -2115,6 +2158,72 @@ skipcheck:
  	proc_unlock(p);
  }
  
@@ -17,8 +71,8 @@ index cbff06e..98832ff 100644
 +static int pandora_exitlog_parsed;
 +static uint32_t pandora_exitlog_lines;
 +
-+static void
-+pandora_exitlog(proc_t p, int xstat)
++static bool
++pandora_exitlog_match(proc_t p)
 +{
 +	if (!pandora_exitlog_parsed) {
 +		if (!PE_parse_boot_argn("pandora_exitlog", pandora_exitlog_names, sizeof(pandora_exitlog_names))) {
@@ -27,7 +81,7 @@ index cbff06e..98832ff 100644
 +		pandora_exitlog_parsed = 1;
 +	}
 +	if (!pandora_exitlog_names[0] || pandora_exitlog_lines >= 200) {
-+		return;
++		return false;
 +	}
 +	const char *name = p->p_comm;
 +	size_t nlen = strlen(name);
@@ -41,7 +95,14 @@ index cbff06e..98832ff 100644
 +		hit = (size_t)(e - s) == nlen && strncmp(s, name, nlen) == 0;
 +		s = *e ? e + 1 : e;
 +	}
-+	if (!hit) {
++	return hit;
++}
++
++static void
++pandora_exitlog(proc_t p, int xstat)
++{
++	const char *name = p->p_comm;
++	if (!pandora_exitlog_match(p)) {
 +		return;
 +	}
 +	pandora_exitlog_lines++;
@@ -69,7 +130,7 @@ index cbff06e..98832ff 100644
  void
  proc_exit(proc_t p)
  {
-@@ -2171,6 +2230,9 @@ proc_exit(proc_t p)
+@@ -2171,6 +2280,9 @@ proc_exit(proc_t p)
  	proc_unlock(p);
  	pid = proc_getpid(p);
  	exitval = p->p_xstat;
