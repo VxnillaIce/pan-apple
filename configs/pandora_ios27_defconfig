@@ -3,3 +3,6 @@ CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_ARMVIRT_PLATFORM=n
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
 CONFIG_XNU_DT_PANIC_REGION=y
+# As sheng: arm64e's native-security-init.patch calls the source corecrypto bootstrap from OSKext, and in
+# "prelinked" mode prng_random.o is compiled without it (undefined _source_corecrypto14_*).
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
