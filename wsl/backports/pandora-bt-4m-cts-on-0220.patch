@@ -1,0 +1,26 @@
+# k78: level 21 honours CTS after the 4 Mbps switch (k77b: CTS masked, PERI patch download ended in a controller dump at 260 ms).
+diff --git a/bsd/dev/pandora_bt.c b/bsd/dev/pandora_bt.c
+index 3584e8e..17ce54b 100644
+--- a/bsd/dev/pandora_bt.c
++++ b/bsd/dev/pandora_bt.c
+@@ -5208,7 +5208,19 @@ bt21_host_baud(void *ctx, uint32_t baud)
+ 		printf("PANDORA BT: level 21: 64 MHz nominal rate unexpected %u\n", bt_rate);
+ 		return -1;
+ 	}
+-	return bt_uart_init(4000000, false) ? -1 : 0;
++	if (bt_uart_init(4000000, false)) {
++		return -1;
++	}
++	/*
++	 * k78: at 4 Mbps the transmitter must honour CTS, as Android's msm_geni_serial does with CRTSCTS (UART_CTS_MASK
++	 * cleared). bt_uart_init masks CTS when IOS bit 1 reads 0 at idle, but CTS is active low: 0 is "clear to send".
++	 * k77b switched to 4 Mbps with CTS masked and the controller dumped 260 ms into the PERI patch (receiver overrun).
++	 * If CTS never asserted, bt21_write times out and level 21 fails cleanly.
++	 */
++	bt_wr(BT_W_SE, SE_TX_TRANS_CFG, bt_rd(BT_W_SE, SE_TX_TRANS_CFG) & ~(1u << 1));
++	printf("PANDORA BT: level 21: 4 Mbps with CTS honoured (tx_cfg %#x, IOS %#x)\n", bt_rd(BT_W_SE, SE_TX_TRANS_CFG),
++	    bt_rd(BT_W_SE, SE_IOS));
++	return 0;
+ }
+ 
+ static void
