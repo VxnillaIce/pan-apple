@@ -1,0 +1,41 @@
+# k71: an armed EP0 SETUP transfer stays armed across USB reset/disconnect (as Linux); CONNECTDONE re-arms only when none is armed. k70's log: after a cable pull, CONNECTDONE's EP0 STARTTRANSFER failed with status 1 (no resource) and the controller was declared failed.
+diff --git a/bsd/dev/qcomusb/usb/Dwc3.c b/bsd/dev/qcomusb/usb/Dwc3.c
+index b46c394..33316a1 100644
+--- a/bsd/dev/qcomusb/usb/Dwc3.c
++++ b/bsd/dev/qcomusb/usb/Dwc3.c
+@@ -671,7 +671,7 @@ static int pump(struct dwc3 *d)
+ }
+ static int device_event(struct dwc3 *d, unsigned event)
+ {
+-    unsigned i, speed;
++    unsigned i, speed, setup_armed;
+     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
+     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
+         d->configured = d->dtr = d->zlp_pending = 0;
+@@ -691,11 +691,17 @@ static int device_event(struct dwc3 *d, unsigned event)
+          * transfer needs ENDTRANSFER before resetting the control state. */
+         if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) trace(d, DWC3_TRACE_COMMAND, 0xe0000001u, event);
+         if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) trace(d, DWC3_TRACE_COMMAND, 0xe0000000u, event);
++        /* k71: an armed SETUP transfer stays armed across reset/disconnect, as in Linux (dwc3_gadget_reset_interrupt
++         * and dwc3_gadget_disconnect_interrupt leave EP0 in its setup phase). k70 forgot it here, then CONNECTDONE's
++         * STARTTRANSFER on EP0 failed with status 1 (no resource) and the controller was declared failed at the first
++         * cable pull (VBUS is forced valid, so a pull looks like reset + connect done). */
++        setup_armed = d->control_state == CTRL_SETUP && d->active[0];
+         for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;
++        d->active[0] = setup_armed;
+         wr(d, DWC3_DALEPENA, 3);
+         wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
+         d->control_state = CTRL_SETUP;
+-        /* The next CONNECTDONE arms a new SETUP transfer. */
++        /* The next CONNECTDONE arms a new SETUP transfer unless one is still armed. */
+         return 0;
+     }
+     if (event == DWC3_DEVT_CONNECTDONE) {
+@@ -710,6 +716,7 @@ static int device_event(struct dwc3 *d, unsigned event)
+             configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
+         if (d->ncm && (configure_ep(d, NCM_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
+                        configure_ep(d, NCM_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1))) return -4;
++        if (d->active[0] && d->control_state == CTRL_SETUP) return 0;   /* k71: SETUP still armed */
+         return setup_phase(d);
+     }
+     if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
