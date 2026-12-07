@@ -1,0 +1,6 @@
+[[source]]
+name = "sm8850"
+kind = "soc"
+git = "https://github.com/VxnillaIce/pan-apple"
+# Branch unixnu/soc-sm8850.
+commit = "5824040e6091268cb9c5b4e9efd67a84728cde13"
