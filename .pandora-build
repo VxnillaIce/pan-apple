@@ -14,3 +14,4 @@
 2026-12-08T16:45:16Z device d98d20c + profile trust cache query type 3 (9d25506a)
 2026-12-08T17:54:16Z device e92de4a (CoreEntitlements stack probe)
 2026-12-08T18:03:42Z fixed reference workspace path; device e92de4a
+2026-12-08T19:00:27Z device a8434a1 (display: NativeLegacyDisplay, driver order 3)
