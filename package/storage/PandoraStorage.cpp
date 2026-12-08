@@ -386,11 +386,21 @@ extern "C" int native_verified_block_root_authorized(dev_t device)
   return verdict;
 }
 
-// RamBlock's persistent-store hooks. Pandora has no Data store: native_ufs_store_mode is not defined, so RamBlock's
-// attachStore() never opens one and Data stays in RAM. The kernel is linked statically, so the two hooks RamBlock calls
-// without an address check still need a definition: both refuse (return 0, a failed write) and nothing is written.
+// RamBlock's persistent-store interface (PersistOverlay.h). Pandora has no Data store: native_ufs_store_mode() is 0, so
+// RamBlock's attachStore() never opens one and Data stays in RAM. The kernel is linked statically, so every hook needs a
+// definition; all of them refuse, and nothing is ever read from or written to the phone's storage through them.
+extern "C" unsigned native_ufs_store_mode(void) { return 0; }
+extern "C" int native_ufs_store_open(uint64_t, uint64_t *first, const char **why)
+{
+  if (first) *first = 0;
+  if (why) *why = "Pandora has no persistent Data store";
+  return 0;
+}
+extern "C" int native_ufs_store_read(uint64_t, uint32_t, void *) { return 0; }
 extern "C" int native_ufs_store_write(uint64_t, uint32_t, const void *) { return 0; }
 extern "C" int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) { return 0; }
+extern "C" int native_ufs_store_sync(void) { return 0; }
+extern "C" unsigned native_ufs_store_gpt_check(void) { return 0xff; }
 
 // zzz-boot-progress.patch calls this after the scratch Data mount (sheng's BootWatchdogPolicy.c edits launchd jobs there:
 // disable-watchdogd, lite, disable-jobs). Pandora applies no launchd job policy: every job runs as the OS defines it.
