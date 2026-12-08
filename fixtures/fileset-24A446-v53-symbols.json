@@ -1102,6 +1102,13 @@
    "original_sha256": "59e45ebcd43a241096ada05a5be562b26fee8f4a9bb72e8fed771b8f28259b9e",
    "native_symbol": "_IOLockAlloc",
    "evidence": "bti c; adrp/ldr of a global; tail call b to 0xfffffe000abd31ac, which the matcher binds to _lck_mtx_alloc_init by reference symbol: IOLocks.cpp IOLockAlloc returns lck_mtx_alloc_init(IOLockGroup, ...). It lies between _IOLockInitWithState (0xfffffe000b2d4cf4) and the reviewed _IOLockFree (0xfffffe000b2d4d38), in IOLocks.cpp source order. Called from 16 kexts. Native differs only in how it addresses IOLockGroup (adrp/add/ldr against adrp/ldr+offset), so the reference-order match it had through 2026-12-08 dropped when native __DATA grew; reviewed 2026-12-08 for iPhone18,1 24A446."
+  },
+  {
+   "original": "0xfffffe000ac24168",
+   "original_size": 16,
+   "original_sha256": "486f0d0485670e933a6986389c215972ab15ae46a265bfa627f24f6f43ee3ab1",
+   "native_symbol": "_thread_tid",
+   "evidence": "bti c; cbz x0; ldr x0, [x0, #0x4f0]; ret: thread.c thread_tid returns thread ? thread->thread_id : 0 (native: same four instructions, field at +0x5e8). It lies after _thread_set_cpulimit (0xfffffe000ac23fa4) and before _thread_set_tag (0xfffffe000ac24178, ldseth at +0x538) and _thread_get_tag, where Apple places thread_tid with uthread_tid; exported in Mach.exports. Called from com.apple.security.sandbox, apfs, IOAVFamily, IOHDCPFamily and AppleM2ScalerCSCDriver, which reached _unixnu_fileset_unmapped from sandbox during launchd exec (boot b14, 2026-12-08). Unmatched before because many accessors share this shape; reviewed 2026-12-08 for iPhone18,1 24A446."
   }
  ],
  "data": [
