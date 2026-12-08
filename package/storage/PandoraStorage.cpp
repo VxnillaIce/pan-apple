@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// Pandora storage, step 3: unixnu (UFS LUN 0 partition sda35) as an IOBlockStorageDevice for the original IOStorageFamily.
+// Pandora storage, step 5: the iOS 27 APFS containers inside unixnu (UFS LUN 0 partition sda35), each published as its own
+// IOBlockStorageDevice ("window") for the original IOStorageFamily, so APFS finds the root volume by UUID.
 //
 // The pattern is UniXNU sheng's source storage (UniXNU-sheng package/SourceStorage.cpp, ShengUfs NativeUfsBlock): the public
 // IOBlockStorageDevice.cpp of IOStorageFamily 337.100.1 is compiled into the kernel with its metaclass renamed and parented
@@ -8,9 +9,12 @@
 // original family has loaded, so the original IOBlockStorageDriver matches this device and IOMedia appears above it.
 //
 // The transport is the UFS path of osfmk/arm64/pandora_log.c (pandora_unixnu_read): READ(10) only, bounded to unixnu.
-// This step publishes the whole partition as one read-only disk; the root windows (OS and SystemOS containers at fixed
-// offsets inside unixnu) come later. Boot-arg pandora_storage=0 turns it off. Nothing here panics: a failure prints a
-// PANDORA STORAGE line and the boot goes on to the root wait as before.
+// Windows (written 2026-12-08, out/ios27/unixnu-write-2026-12-08.log): OS container 043-68786-664 (root volume EC9BF0DA-...)
+// at unixnu block 0, 2533376 blocks; SystemOS container 043-69814-710 at block 4194304, 1503232 blocks. A window is published
+// only when its first block is an APFS container superblock (NXSB, 4 KiB blocks, block count equal to the window), so an
+// empty or different unixnu publishes nothing. All windows are read-only. Boot-arg pandora_storage=0 turns this off and
+// pandora_storage=2 publishes the whole partition instead (step 3). Nothing here panics: a failure prints a PANDORA STORAGE
+// line and the boot goes on to the root wait as before.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -42,25 +46,31 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
 namespace {
 constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kChunkBlocks = 32;   // 128 KiB per transport call
+struct Window { const char *name; uint64_t first, blocks; };
+constexpr Window kWindows[] = {
+  { "OS", 0, 2533376 },             // 043-68786-664, 10376708096 bytes
+  { "SystemOS", 4194304, 1503232 }, // 043-69814-710, 6157238272 bytes
+};
 }
 
 class PandoraUfsBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(PandoraUfsBlock)
-  uint64_t blocks = 0;
+  uint64_t first = 0, blocks = 0;
+  const char *product = "unixnu";
   uint8_t *bounce = nullptr;
   IOLock *lock = nullptr;
   bool online = false;
 public:
-  bool configure(uint64_t count);
+  bool configure(uint64_t base, uint64_t count, const char *name);
   bool start(IOService *provider) override;
   void free() override;
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
   IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
   char *getVendorString() override { return const_cast<char *>("Pandora"); }
-  char *getProductString() override { return const_cast<char *>("unixnu"); }
+  char *getProductString() override { return const_cast<char *>(product); }
   char *getRevisionString() override { return const_cast<char *>("1.0"); }
-  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("UFS LUN 0 partition unixnu, read-only"); }
+  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("window in UFS partition unixnu, read-only"); }
   IOReturn reportBlockSize(UInt64 *value) override { *value = kBlock; return kIOReturnSuccess; }
   IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock(UInt64 *value) override { *value = blocks - 1; return kIOReturnSuccess; }
@@ -80,9 +90,11 @@ public:
 };
 OSDefineMetaClassAndStructors(PandoraUfsBlock, IOBlockStorageDevice)
 
-bool PandoraUfsBlock::configure(uint64_t count)
+bool PandoraUfsBlock::configure(uint64_t base, uint64_t count, const char *name)
 {
+  first = base;
   blocks = count;
+  product = name;
   bounce = static_cast<uint8_t *>(IOMallocAligned(kChunkBlocks * kBlock, kBlock));
   lock = IOLockAlloc();
   return blocks && bounce && lock;
@@ -137,7 +149,7 @@ IOReturn PandoraUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   IOLockLock(lock);
   for (uint64_t i = 0; i < count && result == kIOReturnSuccess;) {
     const uint32_t n = static_cast<uint32_t>(count - i < kChunkBlocks ? count - i : kChunkBlocks);
-    if (pandora_unixnu_read(block + i, n, bounce) != 0) {
+    if (pandora_unixnu_read(first + block + i, n, bounce) != 0) {
       result = kIOReturnIOError;
       break;
     }
@@ -200,17 +212,51 @@ extern "C" void pandora_storage_start(void)
     printf("PANDORA STORAGE: no platform expert device\n");
     return;
   }
-  PandoraUfsBlock *disk = new PandoraUfsBlock;
-  const char *step = !disk ? "alloc" : !disk->init(nullptr) ? "init" : !disk->configure(blocks) ? "configure" :
-                     !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
-  if (step) {
-    printf("PANDORA STORAGE: unixnu disk %s failed\n", step);
-    if (disk && step[0] == 's') disk->detach(provider);
-    OSSafeReleaseNULL(disk);
-    provider->release();
-    return;
+  Window whole = { "unixnu", 0, blocks };
+  const Window *list = on == 2 ? &whole : kWindows;
+  const unsigned count = on == 2 ? 1 : sizeof(kWindows) / sizeof(kWindows[0]);
+  uint8_t *sb = static_cast<uint8_t *>(IOMallocAligned(kBlock, kBlock));
+  unsigned published = 0;
+  for (unsigned w = 0; sb && w < count; w++) {
+    const Window &win = list[w];
+    if (win.first + win.blocks > blocks || !win.blocks) {
+      printf("PANDORA STORAGE: window %s outside unixnu\n", win.name);
+      continue;
+    }
+    if (on != 2) {
+      if (pandora_unixnu_read(win.first, 1, sb) != 0) {
+        printf("PANDORA STORAGE: window %s: superblock read failed\n", win.name);
+        continue;
+      }
+      uint32_t magic, bsize;
+      uint64_t nblocks;
+      __builtin_memcpy(&magic, sb + 32, 4);
+      __builtin_memcpy(&bsize, sb + 36, 4);
+      __builtin_memcpy(&nblocks, sb + 40, 8);
+      if (magic != 0x4253584e || bsize != kBlock || nblocks != win.blocks) {
+        printf("PANDORA STORAGE: window %s: no APFS container (magic %08x, block size %u, blocks %llu)\n", win.name,
+               magic, bsize, nblocks);
+        continue;
+      }
+    }
+    PandoraUfsBlock *disk = new PandoraUfsBlock;
+    const char *step = !disk ? "alloc" : !disk->init(nullptr) ? "init" :
+                       !disk->configure(win.first, win.blocks, win.name) ? "configure" :
+                       !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
+    if (step) {
+      printf("PANDORA STORAGE: window %s %s failed\n", win.name, step);
+      if (disk && step[0] == 's') disk->detach(provider);
+      OSSafeReleaseNULL(disk);
+      continue;
+    }
+    char diskName[32];
+    snprintf(diskName, sizeof(diskName), "pandora-%s", win.name);
+    disk->setName(diskName);
+    published++;
+    printf("PANDORA STORAGE: %s published at unixnu block %llu, %llu blocks of 4 KiB, read-only\n", win.name, win.first,
+           win.blocks);
   }
-  disk->setName("pandora-unixnu");
+  if (sb) IOFreeAligned(sb, kBlock);
   provider->release();
-  printf("PANDORA STORAGE: unixnu published as IOBlockStorageDevice, %llu blocks of 4 KiB, read-only\n", blocks);
+  printf("PANDORA STORAGE: %u of %u windows published\n", published, count);
 }
