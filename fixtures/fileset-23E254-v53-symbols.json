@@ -934,5 +934,27 @@
    "addend": 0,
    "evidence": "The exported PAGE_SHIFT_CONST int (osfmk/mach/arm/vm_param.h, Libkern.arm64.exports), reached through 62 kext GOT slots. AMFI loads it through GOT 0xfffffe0007f9d540 and uses it only as a page shift: mask = ~(-1 << value) rounds the kmem_free size at 0xfffffe0008ef8400 and bounds the remaining stack ((sp & mask) >= 0x80) at 0xfffffe0008efea50 in the recursive CoreEntitlements DER-to-OSObject converter. reference-data had bound it to _cons_ops_index (0 at run time), so the converter gave up and Pandora iOS 26.4.1 boots b2 and b3 (2026-12-09) panicked \"AMFI: failed to create OSDictionary copy: 14\" (@OSEntitlements.cpp:806) when launchd was loaded. Same misbinding as the reviewed 24A446 entry (0xfffffe0007df0ac8, boot b15). Reviewed 2026-12-09 for iPhone18,1 23E254."
   }
+ ],
+ "code_sites": [
+  {
+   "bundle": "com.apple.driver.AppleMobileFileIntegrity",
+   "site": "0xfffffe0008efea4c",
+   "kind": "call-then-nop",
+   "original_words": [
+    "f0ff84e8",
+    "f942a108",
+    "b9400108",
+    "12800009",
+    "1ac82128",
+    "2a2803e8",
+    "910003e9",
+    "8a090108",
+    "f102011f",
+    "54000c43"
+   ],
+   "replace": 8,
+   "native_symbol": "_unixnu_ce_stack_remaining",
+   "evidence": "CoreEntitlements DER-to-OSObject walker 0xfffffe0008efea0c in AMFI (reached from the converter 0xfffffe0008effe28 that OSEntitlements.cpp:806 reports): adrp/ldr GOT 0xfffffe0007f9d540 (PAGE_SHIFT_CONST), mask = ~(-1 << shift), x8 = sp & mask, cmp x8, #0x80, b.lo to the failure path. That assumes a kernel stack of one page; with 4 KiB pages the stack spans several pages and the test fails whenever SP lies within 128 bytes above a page boundary. Pandora 26.4.1 b4 (2026-12-09): launchd entitlements converted, init_exclavekit (pid 24) panicked \"failed to create OSDictionary copy: 14\". The first 8 words become BL _unixnu_ce_stack_remaining (device patch pandora-ce-stack-probe.patch: usable bytes below SP on the thread or interrupt stack in x8; clobbers x8, x9, x16, x17; no frame) plus 7 NOPs; the original CMP #0x80 and B.LO stay. The walker saved x29/x30 in its prologue (0xfffffe0008efea28), so the BL may overwrite LR. Only site of this pattern in the kernelcache. Same fix as UniXNU elden elden-macos26-ce-stack(-prelink).patch for 25F71 AMFI. Reviewed 2026-12-09 for iPhone18,1 23E254."
+  }
  ]
 }

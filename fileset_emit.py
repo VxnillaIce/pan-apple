@@ -679,6 +679,58 @@ def reviewed_sites(inputs, native, collection_slide):
     return sites
 
 
+def apply_code_sites(emit, inputs, native, collection_slide):
+    """Reviewed instruction sites: an original instruction sequence, pinned word for word, whose first REPLACE words
+    become a BL to a named native routine followed by NOPs (call-then-nop). Used when an original kext computes a
+    kernel property inline from an assumption this kernel does not hold, and the rest of its logic stays as built."""
+    names = {}
+    for address, symbols in native.symbols().items():
+        for name in symbols:
+            names[name] = address
+    applied = []
+    for path in sorted((Path(__file__).parent / 'fixtures').glob('fileset-*-symbols.json')):
+        record = json.loads(path.read_text())
+        pinned = record['inputs']
+        if (pinned['kernelcache_sha256'], pinned['entry']) != (inputs['kernelcache_sha256'], inputs['entry']):
+            continue
+        for entry in record.get('code_sites', []):
+            if not entry.get('evidence'):
+                raise ValueError('Reviewed code site requires recorded evidence')
+            if entry.get('kind') != 'call-then-nop':
+                raise ValueError(f'Unsupported code site kind: {entry.get("kind")}')
+            words = [int(word, 16) for word in entry['original_words']]
+            replace = entry['replace']
+            if not 1 <= replace <= len(words):
+                raise ValueError('Code site replaces more words than it pins')
+            target = names.get(entry['native_symbol'])
+            if target is None:
+                raise ValueError(f'Reviewed code site names a missing native symbol: {entry["native_symbol"]}')
+            site = (int(entry['site'], 16) + collection_slide) & MASK64
+            found = None
+            for bundle, (_, entry_at) in emit.cache.entries.items():
+                for segment in Image(emit.cache.data, entry_at).segments:
+                    if (segment['name'] == '__TEXT_EXEC' and segment['va'] <= site
+                            and site + 4 * len(words) <= segment['va'] + segment['filesize']):
+                        found = (bundle, segment['fileoff'] + site - segment['va'])
+            if found is None or found[0] != entry['bundle']:
+                raise ValueError(f'Code site {entry["site"]} is not in {entry["bundle"]} code')
+            if emit.closure is not None and entry['bundle'] not in emit.closure:
+                continue
+            at = found[1]
+            if list(struct.unpack_from(f'<{len(words)}I', emit.data, at)) != words:
+                raise ValueError(f'Code site {entry["site"]} instructions changed')
+            destination = emit.layout.translate(target)
+            displacement = destination - site
+            if displacement % 4 or not -(1 << 27) <= displacement < 1 << 27:
+                raise ValueError(f'Code site {entry["site"]} target is outside BL range')
+            struct.pack_into(f'<{replace}I', emit.data, at,
+                             0x94000000 | ((displacement >> 2) & 0x3ffffff), *([0xd503201f] * (replace - 1)))
+            applied.append({'bundle': entry['bundle'], 'site': hex(site), 'original_site': entry['site'],
+                            'native_symbol': entry['native_symbol'], 'target': hex(destination),
+                            'replaced_words': replace})
+    return applied
+
+
 def validate_map(raw, native_data, payload):
     expected = {'kernelcache_sha256': hashlib.sha256(raw).hexdigest(),
                 'native_sha256': hashlib.sha256(native_data).hexdigest(),
@@ -721,6 +773,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
     emit.rewrite_native_chains()
     emit.rebuild_linkedit()
     emit.rewrite_branches()
+    code_sites = apply_code_sites(emit, inputs, native, collection_slide)
     emit.seal_components()
     emit.patch_entry_header()
     emit.patch_headers()
@@ -740,6 +793,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
         'stub_symbol': stub_symbol,
         'personalities_dropped': dropped_personalities,
         'early_security_init': {k: hex(v) for k, v in (early_security_init or {}).items()},
+        'code_sites': code_sites,
         'missing_address_space': 'output collection',
         'mapping_complete': not bool(emit.missing), 'runtime_qualified': False, 'loadable': False,
         'candidate_bytes': len(image), 'candidate_sha256': hashlib.sha256(image).hexdigest(),
