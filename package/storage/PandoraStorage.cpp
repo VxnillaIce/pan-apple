@@ -201,7 +201,7 @@ extern "C" void pandora_storage_start(void)
     return;
   }
   PandoraUfsBlock *disk = new PandoraUfsBlock;
-  const char *step = !disk ? "alloc" : !disk->init() ? "init" : !disk->configure(blocks) ? "configure" :
+  const char *step = !disk ? "alloc" : !disk->init(nullptr) ? "init" : !disk->configure(blocks) ? "configure" :
                      !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
   if (step) {
     printf("PANDORA STORAGE: unixnu disk %s failed\n", step);
