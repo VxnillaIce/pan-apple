@@ -45,6 +45,7 @@ extern "C" int pandora_unixnu_read(uint64_t lba, uint32_t count, void *out);
 extern "C" void pandora_storage_start(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
 extern "C" int native_verified_block_root_authorized(dev_t device);
+extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
 
 static const OSMetaClass *storageParent;
 
@@ -86,7 +87,7 @@ class PandoraUfsBlock : public IOBlockStorageDevice {
   bool online = false;
 public:
   bool configure(uint64_t base, uint64_t count, const char *name, const uint8_t *table);
-  bool isVerifiedRoot() const { return hashes && first == kWindows[0].first && blocks == kWindows[0].blocks; }
+  bool isVerified() const { return hashes != nullptr; }
   bool start(IOService *provider) override;
   void free() override;
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -269,8 +270,44 @@ static const uint8_t *window_hashes(const uint8_t *table, unsigned size, const W
   return nullptr;
 }
 
-// bsd_init (offline-owner-root-binding-audit.patch, XNU_OWNER_ROOT_TRUST): 1 when `device` is a media object on the
-// verified OS window. bsd_init itself also requires the root mount to be read-only.
+// The verified window under an IOMedia (walking providers), or null.
+static PandoraUfsBlock *verified_window_of(IOService *media)
+{
+  for (int depth = 0; media && depth < 16; depth++, media = media->getProvider()) {
+    PandoraUfsBlock *disk = OSDynamicCast(PandoraUfsBlock, media);
+    if (disk) return disk->isVerified() ? disk : nullptr;
+  }
+  return nullptr;
+}
+
+// offline-owner-systemos-mount.patch (XNU_OWNER_CACHE_MOUNT): the APFS volume `uuid` on a verified window, as its
+// dev_t and /dev path, for the kernel's read-only SystemOS mount before launchd.
+extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size)
+{
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSIterator *iterator = matching ? IOService::getMatchingServices(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  int found = 0;
+  IOService *media = nullptr;
+  while (!found && iterator && (media = OSDynamicCast(IOService, iterator->getNextObject()))) {
+    OSString *id = OSDynamicCast(OSString, media->getProperty("UUID"));
+    OSString *bsd = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+    OSNumber *bmaj = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+    OSNumber *bmin = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+    if (!id || !bsd || !bmaj || !bmin || !id->isEqualTo(uuid) || !verified_window_of(media)) continue;
+    *device = makedev(bmaj->unsigned32BitValue(), bmin->unsigned32BitValue());
+    snprintf(path, size, "/dev/%s", bsd->getCStringNoCopy());
+    found = 1;
+  }
+  OSSafeReleaseNULL(iterator);
+  printf("PANDORA STORAGE: volume %s %s%s\n", uuid, found ? "on a verified window at " : "not found on a verified window",
+         found ? path : "");
+  return found;
+}
+
+// bsd_init (offline-owner-root-binding-audit.patch, XNU_OWNER_ROOT_TRUST) and the SystemOS mount: 1 when `device` is a
+// media object on a verified window (every read SHA-256 checked). bsd_init and the SystemOS mount also require the
+// mount to be read-only; bsd_init picks the root by its volume UUID (EC9BF0DA, the OS window).
 extern "C" int native_verified_block_root_authorized(dev_t device)
 {
   OSDictionary *matching = IOService::serviceMatching("IOMedia");
@@ -285,19 +322,12 @@ extern "C" int native_verified_block_root_authorized(dev_t device)
         bmin->unsigned32BitValue() != (uint32_t)minor(device)) {
       continue;
     }
-    IOService *node = media;
-    for (int depth = 0; node && depth < 16; depth++, node = node->getProvider()) {
-      PandoraUfsBlock *disk = OSDynamicCast(PandoraUfsBlock, node);
-      if (disk) {
-        verdict = disk->isVerifiedRoot() ? 1 : 0;
-        break;
-      }
-    }
+    verdict = verified_window_of(media) ? 1 : 0;
     break;
   }
   OSSafeReleaseNULL(iterator);
-  printf("PANDORA STORAGE: root device %d,%d %s\n", major(device), minor(device),
-         verdict ? "is on the verified OS window: owner binding accepts it (if mounted read-only)" :
+  printf("PANDORA STORAGE: device %d,%d %s\n", major(device), minor(device),
+         verdict ? "is on a verified window: owner binding accepts it (if mounted read-only)" :
                    "is not on a verified window: owner binding refuses it");
   return verdict;
 }

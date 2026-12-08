@@ -14,3 +14,11 @@ CONFIG_XNU_NATIVE_UFS=y
 CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
+# SystemOS cryptex (UniXNU offline-owner-systemos-mount.patch): before launchd the kernel mounts the SystemOS volume of
+# the verified SystemOS window read-only at /private/preboot and points DYLD_SHARED_CACHE_DIR there; CACHE_STARTUP sets
+# dyld's no-ignition flag, as sheng's development policy (libignition's signed cryptex graft needs Apple's per-device
+# ticket). Volume UUIDs of the 24A446 OS profile.
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="D0A24C2B-F4BD-4C15-B60B-DA7A3E5BE5E6"
+CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="EC9BF0DA-59A1-45AD-8488-E9A736C65655"
