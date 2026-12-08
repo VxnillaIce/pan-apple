@@ -6,3 +6,4 @@ pandora-log.patch
 pandora-fbcon.patch
 pandora-pmgr-nub.patch
 pandora-storage-hook.patch
+pandora-shared-region-size.patch

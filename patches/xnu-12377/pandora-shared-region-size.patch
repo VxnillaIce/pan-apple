@@ -1,0 +1,20 @@
+diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -88,7 +88,16 @@
+ /* ARM64_TODO: move to higher memory */
+ #endif
+ #define SHARED_REGION_BASE_ARM64                0x180000000ULL
++#if defined(XNU_KERNEL_PRIVATE) && !defined(APPLE_ARM64_ARCH_FAMILY)
++/*
++ * Pandora (4 KiB, non-Apple arm64): the iPhone18,1 24A446 dyld cache names a shared region of 0x185804000 bytes and
++ * maps past 0x300000000; 6 GiB refused its mappings (KERN_INVALID_ADDRESS), so launchd could not load libSystem.
++ * 8 GiB (to 0x380000000) holds the cache and its 512 MiB maxSlide; ARM64_MIN_MAX_ADDRESS stays below MACH_VM_MAX_ADDRESS.
++ */
++#define SHARED_REGION_SIZE_ARM64                0x200000000ULL
++#else
+ #define SHARED_REGION_SIZE_ARM64                0x180000000ULL
++#endif
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN_ARM64         ?
