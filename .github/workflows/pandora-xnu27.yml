@@ -1,4 +1,4 @@
-name: Pandora iOS 27 XNU (native, no prelink)
+name: Pandora iOS 26.4.1 XNU (native, no prelink)
 
 # Compiles the patched open-source XNU for the pandora board with Apple clang (the Linux clang lacks the 4-argument
 # __ptrauth that arm64e headers use). Only the native kernel and the fileset reference are uploaded: no Apple kext
@@ -31,8 +31,9 @@ jobs:
     timeout-minutes: 300
     env:
       UNIXNU_DEVICE: ${{ github.workspace }}/device
-      DEFCONFIG: pandora_ios27_defconfig
-      WORK: out/pandora/ios-27.0.1-24A446/pandora_ios27
+      # iOS 26.4.1 since 2026-12-08 (iOS 27.0.1: pandora_ios27_defconfig, out/pandora/ios-27.0.1-24A446/pandora_ios27).
+      DEFCONFIG: pandora_ios26_defconfig
+      WORK: out/pandora/ios-26.4.1-23E254/pandora_ios26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,8 +66,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.WORK }}
-          key: xnu27-work-${{ env.XCODE_ID }}-${{ github.run_id }}
-          restore-keys: xnu27-work-${{ env.XCODE_ID }}-
+          key: xnu26-work-${{ env.XCODE_ID }}-${{ github.run_id }}
+          restore-keys: xnu26-work-${{ env.XCODE_ID }}-
       - name: Configure and fetch
         run: |
           ./unixnu defconfig "$DEFCONFIG" -D device
@@ -80,7 +81,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.WORK }}
-          key: xnu27-work-${{ env.XCODE_ID }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: xnu26-work-${{ env.XCODE_ID }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Collect the open-source outputs
         if: always()
         run: |
@@ -99,6 +100,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: pandora-xnu27-native
+          name: pandora-xnu26-native
           path: upload
           retention-days: 7
