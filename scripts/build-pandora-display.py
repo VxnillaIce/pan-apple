@@ -359,12 +359,22 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
 extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);return memory?memory->getLength():0;
 }
+// The original request layout for the probe's rejected-swap record (rect0, rect1, masks, options, dims, surfaces); the driver
+// defines it only for macOS.
+extern "C" const unsigned native_legacy_request_layout[6]={REQUEST_LAYOUT};
 extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-''')
+'''.replace('REQUEST_LAYOUT', ','.join(str(R[k]) for k in ('rect0', 'rect1', 'masks', 'options', 'dims', 'surfaces'))))
 compile_cpp(support, OUT / 'PandoraDisplaySupport.o')
+# Optional hooks of the drivers this board does not have yet (sheng links them from Adreno740, its GPU trace kit and ShengUfs's
+# DPU scanout). The driver tests their addresses (weak imports) and keeps its CPU-only path when they are absent; a static kernel
+# link cannot leave a weak import undefined, so they are absolute 0. XnuPrelink only rewrites absolute *.original adapters.
+ABSENT = ('_native_adreno_surface_fence', '_native_gpu_trace_enabled', '_native_gpu_trace_record',
+          '_native_ufs_dpu_map', '_native_ufs_dpu_state')
+(OUT / 'absent-hooks.S').write_text(''.join(f'.globl {n}\n.set {n}, 0\n' for n in ABSENT))
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'absent-hooks.S', '-o', OUT / 'absent-hooks.o'])
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
 gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
@@ -373,7 +383,7 @@ run([objcopy, '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__G
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-     OUT / 'PandoraDisplayProbe.o', OUT / 'PandoraDisplaySupport.o', gop_late])
+     OUT / 'PandoraDisplayProbe.o', OUT / 'PandoraDisplaySupport.o', OUT / 'absent-hooks.o', gop_late])
 nm = run(['xcrun', 'nm', '-g', archive], text=True)
 for symbol in ('_native_legacy_display_probe', '_native_legacy_display_late_probe', '__GLOBAL__sub_I_NativeLegacyDisplay.cpp',
                '__GLOBAL__sub_I_NativeGOPPresenter.cpp', '_native_legacy_display_allocate'):
