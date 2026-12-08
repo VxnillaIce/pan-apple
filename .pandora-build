@@ -13,3 +13,4 @@
 2026-12-08T15:10:50Z device d98d20c (iOS 26.4.1, weak storage hook for the reference)
 2026-12-08T16:45:16Z device d98d20c + profile trust cache query type 3 (9d25506a)
 2026-12-08T17:54:16Z device e92de4a (CoreEntitlements stack probe)
+2026-12-08T18:03:42Z fixed reference workspace path; device e92de4a
