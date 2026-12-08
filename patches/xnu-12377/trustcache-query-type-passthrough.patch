@@ -1,0 +1,18 @@
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -736,8 +736,12 @@
+ {
+ 	kern_return_t ret = KERN_NOT_FOUND;
+ 
+-	/* Validate the query type preemptively */
+-	if (query_type >= kTCQueryTypeTotal) {
++	/*
++	 * Validate the query type preemptively. libTrustCache in AMFI owns the query types: the iOS 26.4
++	 * AMFI passes type 3, one past this SDK's kTCQueryTypeTotal (All 0, Static 1, Loadable 2), and
++	 * its own query validates the type. Pass that one through.
++	 */
++	if (query_type > kTCQueryTypeTotal) {
+ 		printf("unable to query trust cache: invalid query type: %u\n", query_type);
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
