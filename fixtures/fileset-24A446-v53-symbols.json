@@ -1267,6 +1267,12 @@
    "native_symbol": "_gPESerialBaud",
    "addend": 0,
    "evidence": "32-bit global holding -1 in the original image. IOSerialFamily reads it when it sets a new tty up, takes 9600 when it is -1 and stores the result in t_ispeed and t_ospeed. Source pexpert/gen/pe_gen.c int32_t gPESerialBaud = -1, exported in config/Unsupported.exports; the kernel itself has no reader in the original image. Ported from fixture fileset-24A446-symbols.json (iPad17,1-4 kernelcache 38e6d9fa...) to iPhone18,1 24A446 by port_by_kext_refs.py: 1 kext references agree; iPad original 0xfffffe000b89fe14."
+  },
+  {
+   "original": "0xfffffe0007df0ac8",
+   "native_symbol": "_PAGE_SHIFT_CONST",
+   "addend": 0,
+   "evidence": "Zero-initialized int in __DATA_CONST,__const (SECURITY_READ_ONLY_LATE, set by arm_init), which kexts read as PAGE_SHIFT (osfmk/mach/arm/vm_param.h: PAGE_SHIFT is PAGE_SHIFT_CONST outside KERNEL_PRIVATE 16K builds; exported in Libkern.arm64.exports). com.apple.filesystems.apfs loads it through its GOT and shifts the ubc_create_upl_kernel size by it to walk the page list with upl_page_present. reference-data had bound it to _cons_ops_index (value 0 at run time), so a 32 KiB UPL gave index 0x7fff and upl_page_present faulted (Pandora boot b15, 2026-12-08, ESR 0x96000007, lr in apfs +0x70264). Reviewed 2026-12-08 for iPhone18,1 24A446."
   }
  ],
  "sites": [
