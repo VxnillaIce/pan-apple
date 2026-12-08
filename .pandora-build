@@ -17,3 +17,4 @@
 2026-12-08T19:00:27Z device a8434a1 (display: NativeLegacyDisplay, driver order 3)
 2026-12-08T19:08:42Z device 3dd41cf (GopFramebuffer component selected)
 2026-12-08T19:31:18Z device 5c2525f (display: absent hooks as absolute 0)
+2026-12-08T20:42:36Z device c041c49 (display: all absent hooks)
