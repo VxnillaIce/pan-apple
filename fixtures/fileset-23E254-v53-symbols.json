@@ -927,6 +927,12 @@
    "native_symbol": "_vnop_removenamedstream_desc",
    "addend": 0,
    "evidence": "vnodeop_desc with vdesc_name at +8 pointing to the unique string vnop_removenamedstream (0xfffffe000706b7e7), 0x40 after _vnop_makenamedstream_desc. Referenced by com.apple.filesystems.apfs. Reviewed 2026-12-08 for iPhone18,1 23E254 (iOS 26.4.1)."
+  },
+  {
+   "original": "0xfffffe0007c8f910",
+   "native_symbol": "_PAGE_SHIFT_CONST",
+   "addend": 0,
+   "evidence": "The exported PAGE_SHIFT_CONST int (osfmk/mach/arm/vm_param.h, Libkern.arm64.exports), reached through 62 kext GOT slots. AMFI loads it through GOT 0xfffffe0007f9d540 and uses it only as a page shift: mask = ~(-1 << value) rounds the kmem_free size at 0xfffffe0008ef8400 and bounds the remaining stack ((sp & mask) >= 0x80) at 0xfffffe0008efea50 in the recursive CoreEntitlements DER-to-OSObject converter. reference-data had bound it to _cons_ops_index (0 at run time), so the converter gave up and Pandora iOS 26.4.1 boots b2 and b3 (2026-12-09) panicked \"AMFI: failed to create OSDictionary copy: 14\" (@OSEntitlements.cpp:806) when launchd was loaded. Same misbinding as the reviewed 24A446 entry (0xfffffe0007df0ac8, boot b15). Reviewed 2026-12-09 for iPhone18,1 23E254."
   }
  ]
 }
