@@ -403,7 +403,7 @@ extern "C" int native_ufs_store_sync(void) { return 0; }
 extern "C" unsigned native_ufs_store_gpt_check(void) { return 0xff; }
 // RamBlock returns the loader's copy of a packed seed to the VM with boot-payload-release=1 through this (weak) hook,
 // which this kernel lacks. Pandora keeps that copy (1.1 MiB): false = not released.
-bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
+extern "C" bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
 
 // zzz-boot-progress.patch calls this after the scratch Data mount (sheng's BootWatchdogPolicy.c edits launchd jobs there:
 // disable-watchdogd, lite, disable-jobs). Pandora applies no launchd job policy: every job runs as the OS defines it.
