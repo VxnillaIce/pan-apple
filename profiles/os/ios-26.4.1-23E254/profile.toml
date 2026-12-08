@@ -30,7 +30,8 @@
 ["kernel"."prelink"]
 "tool" = "kits/XnuPrelink/emit_prelink.py"
 "kernel" = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
-"kernelcache_sha256" = "eddea55999e1fa868091f200816a0fdb20b95866939a9a33573df73c6c417bda"
+# SHA-256 of the decompressed arm64 Mach-O (scripts/unixnu/ipsw.py), not of the im4p (eddea559...).
+"kernelcache_sha256" = "b30d42e280e313dfae41311c1545456fff5b02adf9bd4c8f79794455cc582c96"
 "slide" = "-0x1000000"
 # The AMFI wrapper that calls _initializeAppleMobileFileIntegrity and returns 0; the kernel patch calls it early.
 "early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0008ef2ad4"
