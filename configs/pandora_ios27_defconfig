@@ -8,3 +8,9 @@ CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 # Pandora storage: links build/sheng-ufs/libShengUfs.a, which scripts/build-pandora-storage.py builds.
 CONFIG_XNU_NATIVE_UFS=y
+# Owner-verified root (UniXNU offline-owner-root-binding-audit.patch): bsd_init accepts a root that fails APFS's seal
+# check (no iBoot manifest) only if it is mounted read-only on PandoraStorage's SHA-256-checked OS window
+# (native_verified_block_root_authorized). SOURCE_STORAGE only satisfies the build script's checks for this.
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y

@@ -13,8 +13,16 @@
 // at unixnu block 0, 2533376 blocks; SystemOS container 043-69814-710 at block 4194304, 1503232 blocks. A window is published
 // only when its first block is an APFS container superblock (NXSB, 4 KiB blocks, block count equal to the window), so an
 // empty or different unixnu publishes nothing. All windows are read-only. Boot-arg pandora_storage=0 turns this off and
-// pandora_storage=2 publishes the whole partition instead (step 3). Nothing here panics: a failure prints a PANDORA STORAGE
-// line and the boot goes on to the root wait as before.
+// pandora_storage=2 publishes the whole partition instead (step 3, unverified). Nothing here panics: a failure prints a
+// PANDORA STORAGE line and the boot goes on to the root wait as before.
+//
+// Owner-verified root (UniXNU offline-owner-root-binding-audit.patch, XNU_OWNER_ROOT_AUDIT/TRUST): without iBoot there is
+// no signed manifest, so APFS's seal check (FSIOC_KERNEL_ROOTAUTH) fails on Apple's unchanged OS image. bsd_init then
+// accepts the root only if native_verified_block_root_authorized() says so: the root is mounted read-only and its media
+// sits on the OS window here, which checks every read against a SHA-256 of each 64 KiB piece of the image. The table
+// comes in the ADT (/chosen pandora-root-hashes, out/ios27/root-hashes/mk_root_hashes.py); the SHA-256 of the whole table
+// is compiled in below, so a different table is refused and no window is published. A piece whose hash differs is
+// never returned (I/O error). This is owner verification of an image, not Apple's sealed-volume security.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -25,6 +33,9 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
+#include <libkern/crypto/sha2.h>
+#include <IOKit/IOBSD.h>
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pandora_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
@@ -33,6 +44,7 @@ extern "C" uint64_t pandora_unixnu_blocks(void);
 extern "C" int pandora_unixnu_read(uint64_t lba, uint32_t count, void *out);
 extern "C" void pandora_storage_start(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
+extern "C" int native_verified_block_root_authorized(dev_t device);
 
 static const OSMetaClass *storageParent;
 
@@ -46,6 +58,13 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
 namespace {
 constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kChunkBlocks = 32;   // 128 KiB per transport call
+constexpr uint32_t kPieceBlocks = 16;   // 64 KiB per hashed piece
+constexpr uint32_t kCacheSlots = 32;    // verified pieces kept (2 MiB)
+// SHA-256 of /chosen pandora-root-hashes (8073392 bytes; mk_root_hashes.py over the two images written 2026-12-08).
+constexpr uint8_t kTableDigest[32] = {
+  0x62, 0x58, 0xc9, 0xe5, 0x57, 0x18, 0x45, 0xa6, 0x71, 0xab, 0x95, 0x1d, 0xe2, 0x04, 0x05, 0x66,
+  0x97, 0x7f, 0xba, 0xea, 0x82, 0x23, 0x2d, 0xab, 0x56, 0x9d, 0x5d, 0xd7, 0xd1, 0xa6, 0x3a, 0xf7,
+};
 struct Window { const char *name; uint64_t first, blocks; };
 constexpr Window kWindows[] = {
   { "OS", 0, 2533376 },             // 043-68786-664, 10376708096 bytes
@@ -57,11 +76,17 @@ class PandoraUfsBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(PandoraUfsBlock)
   uint64_t first = 0, blocks = 0;
   const char *product = "unixnu";
+  const uint8_t *hashes = nullptr;   // one SHA-256 per 64 KiB piece, or null (unverified, pandora_storage=2)
+  uint8_t *cache = nullptr;
+  uint64_t cacheTag[kCacheSlots];
+  bool reportedMismatch = false;
+  IOReturn readPiece(uint64_t piece, const uint8_t **data);
   uint8_t *bounce = nullptr;
   IOLock *lock = nullptr;
   bool online = false;
 public:
-  bool configure(uint64_t base, uint64_t count, const char *name);
+  bool configure(uint64_t base, uint64_t count, const char *name, const uint8_t *table);
+  bool isVerifiedRoot() const { return hashes && first == kWindows[0].first && blocks == kWindows[0].blocks; }
   bool start(IOService *provider) override;
   void free() override;
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -90,11 +115,18 @@ public:
 };
 OSDefineMetaClassAndStructors(PandoraUfsBlock, IOBlockStorageDevice)
 
-bool PandoraUfsBlock::configure(uint64_t base, uint64_t count, const char *name)
+bool PandoraUfsBlock::configure(uint64_t base, uint64_t count, const char *name, const uint8_t *table)
 {
   first = base;
   blocks = count;
   product = name;
+  hashes = table;
+  if (hashes) {
+    if (count % kPieceBlocks) return false;
+    cache = static_cast<uint8_t *>(IOMallocAligned(kCacheSlots * kPieceBlocks * kBlock, kBlock));
+    if (!cache) return false;
+    for (uint32_t i = 0; i < kCacheSlots; i++) cacheTag[i] = ~0ULL;
+  }
   bounce = static_cast<uint8_t *>(IOMallocAligned(kChunkBlocks * kBlock, kBlock));
   lock = IOLockAlloc();
   return blocks && bounce && lock;
@@ -103,6 +135,7 @@ bool PandoraUfsBlock::configure(uint64_t base, uint64_t count, const char *name)
 void PandoraUfsBlock::free()
 {
   if (bounce) IOFreeAligned(bounce, kChunkBlocks * kBlock);
+  if (cache) IOFreeAligned(cache, kCacheSlots * kPieceBlocks * kBlock);
   if (lock) IOLockFree(lock);
   IOBlockStorageDevice::free();
 }
@@ -147,7 +180,21 @@ IOReturn PandoraUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   IOReturn result = kIOReturnSuccess;
   uint64_t done = 0;
   IOLockLock(lock);
-  for (uint64_t i = 0; i < count && result == kIOReturnSuccess;) {
+  for (uint64_t i = 0; hashes && i < count && result == kIOReturnSuccess;) {
+    const uint64_t at = block + i, piece = at / kPieceBlocks, skip = at % kPieceBlocks;
+    const uint64_t n = count - i < kPieceBlocks - skip ? count - i : kPieceBlocks - skip;
+    const uint8_t *data = nullptr;
+    result = readPiece(piece, &data);
+    if (result != kIOReturnSuccess) break;
+    const uint64_t bytes = n * kBlock;
+    if (buffer->writeBytes(i * kBlock, data + skip * kBlock, bytes) != bytes) {
+      result = kIOReturnUnderrun;
+      break;
+    }
+    done += bytes;
+    i += n;
+  }
+  for (uint64_t i = 0; !hashes && i < count && result == kIOReturnSuccess;) {
     const uint32_t n = static_cast<uint32_t>(count - i < kChunkBlocks ? count - i : kChunkBlocks);
     if (pandora_unixnu_read(first + block + i, n, bounce) != 0) {
       result = kIOReturnIOError;
@@ -164,6 +211,95 @@ IOReturn PandoraUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   IOLockUnlock(lock);
   completion->action(completion->target, completion->parameter, result, done);
   return kIOReturnSuccess;
+}
+
+// One 64 KiB piece of the window, read and checked against its SHA-256 unless already cached. Called under lock.
+IOReturn PandoraUfsBlock::readPiece(uint64_t piece, const uint8_t **data)
+{
+  const uint32_t slot = static_cast<uint32_t>(piece % kCacheSlots);
+  uint8_t *where = cache + static_cast<uint64_t>(slot) * kPieceBlocks * kBlock;
+  if (cacheTag[slot] != piece) {
+    cacheTag[slot] = ~0ULL;
+    for (uint32_t done = 0; done < kPieceBlocks; done += kChunkBlocks < kPieceBlocks ? kChunkBlocks : kPieceBlocks) {
+      const uint32_t n = kChunkBlocks < kPieceBlocks ? kChunkBlocks : kPieceBlocks;
+      if (pandora_unixnu_read(first + piece * kPieceBlocks + done, n, where + static_cast<uint64_t>(done) * kBlock) != 0) {
+        return kIOReturnIOError;
+      }
+    }
+    uint8_t digest[32];
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, where, kPieceBlocks * kBlock);
+    SHA256_Final(digest, &ctx);
+    if (__builtin_memcmp(digest, hashes + piece * 32, 32) != 0) {
+      if (!reportedMismatch) {
+        reportedMismatch = true;
+        printf("PANDORA STORAGE: %s piece %llu (block %llu) does not match its hash: refused\n", product, piece,
+               piece * kPieceBlocks);
+      }
+      return kIOReturnIOError;
+    }
+    cacheTag[slot] = piece;
+  }
+  *data = where;
+  return kIOReturnSuccess;
+}
+
+// The hash table for window `win` from /chosen pandora-root-hashes, after the whole table matched kTableDigest.
+static const uint8_t *window_hashes(const uint8_t *table, unsigned size, const Window &win)
+{
+  uint32_t chunk, count;
+  __builtin_memcpy(&chunk, table + 8, 4);
+  __builtin_memcpy(&count, table + 12, 4);
+  if (chunk != kPieceBlocks || count > 8 || size < 16 + 80ULL * count) return nullptr;
+  for (uint32_t i = 0; i < count; i++) {
+    const uint8_t *e = table + 16 + 80 * i;
+    uint64_t first, blocks, offset, hashes;
+    __builtin_memcpy(&first, e + 16, 8);
+    __builtin_memcpy(&blocks, e + 24, 8);
+    __builtin_memcpy(&offset, e + 64, 8);
+    __builtin_memcpy(&hashes, e + 72, 8);
+    if (__builtin_strncmp(reinterpret_cast<const char *>(e), win.name, 16) != 0) continue;
+    if (first != win.first || blocks != win.blocks || hashes != blocks / kPieceBlocks || offset > size ||
+        hashes * 32 > size - offset) {
+      return nullptr;
+    }
+    return table + offset;
+  }
+  return nullptr;
+}
+
+// bsd_init (offline-owner-root-binding-audit.patch, XNU_OWNER_ROOT_TRUST): 1 when `device` is a media object on the
+// verified OS window. bsd_init itself also requires the root mount to be read-only.
+extern "C" int native_verified_block_root_authorized(dev_t device)
+{
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSIterator *iterator = matching ? IOService::getMatchingServices(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  int verdict = 0;
+  IOService *media = nullptr;
+  while (iterator && (media = OSDynamicCast(IOService, iterator->getNextObject()))) {
+    OSNumber *bmaj = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+    OSNumber *bmin = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+    if (!bmaj || !bmin || bmaj->unsigned32BitValue() != (uint32_t)major(device) ||
+        bmin->unsigned32BitValue() != (uint32_t)minor(device)) {
+      continue;
+    }
+    IOService *node = media;
+    for (int depth = 0; node && depth < 16; depth++, node = node->getProvider()) {
+      PandoraUfsBlock *disk = OSDynamicCast(PandoraUfsBlock, node);
+      if (disk) {
+        verdict = disk->isVerifiedRoot() ? 1 : 0;
+        break;
+      }
+    }
+    break;
+  }
+  OSSafeReleaseNULL(iterator);
+  printf("PANDORA STORAGE: root device %d,%d %s\n", major(device), minor(device),
+         verdict ? "is on the verified OS window: owner binding accepts it (if mounted read-only)" :
+                   "is not on a verified window: owner binding refuses it");
+  return verdict;
 }
 
 extern "C" void pandora_storage_start(void)
@@ -212,6 +348,32 @@ extern "C" void pandora_storage_start(void)
     printf("PANDORA STORAGE: no platform expert device\n");
     return;
   }
+  const uint8_t *table = nullptr;
+  unsigned tableSize = 0;
+  if (on != 2) {
+    DTEntry chosen;
+    const void *prop = nullptr;
+    if (SecureDTLookupEntry(nullptr, "/chosen", &chosen) != kSuccess ||
+        SecureDTGetProperty(chosen, "pandora-root-hashes", &prop, &tableSize) != kSuccess || tableSize < 16 ||
+        __builtin_memcmp(prop, "PNDRHSH1", 8) != 0) {
+      printf("PANDORA STORAGE: no /chosen pandora-root-hashes: no window published\n");
+      provider->release();
+      return;
+    }
+    uint8_t digest[32];
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, prop, tableSize);
+    SHA256_Final(digest, &ctx);
+    if (__builtin_memcmp(digest, kTableDigest, 32) != 0) {
+      printf("PANDORA STORAGE: pandora-root-hashes (%u bytes) is not the table this kernel was built for: no window published\n",
+             tableSize);
+      provider->release();
+      return;
+    }
+    table = static_cast<const uint8_t *>(prop);
+    printf("PANDORA STORAGE: root hash table verified (%u bytes)\n", tableSize);
+  }
   Window whole = { "unixnu", 0, blocks };
   const Window *list = on == 2 ? &whole : kWindows;
   const unsigned count = on == 2 ? 1 : sizeof(kWindows) / sizeof(kWindows[0]);
@@ -239,9 +401,14 @@ extern "C" void pandora_storage_start(void)
         continue;
       }
     }
+    const uint8_t *hashes = table ? window_hashes(table, tableSize, win) : nullptr;
+    if (on != 2 && !hashes) {
+      printf("PANDORA STORAGE: window %s: no hashes in the table\n", win.name);
+      continue;
+    }
     PandoraUfsBlock *disk = new PandoraUfsBlock;
     const char *step = !disk ? "alloc" : !disk->init(nullptr) ? "init" :
-                       !disk->configure(win.first, win.blocks, win.name) ? "configure" :
+                       !disk->configure(win.first, win.blocks, win.name, hashes) ? "configure" :
                        !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
     if (step) {
       printf("PANDORA STORAGE: window %s %s failed\n", win.name, step);
@@ -253,8 +420,8 @@ extern "C" void pandora_storage_start(void)
     snprintf(diskName, sizeof(diskName), "pandora-%s", win.name);
     disk->setName(diskName);
     published++;
-    printf("PANDORA STORAGE: %s published at unixnu block %llu, %llu blocks of 4 KiB, read-only\n", win.name, win.first,
-           win.blocks);
+    printf("PANDORA STORAGE: %s published at unixnu block %llu, %llu blocks of 4 KiB, read-only%s\n", win.name, win.first,
+           win.blocks, hashes ? ", every read SHA-256 checked" : "");
   }
   if (sb) IOFreeAligned(sb, kBlock);
   provider->release();
