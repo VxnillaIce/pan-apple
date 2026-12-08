@@ -386,6 +386,20 @@ extern "C" int native_verified_block_root_authorized(dev_t device)
   return verdict;
 }
 
+// RamBlock's persistent-store hooks. Pandora has no Data store: native_ufs_store_mode is not defined, so RamBlock's
+// attachStore() never opens one and Data stays in RAM. The kernel is linked statically, so the two hooks RamBlock calls
+// without an address check still need a definition: both refuse (return 0, a failed write) and nothing is written.
+extern "C" int native_ufs_store_write(uint64_t, uint32_t, const void *) { return 0; }
+extern "C" int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) { return 0; }
+
+// zzz-boot-progress.patch calls this after the scratch Data mount (sheng's BootWatchdogPolicy.c edits launchd jobs there:
+// disable-watchdogd, lite, disable-jobs). Pandora applies no launchd job policy: every job runs as the OS defines it.
+extern "C" int sheng_boot_watchdog_policy(void *, uint64_t)
+{
+  printf("PANDORA STORAGE: no launchd job policy (all jobs as shipped)\n");
+  return 0;
+}
+
 // The Data seed the image builder placed in /chosen/memory-map (PackedRAMDisk): UniXNU's NativeRamBlock serves it from RAM
 // for the scratch Data mount (offline-owner-systemos-mount.patch, XNU_OWNER_DATA_MOUNT). Volatile: no store hooks
 // (native_ufs_store_*) are defined, so nothing is written to the phone's storage. No seed, no disk.

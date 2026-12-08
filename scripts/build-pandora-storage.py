@@ -89,7 +89,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     shutil.copyfile(archive, slot)
     nm = subprocess.run(['xcrun', 'nm', '-g', archive], text=True, stdout=subprocess.PIPE).stdout
     for symbol in ('_pandora_storage_start', '__GLOBAL__sub_I_PandoraStorage.cpp', '__GLOBAL__sub_I_IOBlockStorageDevice.cpp',
-                   '__GLOBAL__sub_I_NativeRamBlock.cpp', '_native_ram_block_volume_seed'):
+                   '__GLOBAL__sub_I_NativeRamBlock.cpp', '_native_ram_block_volume_seed',
+                   '_native_ufs_store_write', '_sheng_boot_watchdog_policy'):
         if symbol not in nm:
             raise SystemExit(f'{symbol} missing from {archive}')
     (out / 'report.json').write_text(json.dumps(dict(archive=str(archive), sources=inputs, headers=header_report,
