@@ -701,8 +701,8 @@
    "original": "0xfffffe000a6c2ef4",
    "original_size": 312,
    "original_sha256": "2e4573e488338d676a7951223c7f131933f6d38785d759eb42c94f9f18f60bbe",
-   "native_symbol": "_lck_rw_gate_try_close",
-   "evidence": "Gate in x1: checks gt_type bits 0x60000 at +0x10 and the gate magic, takes the interlock, returns 0 (KERN_SUCCESS) or 5 (KERN_FAILURE) like gate_try_close inlined. Sits between bound _lck_rw_gate_alloc_init and _gate_close; native candidates in that interval are the rw/gate destroy, free, try_close and close functions, and of those only try_close returns 0/5. Callers: apfs (3 sites). Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+   "native_symbol": "_lck_rw_gate_destroy",
+   "evidence": "lck_rw_gate_destroy(lock, gate) with gate_destroy inlined: verifies the gate in x1 (type 0x60000 at +0x10, magic), takes the gate interlock, panics through the owned/waiter destroy panics and never writes w0. Callers: apfs (3 sites). Layout, identical for rw and mtx gates in 23E254 and in native source order: init 2ea0/42f8 (28), alloc_init 2ebc/4314 (56), destroy 2ef4/434c (312, void), free 302c/4484 (348), try_close 3188/45e0 (308, returns 0/5), close 32bc/4714 (284, void), open forwarder 33d8/4830 (mov x0,x1; b gate_open). Every one takes the gate in x1. Reviewed 2026-12-09 after boot b1 panicked \"Gate used is invalid\" (@locks.c:2409, caller gate_verify_tag_panic): 32bc had been bound by reference order to native gate_close(gate), which takes the gate in x0, so apfs lock pointers were verified as gates; and 2ef4 had been mis-reviewed as try_close from a register scan that overran into the next function."
   },
   {
    "original": "0xfffffe000a6c45e0",
@@ -850,6 +850,27 @@
    "original_sha256": "233674abdbde46a4055c19aef581d38f987a6659bf97b0f2218ee258f3d20e09",
    "native_symbol": "_task_set_cs_auxiliary_info",
    "evidence": "cbz x0 -> 4; stores x1 into the task (offset 0x680 vs native 0x828) and returns 0: instruction-for-instruction native task_set_cs_auxiliary_info. Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a6c302c",
+   "original_size": 348,
+   "original_sha256": "eccc65e630475e81ad5f7d5b10760817407ecb215b2b4c42fb6a37e1088b0f0e",
+   "native_symbol": "_lck_rw_gate_free",
+   "evidence": "lck_rw_gate_free(lock, gate): the destroy sequence on the gate in x1 followed by the free, between destroy and try_close. Layout, identical for rw and mtx gates in 23E254 and in native source order: init 2ea0/42f8 (28), alloc_init 2ebc/4314 (56), destroy 2ef4/434c (312, void), free 302c/4484 (348), try_close 3188/45e0 (308, returns 0/5), close 32bc/4714 (284, void), open forwarder 33d8/4830 (mov x0,x1; b gate_open). Every one takes the gate in x1. Reviewed 2026-12-09 after boot b1 panicked \"Gate used is invalid\" (@locks.c:2409, caller gate_verify_tag_panic): 32bc had been bound by reference order to native gate_close(gate), which takes the gate in x0, so apfs lock pointers were verified as gates; and 2ef4 had been mis-reviewed as try_close from a register scan that overran into the next function."
+  },
+  {
+   "original": "0xfffffe000a6c3188",
+   "original_size": 308,
+   "original_sha256": "21b3fdf79a88ba940172fe33b9ff9ae628e05ae661958c9bc06ca7b820b0d92f",
+   "native_symbol": "_lck_rw_gate_try_close",
+   "evidence": "lck_rw_gate_try_close(lock, gate): gate in x1, interlock, returns 0 (KERN_SUCCESS) or 5 (KERN_FAILURE). Layout, identical for rw and mtx gates in 23E254 and in native source order: init 2ea0/42f8 (28), alloc_init 2ebc/4314 (56), destroy 2ef4/434c (312, void), free 302c/4484 (348), try_close 3188/45e0 (308, returns 0/5), close 32bc/4714 (284, void), open forwarder 33d8/4830 (mov x0,x1; b gate_open). Every one takes the gate in x1. Reviewed 2026-12-09 after boot b1 panicked \"Gate used is invalid\" (@locks.c:2409, caller gate_verify_tag_panic): 32bc had been bound by reference order to native gate_close(gate), which takes the gate in x0, so apfs lock pointers were verified as gates; and 2ef4 had been mis-reviewed as try_close from a register scan that overran into the next function."
+  },
+  {
+   "original": "0xfffffe000a6c32bc",
+   "original_size": 284,
+   "original_sha256": "2e2abbd9d62c4cc123278c072e9a5377993002cfcc5f6ee5600d725a63835da1",
+   "native_symbol": "_lck_rw_gate_close",
+   "evidence": "lck_rw_gate_close(lock, gate) with gate_close inlined: reads the gate from x1 (ldr w8, [x1, #0x10]), void. Not native gate_close, which takes the gate in x0. Layout, identical for rw and mtx gates in 23E254 and in native source order: init 2ea0/42f8 (28), alloc_init 2ebc/4314 (56), destroy 2ef4/434c (312, void), free 302c/4484 (348), try_close 3188/45e0 (308, returns 0/5), close 32bc/4714 (284, void), open forwarder 33d8/4830 (mov x0,x1; b gate_open). Every one takes the gate in x1. Reviewed 2026-12-09 after boot b1 panicked \"Gate used is invalid\" (@locks.c:2409, caller gate_verify_tag_panic): 32bc had been bound by reference order to native gate_close(gate), which takes the gate in x0, so apfs lock pointers were verified as gates; and 2ef4 had been mis-reviewed as try_close from a register scan that overran into the next function."
   }
  ],
  "data": [
