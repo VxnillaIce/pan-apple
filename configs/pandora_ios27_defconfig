@@ -6,3 +6,5 @@ CONFIG_XNU_DT_PANIC_REGION=y
 # As sheng: arm64e's native-security-init.patch calls the source corecrypto bootstrap from OSKext, and in
 # "prelinked" mode prng_random.o is compiled without it (undefined _source_corecrypto14_*).
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+# Pandora storage: links build/sheng-ufs/libShengUfs.a, which scripts/build-pandora-storage.py builds.
+CONFIG_XNU_NATIVE_UFS=y

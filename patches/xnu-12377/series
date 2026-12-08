@@ -5,3 +5,4 @@ pandora-platform-sleep-hook.patch
 pandora-log.patch
 pandora-fbcon.patch
 pandora-pmgr-nub.patch
+pandora-storage-hook.patch

@@ -99,7 +99,7 @@ diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_log.c
-@@ -0,0 +1,798 @@
+@@ -0,0 +1,837 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) persistent console log for the iOS 27 kernel.
 + *
@@ -587,6 +587,9 @@ new file mode 100644
 + * Storage step 2 (read-only): find the unixnu partition (dual-system partition, sda35) in the GPT and read its first
 + * and last blocks. READ(10) only; userdata's bounds in pu are restored afterwards. Boot-arg pandora_unixnu=0 skips it.
 + */
++/* unixnu's place on LUN 0 once the probe has read it (0 blocks until then); the disk layer reads only inside it. */
++static uint64_t pl_unixnu_first, pl_unixnu_blocks;
++
 +static void
 +pl_unixnu_probe(void)
 +{
@@ -621,6 +624,42 @@ new file mode 100644
 +		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[32], b[33], b[34], b[35],
 +		    memcmp(b + 32, "NXSB", 4) == 0 ? " (APFS container)" : "", zero ? " (all zero)" : "");
 +	}
++	pl_unixnu_first = first;
++	pl_unixnu_blocks = blocks;
++}
++
++/*
++ * The disk layer's transport (Pandora storage, device package PandoraStorage.cpp): unixnu's size in 4 KiB blocks, 0
++ * when the UFS path or the probe did not come up.
++ */
++uint64_t pandora_unixnu_blocks(void);
++uint64_t
++pandora_unixnu_blocks(void)
++{
++	return pl_ready ? pl_unixnu_blocks : 0;
++}
++
++/* Read count 4 KiB blocks from block lba of unixnu into out. READ(10) only, never outside unixnu. */
++int pandora_unixnu_read(uint64_t lba, uint32_t count, void *out);
++int
++pandora_unixnu_read(uint64_t lba, uint32_t count, void *out)
++{
++	if (!pl_ready || !pl_unixnu_blocks || !out || count == 0 || lba >= pl_unixnu_blocks || count > pl_unixnu_blocks - lba) {
++		return EINVAL;
++	}
++	const uint32_t chunk_max = BOUNCE_SIZE / UFS_BLOCK;
++	int error = 0;
++	lck_mtx_lock(&pandora_log_lock);
++	for (uint32_t done = 0; done < count && !error;) {
++		uint32_t n = MIN(chunk_max, count - done);
++		error = ufs_rw_blocks(pl_unixnu_first + lba + done, n, false);
++		if (!error) {
++			memcpy((uint8_t *)out + (uint64_t)done * UFS_BLOCK, (const void *)(pu.dma + DMA_BOUNCE), (size_t)n * UFS_BLOCK);
++			done += n;
++		}
++	}
++	lck_mtx_unlock(&pandora_log_lock);
++	return error;
 +}
 +
 +/* ---- the log file ---- */

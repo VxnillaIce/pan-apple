@@ -1,0 +1,18 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -799,6 +799,14 @@
+ 	extern void pandora_pmgr_init(void);
+ 	pandora_pmgr_init();
+ #endif
++	/*
++	 * Pandora storage (device package storage/PandoraStorage.cpp, archive scripts/build-pandora-storage.py): unixnu as an
++	 * IOBlockStorageDevice for the original IOStorageFamily, as UniXNU sheng's source-storage-runtime.patch does here.
++	 */
++	extern void pandora_storage_start(void) __attribute__((weak_import));
++	if (&pandora_storage_start) {
++		pandora_storage_start();
++	}
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();
