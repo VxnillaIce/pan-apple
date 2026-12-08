@@ -11,7 +11,7 @@
 "os_profile" = "ios-26.4.1-23E254"
 
 ["components"]
-"include" = ["ArmDTPlatform", "ArmCpu", "XnuPrelink"]
+"include" = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "GopFramebuffer"]
 
 ["kernel"]
 "defconfig" = "pandora_ios26_defconfig"
