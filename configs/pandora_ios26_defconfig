@@ -35,3 +35,8 @@ CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="0AF068C4-9644-456E-BC3F-37F310A01F32"
+# Display (UniXNU driver order 3): links build/native-legacy-display/libNativeLegacyDisplay.late.a (scripts/
+# build-pandora-display.py). NativeLegacyDisplay subclasses the original IOMobileFramebufferLegacy and presents on the boot
+# console framebuffer (PE_current_console); the arm64e offline-component-load-probes and offline-legacy-start patches call
+# native_legacy_display_probe and native_legacy_display_late_probe (boot args offline-legacy-*).
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y

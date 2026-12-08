@@ -17,12 +17,13 @@
 "defconfig" = "pandora_ios26_defconfig"
 # Stage 1 (kernel only): the profile's crypto, pthread and platform archives, and Pandora storage (scripts/
 # build-pandora-storage.py: unixnu as an IOBlockStorageDevice; it fills the slot CONFIG_XNU_NATIVE_UFS links). Display and
-# drivers follow the UniXNU driver order later.
+# drivers follow the UniXNU driver order. Display (order 3, scripts/build-pandora-display.py): GopFramebuffer's
+# NativeLegacyDisplay on the boot framebuffer for the original IOMobileFramebufferLegacy (CONFIG_XNU_NATIVE_LEGACY_DISPLAY).
 # The RELEASE fileset reference (build-fileset-release-reference.py --tree . --lto) is left out: it only names Apple's
 # kernel functions for XnuPrelink's matching, took ~20 of the ~23 build minutes, and device patches barely change it.
 # Prelink uses a pinned copy (pan-apple out/ios27/fileset-reference-pinned, from CI 47968231878); add the entry back to
 # refresh it when the prelink report gets worse (missing/stubbed above 2/25) or after a bringup/SoC patch change.
-"archives" = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-pandora-storage.py", "build-fileset-release-reference.py --tree . --lto"]
+"archives" = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-pandora-storage.py", "build-pandora-display.py", "build-fileset-release-reference.py --tree . --lto"]
 "config_fragments" = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/ipados.config"]
 "patch_series" = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 
