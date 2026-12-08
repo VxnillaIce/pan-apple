@@ -65,15 +65,16 @@ constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kChunkBlocks = 32;   // 128 KiB per transport call
 constexpr uint32_t kPieceBlocks = 16;   // 64 KiB per hashed piece
 constexpr uint32_t kCacheSlots = 32;    // verified pieces kept (2 MiB)
-// SHA-256 of /chosen pandora-root-hashes (8073392 bytes; mk_root_hashes.py over the two images written 2026-12-08).
+// SHA-256 of /chosen pandora-root-hashes (7227568 bytes; out/ios26/root-hashes/mk_root_hashes.py over the iOS 26.4.1
+// 23E254 images).
 constexpr uint8_t kTableDigest[32] = {
-  0x62, 0x58, 0xc9, 0xe5, 0x57, 0x18, 0x45, 0xa6, 0x71, 0xab, 0x95, 0x1d, 0xe2, 0x04, 0x05, 0x66,
-  0x97, 0x7f, 0xba, 0xea, 0x82, 0x23, 0x2d, 0xab, 0x56, 0x9d, 0x5d, 0xd7, 0xd1, 0xa6, 0x3a, 0xf7,
+  0x52, 0xa8, 0xe9, 0x0b, 0x73, 0x2e, 0xe6, 0x1e, 0x2e, 0x8c, 0x0b, 0xf9, 0x52, 0x2c, 0x7c, 0x62,
+  0xd0, 0x84, 0x22, 0x70, 0xb2, 0x57, 0x15, 0xe5, 0x6b, 0xc0, 0xd9, 0x82, 0xab, 0x80, 0x4b, 0x68,
 };
 struct Window { const char *name; uint64_t first, blocks; };
 constexpr Window kWindows[] = {
-  { "OS", 0, 2533376 },             // 043-68786-664, 10376708096 bytes
-  { "SystemOS", 4194304, 1503232 }, // 043-69814-710, 6157238272 bytes
+  { "OS", 0, 2336256 },             // 23E254 043-02324-354, 9569304576 bytes
+  { "SystemOS", 4194304, 1277440 }, // 23E254 043-01729-371, 5232394240 bytes
 };
 }
 

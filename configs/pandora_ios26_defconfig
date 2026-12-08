@@ -1,0 +1,37 @@
+# Xiaomi 17 Pro, iOS 26.4.1 (23E254). CONFIG_XNU_<NAME> becomes XNU_<NAME> for the kernel build script.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_DT_PANIC_REGION=y
+# As sheng: arm64e's native-security-init.patch calls the source corecrypto bootstrap from OSKext, and in
+# "prelinked" mode prng_random.o is compiled without it (undefined _source_corecrypto14_*).
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+# Pandora storage: links build/sheng-ufs/libShengUfs.a, which scripts/build-pandora-storage.py builds.
+CONFIG_XNU_NATIVE_UFS=y
+# Owner-verified root (UniXNU offline-owner-root-binding-audit.patch): bsd_init accepts a root that fails APFS's seal
+# check (no iBoot manifest) only if it is mounted read-only on PandoraStorage's SHA-256-checked OS window
+# (native_verified_block_root_authorized). SOURCE_STORAGE only satisfies the build script's checks for this.
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+# SystemOS cryptex (UniXNU offline-owner-systemos-mount.patch): before launchd the kernel mounts the SystemOS volume of
+# the verified SystemOS window read-only at /private/preboot and points DYLD_SHARED_CACHE_DIR there; CACHE_STARTUP sets
+# dyld's no-ignition flag, as sheng's development policy (libignition's signed cryptex graft needs Apple's per-device
+# ticket). Volume UUIDs of the 23E254 OS profile.
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="173244B4-BD44-47C1-A0D5-011E60A5166F"
+CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="7F68FF3E-589B-4FF6-A58C-59B79B0FC035"
+# The dyld shared cache must be on the process root mount or the /private/preboot/Cryptexes mount (vm_unix.c), so the
+# SystemOS volume is union-mounted read-only over / (as sheng_ipados27_defconfig) instead of at /private/preboot (b17:
+# "not on process' root volume nor preboot volume", launchd could not load libSystem).
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+# Scratch Data (b19: tzinit exit 30, /private/var read-only): UniXNU RamBlock serves a packed APFS Data seed from
+# /chosen/memory-map PackedRAMDisk (volatile, RAM only) and the kernel mounts it read-write at /private/var before
+# launchd. The seed is out/ios26/data-seed/data.dbr (make_data_seed_linux.py: the OS volume's /private/var template,
+# skip-Setup preferences, 2 GiB container: RamBlock keeps writes in RAM only up to 2 GiB; b20's 64 GiB refused them
+# all). BOOT_MANIFEST publishes the owner identity of the two verified windows.
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="0AF068C4-9644-456E-BC3F-37F310A01F32"

@@ -6,14 +6,15 @@
 "description" = "Xiaomi 17 Pro"
 "kit" = "pandora"
 "soc_source" = "sm8850"
-# iPhone 17 Pro (iPhone18,1) iOS 27.0.1, profile on the pan-apple branch unixnu/ios27.
-"os_profile" = "ios-27.0.1-24A446"
+# iPhone 17 Pro (iPhone18,1) iOS 26.4.1 (since 2026-12-08; iOS 27.0.1 parked after b20), profile on the pan-apple
+# branch unixnu/ios27.
+"os_profile" = "ios-26.4.1-23E254"
 
 ["components"]
 "include" = ["ArmDTPlatform", "ArmCpu", "XnuPrelink"]
 
 ["kernel"]
-"defconfig" = "pandora_ios27_defconfig"
+"defconfig" = "pandora_ios26_defconfig"
 # Stage 1 (kernel only): the profile's crypto, pthread and platform archives, and Pandora storage (scripts/
 # build-pandora-storage.py: unixnu as an IOBlockStorageDevice; it fills the slot CONFIG_XNU_NATIVE_UFS links). Display and
 # drivers follow the UniXNU driver order later.
@@ -21,7 +22,7 @@
 # kernel functions for XnuPrelink's matching, took ~20 of the ~23 build minutes, and device patches barely change it.
 # Prelink uses a pinned copy (pan-apple out/ios27/fileset-reference-pinned, from CI 47968231878); add the entry back to
 # refresh it when the prelink report gets worse (missing/stubbed above 2/25) or after a bringup/SoC patch change.
-"archives" = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-pandora-storage.py"]
+"archives" = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-pandora-storage.py", "build-fileset-release-reference.py --tree . --lto"]
 "config_fragments" = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/ipados.config"]
 "patch_series" = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 
@@ -36,4 +37,5 @@
 "unixnu" = "../unixnu-pandora"
 
 ["package"."defconfig"]
+"ios-26.4.1-23E254" = "pandora_ios26_defconfig"
 "ios-27.0.1-24A446" = "pandora_ios27_defconfig"
