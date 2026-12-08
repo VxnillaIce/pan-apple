@@ -22,3 +22,7 @@ CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="D0A24C2B-F4BD-4C15-B60B-DA7A3E5BE5E6"
 CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="EC9BF0DA-59A1-45AD-8488-E9A736C65655"
+# The dyld shared cache must be on the process root mount or the /private/preboot/Cryptexes mount (vm_unix.c), so the
+# SystemOS volume is union-mounted read-only over / (as sheng_ipados27_defconfig) instead of at /private/preboot (b17:
+# "not on process' root volume nor preboot volume", launchd could not load libSystem).
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
