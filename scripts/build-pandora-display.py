@@ -371,8 +371,10 @@ compile_cpp(support, OUT / 'PandoraDisplaySupport.o')
 # Optional hooks of the drivers this board does not have yet (sheng links them from Adreno740, its GPU trace kit and ShengUfs's
 # DPU scanout). The driver tests their addresses (weak imports) and keeps its CPU-only path when they are absent; a static kernel
 # link cannot leave a weak import undefined, so they are absolute 0. XnuPrelink only rewrites absolute *.original adapters.
-ABSENT = ('_native_adreno_surface_fence', '_native_gpu_trace_enabled', '_native_gpu_trace_record',
-          '_native_ufs_dpu_map', '_native_ufs_dpu_state')
+# All weak imports of NativeLegacyDisplay.cpp, NativeGOPPresenter.cpp and the probe that nothing in this kernel defines.
+ABSENT = ('_native_adreno_surface_fence', '_native_adreno_fences', '_native_adreno_fences_detail',
+          '_native_adreno_register_display_wake', '_native_adreno_arm_display_watch', '_native_adreno_disarm_display_watch',
+          '_native_gpu_trace_enabled', '_native_gpu_trace_record', '_native_ufs_dpu_map', '_native_ufs_dpu_state')
 (OUT / 'absent-hooks.S').write_text(''.join(f'.globl {n}\n.set {n}, 0\n' for n in ABSENT))
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'absent-hooks.S', '-o', OUT / 'absent-hooks.o'])
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
