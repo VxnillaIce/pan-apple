@@ -99,7 +99,7 @@ diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_log.c
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,753 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) persistent console log for the iOS 27 kernel.
 + *
@@ -191,6 +191,7 @@ new file mode 100644
 +	vm_offset_t dma;
 +	uint64_t dma_pa;
 +	uint8_t tag;
++	uint8_t lun;                            /* 0, or 0xd0 (UFS device well-known LUN) for the ACTIVE command */
 +	uint64_t part_first, part_blocks;       /* "userdata", in 4 KiB device blocks */
 +} pu;
 +
@@ -345,22 +346,26 @@ new file mode 100644
 +	return false;
 +}
 +
-+/* One SCSI command in slot 0 on LUN 0; data to/from the bounce buffer. */
++/* One SCSI command in slot 0 on LUN pu.lun; data to/from the bounce buffer. */
 +static int
 +ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 +{
-+	/* The command whitelist: TEST UNIT READY, READ(10), SYNCHRONIZE CACHE(10), START STOP UNIT with START=1 (no media
-+	 * access; only for "initializing command required"), and WRITE(10) inside the log file. */
++	/* The command whitelist: on LUN 0 TEST UNIT READY, READ(10), SYNCHRONIZE CACHE(10) and WRITE(10) inside the log
++	 * file; on the device well-known LUN 0xd0 only START STOP UNIT, power condition ACTIVE, no data (iOS 16 0119). */
 +	bool ok;
-+	if (write) {
++	if (pu.lun == 0xd0) {
++		ok = !write && len == 0 && cdb_len == 6 && cdb[0] == 0x1b && cdb[1] == 0 && cdb[2] == 0 && cdb[3] == 0 &&
++		    cdb[4] == 0x10 && cdb[5] == 0;
++	} else if (pu.lun != 0) {
++		ok = false;
++	} else if (write) {
 +		ok = cdb_len == 10 && cdb[0] == 0x2a && pl_ready &&
 +		    len == ((uint32_t)cdb[7] << 8 | cdb[8]) * UFS_BLOCK && len != 0 &&
 +		    pl_inside((uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5],
 +		    (uint64_t)cdb[7] << 8 | cdb[8]);
 +	} else {
 +		ok = (cdb_len == 6 && cdb[0] == 0x00 && len == 0) || (cdb_len == 10 && cdb[0] == 0x28) ||
-+		    (cdb_len == 10 && cdb[0] == 0x35 && len == 0) ||
-+		    (cdb_len == 6 && cdb[0] == 0x1b && cdb[4] == 0x01 && len == 0);
++		    (cdb_len == 10 && cdb[0] == 0x35 && len == 0);
 +	}
 +	if (!ok || len > BOUNCE_SIZE) {
 +		printf("PANDORA LOG: refused SCSI 0x%02x (%u bytes)\n", cdb_len ? cdb[0] : 0xff, len);
@@ -375,7 +380,7 @@ new file mode 100644
 +	bzero(ucd, sizeof(*ucd));
 +	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
 +	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;
-+	ucd->cmd[2] = 0;                        /* LUN 0 */
++	ucd->cmd[2] = pu.lun;
 +	ucd->cmd[3] = ++pu.tag;
 +	ucd->cmd[12] = (uint8_t)(len >> 24);
 +	ucd->cmd[13] = (uint8_t)(len >> 16);
@@ -806,16 +811,23 @@ new file mode 100644
 +		printf("PANDORA LOG: UFS hibernate exit: %x\n", error);
 +	}
 +	if (!error) {
-+		static const uint8_t tur[6] = { 0x00 }, start[6] = { 0x1b, 0, 0, 0, 0x01, 0 };
-+		/* After our host reset the unit may report unit attention (6/29/xx), becoming ready (2/04/01), or want an
-+		 * initializing command (2/04/02: START STOP UNIT, sent once). Up to 20 tries, 10 ms apart. */
-+		bool started = false;
++		/*
++		 * The bootloader also leaves the device in a low-power mode: LUN 0 answers TEST UNIT READY with NOT READY
++		 * 04/02. START STOP UNIT, power condition ACTIVE, to the UFS device well-known LUN 0xD0, as Linux on resume
++		 * (ufshcd_set_dev_pwr_mode) and our iOS 16 driver (patch 0119). No data, no media access.
++		 */
++		static const uint8_t active[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
++		pu.lun = 0xd0;
++		for (int i = 0; i < 3 && (error = ufs_scsi(active, sizeof(active), 0, false)); i++) {
++		}
++		pu.lun = 0;
++		printf("PANDORA LOG: START STOP UNIT (ACTIVE): %d sense %x/%02x/%02x\n", error, pl_sense >> 16,
++		    (pl_sense >> 8) & 0xff, pl_sense & 0xff);
++	}
++	if (!error) {
++		static const uint8_t tur[6] = { 0x00 };
++		/* The first command after the bootloader may report a unit attention (6/29/xx). Up to 20 tries, 10 ms apart. */
 +		for (int i = 0; i < 20 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
-+			if (pl_sense == 0x020402 && !started) {
-+				started = true;
-+				int s = ufs_scsi(start, sizeof(start), 0, false);
-+				printf("PANDORA LOG: START STOP UNIT: %d\n", s);
-+			}
 +			delay(10000);
 +		}
 +	}

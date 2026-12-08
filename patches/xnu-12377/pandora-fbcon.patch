@@ -22,7 +22,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -120,6 +120,148 @@
+@@ -120,6 +120,201 @@
  {
  	fns->next = gPESF;
  	gPESF = fns;
@@ -34,36 +34,91 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 + * Pandora (iOS 16 patch 0003, ported): framebuffer "serial" for a board with no UART driver. kprintf and console
 + * output is drawn onto the boot framebuffer described by ADT node "pandora-fbcon":
 + *   reg = <u64 phys, u64 size> (absolute), width, height, stride (u32, 32 bpp).
-+ * Lines wrap back to the top; the line after the cursor is kept blank so the newest output is easy to find.
++ * Rows 2-25 keep a copy of every line that starts with "PANDORA" (wrapping within those rows), so the bring-up
++ * lines stay readable; a grey row separates them from the main area below, where lines wrap back to its top and
++ * the line after the cursor is kept blank so the newest output is easy to find.
 + */
 +extern unsigned char iso_font[256 * 16];
 +
 +#define FBCON_SCALE     2
 +#define FBCON_FG        0xffffffffu
 +#define FBCON_BG        0xff000000u
++#define FBCON_SEP       0xff606060u
++#define FBCON_PIN       24              /* pinned PANDORA rows, from row 2 */
++#define FBCON_MAIN      (2 + FBCON_PIN + 1)
 +
 +static volatile uint32_t *fbcon_base;
 +static uint32_t fbcon_width, fbcon_height, fbcon_stride;
-+static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
++static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row, fbcon_pin;
++static char fbcon_line[160];
++static uint32_t fbcon_line_len;
 +
 +static void
-+fbcon_clear_row(uint32_t row)
++fbcon_fill_row(uint32_t row, uint32_t color)
 +{
 +	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
 +		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
 +		for (uint32_t x = 0; x < fbcon_width; x++) {
-+			line[x] = FBCON_BG;
++			line[x] = color;
 +		}
 +	}
 +}
 +
 +static void
-+fbcon_newline(void)
++fbcon_clear_row(uint32_t row)
++{
++	fbcon_fill_row(row, FBCON_BG);
++}
++
++static void
++fbcon_glyph(uint32_t row, uint32_t col, uint8_t c)
++{
++	const unsigned char *glyph = iso_font + c * 16;
++	uint32_t x0 = col * 8 * FBCON_SCALE, y0 = row * 16 * FBCON_SCALE;
++	for (uint32_t gy = 0; gy < 16; gy++) {
++		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
++			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
++			for (uint32_t gx = 0; gx < 8; gx++) {
++				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
++				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
++					line[gx * FBCON_SCALE + sx] = px;
++				}
++			}
++		}
++	}
++}
++
++static uint32_t
++fbcon_next_main_row(uint32_t row)
++{
++	return row + 1 < fbcon_rows ? row + 1 : FBCON_MAIN;
++}
++
++/* Next row of the main area. */
++static void
++fbcon_advance(void)
 +{
 +	fbcon_col = 0;
-+	fbcon_row = (fbcon_row + 1) % fbcon_rows;
++	fbcon_row = fbcon_next_main_row(fbcon_row);
 +	fbcon_clear_row(fbcon_row);
-+	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
++	fbcon_clear_row(fbcon_next_main_row(fbcon_row));
++}
++
++/* End of a line: pin it when it starts with PANDORA, then advance. */
++static void
++fbcon_newline(void)
++{
++	if (fbcon_line_len >= 7 && memcmp(fbcon_line, "PANDORA", 7) == 0) {
++		uint32_t row = 2 + fbcon_pin;
++		fbcon_clear_row(row);
++		for (uint32_t i = 0; i < fbcon_line_len; i++) {
++			fbcon_glyph(row, i, (uint8_t)fbcon_line[i]);
++		}
++		fbcon_pin = (fbcon_pin + 1) % FBCON_PIN;
++		fbcon_clear_row(2 + fbcon_pin);
++	}
++	fbcon_line_len = 0;
++	fbcon_advance();
 +}
 +
 +static void
@@ -71,11 +126,17 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 +{
 +	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
 +	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
++	if (fbcon_cols > sizeof(fbcon_line)) {
++		fbcon_cols = sizeof(fbcon_line);
++	}
 +	fbcon_col = 0;
-+	fbcon_row = 2;          /* rows 0-1 keep the entry band of start.s */
++	fbcon_pin = 0;
++	fbcon_line_len = 0;
++	fbcon_row = FBCON_MAIN;  /* rows 0-1 keep the entry band of start.s, rows 2-25 the PANDORA lines */
 +	for (uint32_t r = 2; r < fbcon_rows; r++) {
 +		fbcon_clear_row(r);
 +	}
++	fbcon_fill_row(FBCON_MAIN - 1, FBCON_SEP);
 +}
 +
 +static unsigned int
@@ -96,21 +157,13 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 +		return;
 +	}
 +	if (fbcon_col >= fbcon_cols) {
-+		fbcon_newline();
++		/* A wrapped line continues in the main area only; the pinned copy keeps its first screen row. */
++		fbcon_advance();
 +	}
-+	const unsigned char *glyph = iso_font + c * 16;
-+	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
-+	for (uint32_t gy = 0; gy < 16; gy++) {
-+		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
-+			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
-+			for (uint32_t gx = 0; gx < 8; gx++) {
-+				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
-+				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
-+					line[gx * FBCON_SCALE + sx] = px;
-+				}
-+			}
-+		}
++	if (fbcon_line_len < fbcon_cols && fbcon_line_len == fbcon_col) {
++		fbcon_line[fbcon_line_len++] = (char)c;
 +	}
++	fbcon_glyph(fbcon_row, fbcon_col, c);
 +	fbcon_col++;
 +}
 +
@@ -171,7 +224,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
  }
  
  /**
-@@ -899,6 +1041,14 @@
+@@ -899,6 +1094,14 @@
  		return gPESF != NULL;
  	}
  
