@@ -99,7 +99,7 @@ diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_log.c
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,798 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) persistent console log for the iOS 27 kernel.
 + *
@@ -583,6 +583,46 @@ new file mode 100644
 +	return upmcrs == 1 ? 0 : (int)(0x200 | upmcrs);
 +}
 +
++/*
++ * Storage step 2 (read-only): find the unixnu partition (dual-system partition, sda35) in the GPT and read its first
++ * and last blocks. READ(10) only; userdata's bounds in pu are restored afterwards. Boot-arg pandora_unixnu=0 skips it.
++ */
++static void
++pl_unixnu_probe(void)
++{
++	uint64_t data_first = pu.part_first, data_blocks = pu.part_blocks;
++	const uint8_t *b = (const uint8_t *)(pu.dma + DMA_BOUNCE);
++	int error = ufs_gpt_lookup("unixnu");
++	uint64_t first = pu.part_first, blocks = pu.part_blocks;
++	pu.part_first = data_first;
++	pu.part_blocks = data_blocks;
++	if (error) {
++		printf("PANDORA UFS: unixnu: GPT lookup failed (%d)\n", error);
++		return;
++	}
++	printf("PANDORA UFS: unixnu at block 0x%llx, %llu blocks (%llu MiB); userdata ends at 0x%llx\n",
++	    first, blocks, blocks * UFS_BLOCK >> 20, data_first + data_blocks);
++	if (first < data_first + data_blocks) {
++		printf("PANDORA UFS: unixnu overlaps userdata, not reading it\n");
++		return;
++	}
++	for (int i = 0; i < 2; i++) {
++		uint64_t lba = i == 0 ? first : first + blocks - 1;
++		error = ufs_rw_blocks(lba, 1, false);
++		if (error) {
++			printf("PANDORA UFS: unixnu read of block 0x%llx failed (%d)\n", lba, error);
++			return;
++		}
++		bool zero = true;
++		for (uint32_t j = 0; j < UFS_BLOCK && zero; j++) {
++			zero = b[j] == 0;
++		}
++		printf("PANDORA UFS: unixnu block 0x%llx: %02x%02x%02x%02x %02x%02x%02x%02x .. +32 %02x%02x%02x%02x%s%s\n", lba,
++		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[32], b[33], b[34], b[35],
++		    memcmp(b + 32, "NXSB", 4) == 0 ? " (APFS container)" : "", zero ? " (all zero)" : "");
++	}
++}
++
 +/* ---- the log file ---- */
 +
 +static bool
@@ -839,6 +879,11 @@ new file mode 100644
 +	}
 +	if (!error) {
 +		pl_ready = true;
++		uint32_t probe = 1;
++		PE_parse_boot_argn("pandora_unixnu", &probe, sizeof(probe));
++		if (probe) {
++			pl_unixnu_probe();
++		}
 +	}
 +	lck_mtx_unlock(&pandora_log_lock);
 +	if (error) {
