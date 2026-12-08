@@ -11,3 +11,4 @@
 2026-12-08T12:36:13Z device f4822c3 (RAM Data, mfree C linkage)
 2026-12-08T14:29:01Z device 6674de6 (iOS 26.4.1 23E254, 2 GiB Data, fileset reference refresh)
 2026-12-08T15:10:50Z device d98d20c (iOS 26.4.1, weak storage hook for the reference)
+2026-12-08T16:45:16Z device d98d20c + profile trust cache query type 3 (9d25506a)
