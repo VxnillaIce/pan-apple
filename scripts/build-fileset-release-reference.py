@@ -63,6 +63,100 @@ def require_link_phase(directory, lto, returncode, build_log, log_path):
         raise SystemExit(f'RELEASE reference compilation failed ({returncode}); log {log_path}\n{detail}')
 
 
+MISPLACED_HOOK = '\n\tboot_progress_user_breakpoint(state, esr);\n#if __has_feature(ptrauth_calls)'
+EXPORT_LISTS = ('config/Private.exports', 'config/Private.arm64.exports')
+
+
+def private_copy(relative, data, omitted):
+    """The reference's private edits of a source file, applied on every synchronization."""
+    if relative == 'osfmk/arm64/sleh.c':
+        # The shared tree has this observation hook at file scope. The reference
+        # build disables observation hooks; repair only its private copy.
+        text = data.decode()
+        if MISPLACED_HOOK in text:
+            data = text.replace(MISPLACED_HOOK, '\n#if __has_feature(ptrauth_calls)', 1).encode()
+    elif relative in EXPORT_LISTS and omitted:
+        # Forced exports an earlier link found unavailable: drop them before the first link, not after it fails.
+        lines = data.decode().splitlines(keepends=True)
+        data = ''.join(line for line in lines if line.strip() not in omitted).encode()
+    return data
+
+
+def sync_source(src, dst, transform):
+    """Mirror src into dst by content. Unchanged files keep their timestamps; changed files are rewritten (new
+    timestamp); files gone from src are removed. Symbolic links are mirrored as links. Returns the number of
+    files written or removed."""
+    changed = 0
+    seen = set()
+    for directory, dirs, files in os.walk(src):
+        here = Path(directory)
+        links = [d for d in dirs if (here / d).is_symlink()]
+        dirs[:] = [d for d in dirs if d != '.git' and d not in links]
+        for name in files + links:
+            item = here / name
+            relative = str(item.relative_to(src))
+            seen.add(relative)
+            target = dst / relative
+            if item.is_symlink():
+                link = os.readlink(item)
+                if target.is_symlink() and os.readlink(target) == link:
+                    continue
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                elif target.is_symlink() or target.exists():
+                    target.unlink()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(link, target)
+                changed += 1
+                continue
+            data = transform(relative, item.read_bytes())
+            if target.is_file() and not target.is_symlink() and target.read_bytes() == data:
+                continue
+            if target.is_symlink():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            shutil.copymode(item, target)
+            changed += 1
+    if dst.exists():
+        for directory, dirs, files in os.walk(dst, topdown=False):
+            here = Path(directory)
+            for name in files + [d for d in dirs if (here / d).is_symlink()]:
+                if str((here / name).relative_to(dst)) not in seen:
+                    (here / name).unlink()
+                    changed += 1
+            if here != dst and not here.is_symlink() and not any(here.iterdir()):
+                here.rmdir()
+    return changed
+
+
+def adopt_workspace(build_root, mode, stable, output):
+    """Rename the newest workspace of the earlier layout (keyed on every input) whose stable inputs match, so its
+    objects are reused instead of starting from nothing."""
+    candidates = []
+    for directory in build_root.glob(f'{mode}-*'):
+        try:
+            saved = json.loads((directory / 'inputs.json').read_text())
+        except (OSError, ValueError):
+            continue
+        if all(saved.get(name) == value for name, value in stable.items()) and (directory / 'source').is_dir():
+            candidates.append(((directory / 'inputs.json').stat().st_mtime, str(directory)))
+    if candidates:
+        newest = Path(max(candidates)[1])
+        newest.rename(output)
+        print(f'reference workspace {output.name} adopted from {newest.name}', flush=True)
+
+
+def prune_workspaces(build_root, mode, keep):
+    """Other workspaces of this mode only grow the CI cache: remove them."""
+    for directory in build_root.glob(f'{mode}-*'):
+        if directory.is_dir() and directory != keep:
+            shutil.rmtree(directory)
+            print(f'removed stale reference workspace {directory.name}', flush=True)
+
+
 def target_define(target):
     if target not in ('ios', 'macosx'):
         raise SystemExit('UNIXNU_XNU_TARGET must be ios or macosx')
@@ -102,26 +196,26 @@ def main():
     if reusable(final, cache_record, inputs):
         print(f'reference inputs and digest match ({mode}): {final}')
         return
-    # Separate workspaces prevent non-LTO objects and stale patched sources from
-    # being reused after a mode, source, SDK, archive or compiler change.
-    key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    # One workspace per mode, target, versions, compiler and environment: objects from another mode or compiler
+    # are never reused. Source, SDK and archive changes stay in the same workspace: the private source copy is
+    # synchronized below so that only changed files get new timestamps, and make (with its header dependency
+    # files) recompiles just what they affect. A source change used to start a new workspace and a full LTO build.
+    stable = {name: inputs[name] for name in ('mode', 'target', 'versions', 'compiler', 'environment')}
+    key = hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
     output = build_root / f'{mode}-{key[:16]}'
+    if not output.exists():
+        adopt_workspace(build_root, mode, stable, output)
+    prune_workspaces(build_root, mode, output)
     output.mkdir(parents=True, exist_ok=True)
     (output / 'inputs.json').write_text(json.dumps(inputs, indent=2) + '\n')
     source = output / 'source'
-    if not source.exists():
-        shutil.copytree(root/'.cache/xnu-work', source, symlinks=True,
-                        ignore=shutil.ignore_patterns('.git'))
-        # The shared tree currently has this observation hook at file scope. The
-        # reference build disables observation hooks; repair only its private copy.
-        sleh = source / 'osfmk/arm64/sleh.c'
-        text = sleh.read_text()
-        misplaced = '\n\tboot_progress_user_breakpoint(state, esr);\n#if __has_feature(ptrauth_calls)'
-        if misplaced in text:
-            sleh.write_text(text.replace(misplaced, '\n#if __has_feature(ptrauth_calls)', 1))
-        manifest = {str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in source.rglob('*') if p.is_file()}
-        (output/'source-sha256.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    record = output / 'omitted-unavailable-forced-exports.json'
+    omitted = set(json.loads(record.read_text())) if record.exists() else set()
+    changed = sync_source(root / '.cache/xnu-work', source, lambda relative, data: private_copy(relative, data, omitted))
+    print(f'reference workspace {output.name}: {changed} source files changed', flush=True)
+    manifest = {str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in source.rglob('*') if p.is_file()}
+    (output/'source-sha256.json').write_text(json.dumps(manifest,indent=2)+'\n')
     env = dict(os.environ, KERNEL_SDKROOT=str(sdk),
                XNU_AVAILABILITY_PL=str(sdk/'usr/local/libexec/availability.pl'))
     flags = '-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
@@ -141,10 +235,37 @@ def main():
                                         *map(str,archives),*(f'-Wl,-force_load,{p}' for p in forced)]),
         'XNU_EXTERNAL_KERNEL_ARCHIVES='+' '.join(map(str,archives+forced)),
         f'OBJROOT={output}/{mode}-obj',f'SYMROOT={output}/{mode}-sym',f'DSTROOT={output}/{mode}-dst']
+    # Stubs an earlier link of this workspace needed (see below): link them from the start.
+    stubs_object = output / 'native-stubs.o'
+    if stubs_object.is_file():
+        at = next(i for i, a in enumerate(args) if a.startswith('LD_KERNEL_ARCHIVES='))
+        args[at] += f' -Wl,-force_load,{stubs_object}'
     (output/f'{mode}-command.json').write_text(json.dumps(args,indent=2)+'\n')
+    # The external archives are not make prerequisites: remove the linked kernel so that a reused workspace
+    # always links again against the current archives (objects are still reused).
+    built = output / f'{mode}-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped'
+    built.unlink(missing_ok=True)
     with (output/f'{mode}-build.log').open('w') as log:
         result = subprocess.run(args,cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT)
     print('RELEASE reference exit',result.returncode,'log',output/f'{mode}-build.log',flush=True)
+    if result.returncode == 0 and built.is_file():
+        # Exports omitted by an earlier link stay omitted only while the objects still cannot provide them: a name
+        # that is available now goes back into the export lists, and the kernel links again with it.
+        if omitted:
+            names = available_names(output / f'{mode}-obj/RELEASE_ARM64_BCM2837', options.lto, archives + forced)
+            back = {e for e in omitted if any(fnmatch.fnmatchcase(n, e) for n in names)}
+            if back:
+                omitted -= back
+                record.write_text(json.dumps(sorted(omitted), indent=2) + chr(10))
+                sync_source(root / '.cache/xnu-work', source, lambda relative, data: private_copy(relative, data, omitted))
+                print('restored', len(back), 'forced exports that are available again; linking again', flush=True)
+                built.unlink(missing_ok=True)
+                with (output / f'{mode}-build.log').open('a') as log:
+                    result = subprocess.run(args, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+                print('RELEASE reference exit', result.returncode, 'log', output / f'{mode}-build.log', flush=True)
+        if result.returncode == 0 and built.is_file():
+            install_reference(built, final, cache_record, inputs, output)
+            return
     # The bring-up patch calls native hooks from the kernel core behind weak_import declarations; on arm64e
     # the authenticated pointer of an undefined weak symbol fails the link. The private copy stubs them: this
     # comparison kernel never runs, the prelink step reads its layout.
@@ -158,16 +279,12 @@ def main():
         subprocess.run(['xcrun', 'clang', '-arch', 'arm64e', '-mkernel', '-isysroot', iphoneos, '-c',
                         '-o', str(output / 'native-stubs.o'), str(output / 'native-stubs.c')], check=True)
         at = next(i for i, a in enumerate(args) if a.startswith('LD_KERNEL_ARCHIVES='))
-        args[at] += f' -Wl,-force_load,{output}/native-stubs.o'
+        if str(stubs_object) not in args[at]:
+            args[at] += f' -Wl,-force_load,{stubs_object}'
     # Forced exports the built objects cannot provide: remove them from this private copy and link again
     # (the symbols are absent from the comparison kernel either way; the first link can stop exactly there,
     # and its file list is what names the objects that were built).
-    objects = linked_objects(output / f'{mode}-obj/RELEASE_ARM64_BCM2837', options.lto)
-    objects += list(map(str, archives + forced))
-    names = set()
-    for i in range(0, len(objects), 100):
-        listed = subprocess.run(['xcrun', 'nm', '-gUj', *objects[i:i + 100]], capture_output=True, text=True, check=True)
-        names.update(symbol for symbol in listed.stdout.splitlines() if symbol.startswith('_') and ' ' not in symbol)
+    names = available_names(output / f'{mode}-obj/RELEASE_ARM64_BCM2837', options.lto, archives + forced)
     removed = []
     for filename in ('Private.exports', 'Private.arm64.exports'):
         path = output / 'source/config' / filename
@@ -186,7 +303,20 @@ def main():
     print('RELEASE reference exit', result.returncode, 'log', output / f'{mode}-build.log', flush=True)
     if result.returncode:
         raise SystemExit(result.returncode)
-    built = output / f'{mode}-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped'
+    install_reference(built, final, cache_record, inputs, output)
+
+
+def available_names(directory, lto, archives):
+    """Global names defined by the objects the link used and by the external archives."""
+    objects = linked_objects(directory, lto) + list(map(str, archives))
+    names = set()
+    for i in range(0, len(objects), 100):
+        listed = subprocess.run(['xcrun', 'nm', '-gUj', *objects[i:i + 100]], capture_output=True, text=True, check=True)
+        names.update(symbol for symbol in listed.stdout.splitlines() if symbol.startswith('_') and ' ' not in symbol)
+    return names
+
+
+def install_reference(built, final, cache_record, inputs, output):
     temporary = final.with_suffix('.tmp')
     shutil.copyfile(built, temporary)
     os.replace(temporary, final)

@@ -8,6 +8,7 @@ import concurrent.futures
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -98,18 +99,46 @@ object_dir = OUT / f'objects{variant}'
 object_dir.mkdir(exist_ok=True)
 
 
+def headers_digest():
+    """Everything a compile reads besides its own source: the command, the namespace header, the compiler, the
+    pinned provider headers and the kernel framework headers (they come from the patched XNU)."""
+    digest = hashlib.sha256(json.dumps(command).encode() + b'\0' + REVISION.encode() + b'\0')
+    digest.update(subprocess.check_output(['xcrun', '--sdk', 'iphoneos', 'clang', '--version']))
+    if args.namespace:
+        digest.update((OUT / 'namespace.h').read_bytes())
+    for root in (SOURCE, framework / 'PrivateHeaders', framework / 'Headers'):
+        for directory, dirs, files in os.walk(root, followlinks=True):
+            dirs[:] = sorted(d for d in dirs if d != '.git')
+            for name in sorted(files):
+                if name.endswith('.h'):
+                    item = Path(directory) / name
+                    digest.update(str(item.relative_to(root)).encode() + b'\0' + item.read_bytes() + b'\0')
+    return digest.hexdigest()
+
+
+COMMON = headers_digest()
+
+
 def compile_one(source):
     relative = str(source.relative_to(SOURCE))
     name = hashlib.sha256(relative.encode()).hexdigest()[:12] + '-' + source.stem
     destination = object_dir / (name + '.o')
+    stamp = object_dir / (name + '.key')
+    key = hashlib.sha256(COMMON.encode() + b'\0' + source.read_bytes()).hexdigest()
+    # Reuse an object compiled from identical inputs (CI restores this tree from its cache).
+    if destination.is_file() and stamp.is_file() and stamp.read_text() == key:
+        return {'source': relative, 'object': destination.name, 'exit_code': 0, 'diagnostic': None, 'reused': True}
+    stamp.unlink(missing_ok=True)
     result = subprocess.run([*command, '-c', source, '-o', destination], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     (object_dir / (name + '.log')).write_text(result.stdout)
+    if result.returncode == 0:
+        stamp.write_text(key)
     return {'source': relative, 'object': destination.name, 'exit_code': result.returncode,
             'diagnostic': result.stdout[-2500:] if result.returncode else None}
 
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as executor:
     results = list(executor.map(compile_one, sources))
 failed = [result for result in results if result['exit_code']]
 report = {'source_url': 'https://github.com/ONLYA/corecrypto-2023', 'source_revision': REVISION,
@@ -118,7 +147,8 @@ report = {'source_url': 'https://github.com/ONLYA/corecrypto-2023', 'source_revi
           'compiled_sources': len(results), 'failures': len(failed), 'objects': results,
           'kernel_provider_registered': False, 'crypto_selftests_passed': False}
 (OUT / f'build-report{variant}.json').write_text(json.dumps(report, indent=2) + '\n')
-print(f'{len(results)} kernel C sources; {len(failed)} failures', flush=True)
+print(f'{len(results)} kernel C sources ({sum(1 for r in results if r.get("reused"))} reused); '
+      f'{len(failed)} failures', flush=True)
 for result in failed[:8]:
     print(result['source'], result['diagnostic'], flush=True)
 if failed:
@@ -127,7 +157,9 @@ for result in results:
     check_object((object_dir / result['object']).read_bytes(), result['object'])
 archive = OUT / f'libcorecrypto_kernel_noasm{variant}.a'
 archive.unlink(missing_ok=True)
-subprocess.run(['xcrun', 'ar', 'rcs', archive, *[object_dir / result['object'] for result in results]], check=True)
+# ZERO_AR_DATE: identical objects give an identical archive, so archive consumers keyed on its hash stay reusable.
+subprocess.run(['xcrun', 'ar', 'rcs', archive, *[object_dir / result['object'] for result in results]], check=True,
+               env=dict(os.environ, ZERO_AR_DATE='1'))
 defined = names(archive, '-U')
 undefined = names(archive, '-u') - defined
 kernel_exports = kernel_names(ROOT)
