@@ -696,6 +696,132 @@
    "original_sha256": "270e3f8691f72932d5b54c15ba75782fa0a900b4afe6ad4133552961da730434",
    "native_symbol": "_xnu_image4_storage_data",
    "evidence": "Apple TXM stub panics unsupported; replaced by the software backend that returns the static Image4 storage area and its size (bsd/kern/code_signing/xnu.c). Ported from fixture fileset-23F84-symbols.json (iPad17,1-4 iPadOS 26.5.2 kernelcache 0f7d50ac...) to iPhone18,1 23E254 (iOS 26.4.1) by port_fixture.py: shape between ordered neighbours; 23F84 original 0xfffffe000b008ec8."
+  },
+  {
+   "original": "0xfffffe000a6c2ef4",
+   "original_size": 312,
+   "original_sha256": "2e4573e488338d676a7951223c7f131933f6d38785d759eb42c94f9f18f60bbe",
+   "native_symbol": "_lck_rw_gate_try_close",
+   "evidence": "Gate in x1: checks gt_type bits 0x60000 at +0x10 and the gate magic, takes the interlock, returns 0 (KERN_SUCCESS) or 5 (KERN_FAILURE) like gate_try_close inlined. Sits between bound _lck_rw_gate_alloc_init and _gate_close; native candidates in that interval are the rw/gate destroy, free, try_close and close functions, and of those only try_close returns 0/5. Callers: apfs (3 sites). Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a6c45e0",
+   "original_size": 308,
+   "original_sha256": "77a276b69cc50af7c020c1d4b7122e5b23f4d52781fec3a9eea7f2fe8a073e8b",
+   "native_symbol": "_lck_mtx_gate_try_close",
+   "evidence": "Same body as the rw try_close variant (gate in x1, type 0x60000 check, interlock, returns 0 or 5). Lies between bound _lck_mtx_gate_alloc_init and _lck_mtx_gate_handoff; native order there is destroy, free, try_close, close, open; destroy/free are 12-byte forwarders and close returns no value. Callers: AppleImage4. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a6c4714",
+   "original_size": 284,
+   "original_sha256": "d3fa2d86667e107f999483b0220eda1a881aa25067871e0f7afd5b26751d25d2",
+   "native_symbol": "_lck_mtx_gate_close",
+   "evidence": "Gate in x1, same type check and interlock as try_close but never writes w0 (void), as lck_mtx_gate_close. Directly follows the try_close function and precedes the open forwarder, matching native order try_close, close, open. Callers: AppleImage4. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a6c4830",
+   "original_size": 12,
+   "original_sha256": "9402b1c87437c50432f104a3340aa803d3e6e8d7974a146ede566f10e306266c",
+   "native_symbol": "_lck_mtx_gate_open",
+   "evidence": "Forwarder: mov x0, x1; b _gate_open (0xfffffe000a6c33e4, bound by reference-symbol), exactly lck_mtx_gate_open(lock, gate) -> gate_open(gate). Precedes the bound _lck_mtx_gate_handoff forwarder (mov x0,x1; mov x1,x2; b _gate_handoff). Callers: AppleImage4. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a6e90ac",
+   "original_size": 80,
+   "original_sha256": "1b1aa98227e9d75454803a1710cbd980c3a6036b4c9751211ff1dfc89c2c8386",
+   "native_symbol": "_smr_leave",
+   "evidence": "Stores zero with release semantics to the per-CPU SMR slot (smr->smr_pcpu + cpu_number<<7) and re-enables preemption (preemption_level at tpidr+0x1b0, underflow check, kernel_preempt_check), as smr_leave. Between bound _smr_enter and _smr_ack_ipi; native candidates smr_leave and smr_enter_sleepable. Callers: apfs. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a703670",
+   "original_size": 68,
+   "original_sha256": "a3040725bd30a93f2ee385d3d839b8e0d55fcf8364a55afaa6ba8ed2382a3d7d",
+   "native_symbol": "_task_deallocate",
+   "evidence": "cbz x0; atomic decrement of the task reference count at +0x10; tail call to bound _task_deallocate_internal, as task_deallocate (native routes through task_deallocate_grp with ref groups). Follows bound _task_reference. Callers: IOGPUFamily, IOSurface, IOHIDFamily, IOReportFamily, CoreAnalyticsFamily (17 sites). Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a770a68",
+   "original_size": 144,
+   "original_sha256": "a96ce4d71af856000902ded0467464634b517effac3e8f985da73f2c07260149",
+   "native_symbol": "_vm_kernel_addrhide",
+   "evidence": "Canonicalizes the pointer (TBI bit 55 select of orr/and masks), compares against the kernel slid base/top and returns the unslid value through *x1, as vm_kernel_addrhide; native body is the same sequence (ml_static_unslide). Only native candidate between bound _vm_kernel_addrhash and _vm_kernel_addrperm_external. Callers: IOGPUFamily, IOSurface (50 sites). Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a828d7c",
+   "original_size": 56,
+   "original_sha256": "7a6b035e6cc7105ec31ef75475526446b6eadfac8e2ebbbbd9ce44f4a11f893a",
+   "native_symbol": "_ml_stack_remaining",
+   "evidence": "Current thread kernel stack top at +0x18, stack bottom = top - 0x4000; if sp is on the kernel stack returns sp - bottom else uses the interrupt stack at cpu_data +0xe8, identical logic to native ml_stack_remaining. Callers: IOCryptoAcceleratorFamily. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a8aec0c",
+   "original_size": 88,
+   "original_sha256": "f5791804347e44b390c3daff8e5782ef0d68ee23bc94d183d539752a60cd81a5",
+   "native_symbol": "_vfs_vnodecovered_noblock",
+   "evidence": "Authenticates mnt_vnodecovered at +0x38 (PAC discriminator 0x7e60), calls bound _vnode_getwithref_noblock and returns the vnode or NULL; native body identical apart from the explicit xpacd check. Only native candidate between bound _vfs_vnodecovered and _vfs_setdevvp. Callers: sandbox. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a8b38bc",
+   "original_size": 96,
+   "original_sha256": "0ea52812d499d3f8f2f233af2efb0585688106494836e1ed6b524c9482341661",
+   "native_symbol": "_VNOP_STRATEGY",
+   "evidence": "Builds vnop_strategy_args with &vnop_strategy_desc (0xfffffe000b1a9568, vdesc_name string vnop_strategy) and dispatches through the vnode op vector at the descriptor offset, as VNOP_STRATEGY. Lies in the VNOP_* range after bound _VNOP_SETXATTR. Callers: apfs. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000aba05cc",
+   "original_size": 76,
+   "original_sha256": "b08e0cab1cd67ec403f95bdb201910e44c5193ceeaa27e9f3dd04adb85946f85",
+   "native_symbol": "_proc_getexecutablevnode",
+   "evidence": "Authenticates p_textvp (PAC discriminator 0x612c), calls bound _vnode_getwithref, returns the vnode or NULL; native identical apart from the proc offset (0x548 vs 0x5b0) and xpacd check. Precedes the noblock twin. Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000aba0618",
+   "original_size": 76,
+   "original_sha256": "fa8b92243ca1421ba15c3e75bed1168eafafd996bf7849add1d3009e0cf3333d",
+   "native_symbol": "_proc_getexecutablevnode_noblock",
+   "evidence": "As proc_getexecutablevnode but calls bound _vnode_getwithref_noblock; native identical apart from offsets. Callers: sandbox. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000abdb9e4",
+   "original_size": 168,
+   "original_sha256": "d2d49ac97d3a1ee2389c44d7d514cd4a431be01ca597689054ab9318ec15fed7",
+   "native_symbol": "_query_trust_cache",
+   "evidence": "cbz x1 (cdhash) -> 4; builds a code-signing monitor request (type 0xe) with x0/x1, returns the result and copies the trust-cache entry to *x2, as query_trust_cache(query_type, cdhash, result). Native implements the same call over the AMFI trust-cache runtime. Between bound _load_legacy_trust_cache and _load_static_trust_cache, in native order query_trust_cache then query_trust_cache_for_rem. Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000abdba8c",
+   "original_size": 124,
+   "original_sha256": "211aa8e40b784c5ae6253f01ff4506d5d7461af9fb4760b12515a5dcd9af71ad",
+   "native_symbol": "_query_trust_cache_for_rem",
+   "evidence": "cbz x0 then a monitor request of type 0xf, the entry after query_trust_cache in the same native order. Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000abdcb64",
+   "original_size": 8,
+   "original_sha256": "31810dbf69a73473239d05dcf946fa89a204c454fb62c7809920cf593a8462b8",
+   "native_symbol": "_set_compilation_service_cdhash",
+   "evidence": "bti c; b to the implementation, the first of two 8-byte forwarders between bound _garbage_collect_provisioning_profiles and _set_local_signing_public_key; native has exactly set_compilation_service_cdhash then match_compilation_service_cdhash as 8-byte forwarders there. Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000abdcb6c",
+   "original_size": 8,
+   "original_sha256": "93a807cf18e6192079b3538345582d68b53a881fe0a67849757d4ba466ebf285",
+   "native_symbol": "_match_compilation_service_cdhash",
+   "evidence": "Second 8-byte forwarder of the pair (see set_compilation_service_cdhash). Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000abdcc14",
+   "original_size": 76,
+   "original_sha256": "d25f97e31ae91009ce6c5dbebab15ad4d460efbb80495c5b46626fb2089e28fe",
+   "native_symbol": "_unrestrict_local_signing_cdhash",
+   "evidence": "Sends one code-signing monitor request (type 0x1c) carrying x0 and returns nothing, the first function after bound _get_local_signing_public_key as native unrestrict_local_signing_cdhash, which is an empty void function in a build without a monitor. Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000ae291e4",
+   "original_size": 304,
+   "original_sha256": "07ce650f76f7c25823586280a4f7bfd8dcc68d743d87cf1316d9b8e171b08385",
+   "native_symbol": "__ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_",
+   "evidence": "Takes the IOReporter spin lock at this+0x80 with interrupts masked, the same lock field as native IOReporter::updateReport, and lies between bound IOReporter::updateAllReports and IOReporter::addChannel; the other native candidate, IOReporter::initialize, takes no lock. Callers: AppleARMPlatform. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
   }
  ],
  "data": [
