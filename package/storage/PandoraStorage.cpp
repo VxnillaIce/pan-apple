@@ -36,16 +36,20 @@
 #include <pexpert/device_tree.h>
 #include <libkern/crypto/sha2.h>
 #include <IOKit/IOBSD.h>
+#include <IOKit/IODeviceTreeSupport.h>
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pandora_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 extern "C" void pandora_storage_block_init(void) __asm__("__GLOBAL__sub_I_PandoraStorage.cpp");
+// UniXNU RamBlock (NativeRamBlock.cpp, in this archive): the RAM Data disk, registered with these classes.
+extern "C" void pandora_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
 extern "C" uint64_t pandora_unixnu_blocks(void);
 extern "C" int pandora_unixnu_read(uint64_t lba, uint32_t count, void *out);
 extern "C" void pandora_storage_start(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
 extern "C" int native_verified_block_root_authorized(dev_t device);
 extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
+extern "C" int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]);
 
 static const OSMetaClass *storageParent;
 
@@ -88,6 +92,8 @@ class PandoraUfsBlock : public IOBlockStorageDevice {
 public:
   bool configure(uint64_t base, uint64_t count, const char *name, const uint8_t *table);
   bool isVerified() const { return hashes != nullptr; }
+  // SHA-384 identity of this window's verified content (see native_verified_block_manifest_sha384).
+  void identity(const char *uuid, uint8_t digest[48]) const;
   bool start(IOService *provider) override;
   void free() override;
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -270,6 +276,24 @@ static const uint8_t *window_hashes(const uint8_t *table, unsigned size, const W
   return nullptr;
 }
 
+// Domain, window name (16 bytes), first block, block count, the whole verified SHA-256 piece list and the volume UUID:
+// the exact content every read of the window is checked against. An owner identity, not an Apple-signed manifest.
+void PandoraUfsBlock::identity(const char *uuid, uint8_t digest[48]) const
+{
+  static const char domain[] = "PandoraStorage.VerifiedWindow.v1";
+  char name[16] = {};
+  strlcpy(name, product, sizeof(name));
+  SHA384_CTX context;
+  SHA384_Init(&context);
+  SHA384_Update(&context, domain, sizeof(domain));
+  SHA384_Update(&context, name, sizeof(name));
+  SHA384_Update(&context, &first, sizeof(first));
+  SHA384_Update(&context, &blocks, sizeof(blocks));
+  SHA384_Update(&context, hashes, (blocks / kPieceBlocks) * 32);
+  SHA384_Update(&context, uuid, strlen(uuid));
+  SHA384_Final(digest, &context);
+}
+
 // The verified window under an IOMedia (walking providers), or null.
 static PandoraUfsBlock *verified_window_of(IOService *media)
 {
@@ -305,6 +329,36 @@ extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *devi
   return found;
 }
 
+// offline-owner-boot-manifest.patch (XNU_OWNER_BOOT_MANIFEST): the SHA-384 identity of the verified window holding
+// `device`, when that device is the only IOMedia with its BSD number and carries volume `uuid`; 0 (digest zeroed) otherwise.
+extern "C" int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48])
+{
+  if (!digest) return 0;
+  bzero(digest, 48);
+  if (!uuid || strlen(uuid) != 36) return 0;
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSIterator *iterator = matching ? IOService::getMatchingServices(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  unsigned matches = 0;
+  PandoraUfsBlock *window = nullptr;
+  while (iterator) {
+    IOService *media = OSDynamicCast(IOService, iterator->getNextObject());
+    if (!media) break;
+    OSNumber *bmaj = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+    OSNumber *bmin = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+    if (!bmaj || !bmin || makedev(bmaj->unsigned32BitValue(), bmin->unsigned32BitValue()) != device) continue;
+    matches++;
+    OSString *id = OSDynamicCast(OSString, media->getProperty("UUID"));
+    window = id && id->isEqualTo(uuid) ? verified_window_of(media) : nullptr;
+  }
+  OSSafeReleaseNULL(iterator);
+  int ok = matches == 1 && window;
+  if (ok) window->identity(uuid, digest);
+  printf("PANDORA STORAGE: manifest identity of device %d,%d (%s): %s\n", major(device), minor(device), uuid,
+         ok ? "from its verified window" : "refused");
+  return ok;
+}
+
 // bsd_init (offline-owner-root-binding-audit.patch, XNU_OWNER_ROOT_TRUST) and the SystemOS mount: 1 when `device` is a
 // media object on a verified window (every read SHA-256 checked). bsd_init and the SystemOS mount also require the
 // mount to be read-only; bsd_init picks the root by its volume UUID (EC9BF0DA, the OS window).
@@ -330,6 +384,30 @@ extern "C" int native_verified_block_root_authorized(dev_t device)
          verdict ? "is on a verified window: owner binding accepts it (if mounted read-only)" :
                    "is not on a verified window: owner binding refuses it");
   return verdict;
+}
+
+// The Data seed the image builder placed in /chosen/memory-map (PackedRAMDisk): UniXNU's NativeRamBlock serves it from RAM
+// for the scratch Data mount (offline-owner-systemos-mount.patch, XNU_OWNER_DATA_MOUNT). Volatile: no store hooks
+// (native_ufs_store_*) are defined, so nothing is written to the phone's storage. No seed, no disk.
+static void start_data_disk(IOService *provider)
+{
+  IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+  const bool seed = map && (map->getProperty("PackedRAMDisk") || map->getProperty("RAMDisk"));
+  OSSafeReleaseNULL(map);
+  if (!seed) {
+    printf("PANDORA STORAGE: no Data seed in /chosen/memory-map\n");
+    return;
+  }
+  IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
+  const char *step = !disk ? "alloc" : !disk->init() ? "init" : !disk->attach(provider) ? "attach" :
+                     !disk->start(provider) ? "start" : nullptr;
+  if (step) {
+    printf("PANDORA STORAGE: Data disk %s failed\n", step);
+    if (disk && step[0] == 's') disk->detach(provider);
+    OSSafeReleaseNULL(disk);
+    return;
+  }
+  printf("PANDORA STORAGE: Data disk started (RAM, volatile)\n");
 }
 
 extern "C" void pandora_storage_start(void)
@@ -366,6 +444,7 @@ extern "C" void pandora_storage_start(void)
   }
   pandora_storage_base_init();
   pandora_storage_block_init();
+  pandora_storage_ram_init();
   status = OSMetaClass::postModLoad(handle);
   if (status != kOSReturnSuccess) {
     printf("PANDORA STORAGE: class registration failed 0x%x\n", status);
@@ -454,6 +533,7 @@ extern "C" void pandora_storage_start(void)
            win.blocks, hashes ? ", every read SHA-256 checked" : "");
   }
   if (sb) IOFreeAligned(sb, kBlock);
+  start_data_disk(provider);
   provider->release();
   printf("PANDORA STORAGE: %u of %u windows published\n", published, count);
 }

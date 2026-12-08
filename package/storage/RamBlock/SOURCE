@@ -1,0 +1,3 @@
+UniXNU RamBlock, https://github.com/UniXNU/RamBlock.git revision 00a6e5dd6bb1709e817e13daec7986308cfb6d0f (components.toml pin),
+unchanged. Compiled into the Pandora storage archive by scripts/build-pandora-storage.py (as UniXNU build-sheng-source-storage.py
+does): the RAM Data disk for the scratch Data mount. Volatile here: no native_ufs_store_* hooks are defined.

@@ -63,7 +63,10 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     includes = ['-I', str(out / 'headers/include')]
     objcopy = shutil.which('llvm-objcopy') or 'llvm-objcopy'
     objects, inputs = [], {}
-    for source in (base, driver):
+    # UniXNU RamBlock: the RAM Data disk (as build-sheng-source-storage.py); its class registers with these classes.
+    # Vendored unchanged at the UniXNU pin (package/storage/RamBlock/SOURCE).
+    ram = device / 'package/storage/RamBlock/NativeRamBlock.cpp'
+    for source in (base, driver, ram):
         output = out / (source.stem + '.o')
         command = build.compile_command(cpp, source, output, includes, [])
         if source == base:
@@ -85,7 +88,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     slot.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(archive, slot)
     nm = subprocess.run(['xcrun', 'nm', '-g', archive], text=True, stdout=subprocess.PIPE).stdout
-    for symbol in ('_pandora_storage_start', '__GLOBAL__sub_I_PandoraStorage.cpp', '__GLOBAL__sub_I_IOBlockStorageDevice.cpp'):
+    for symbol in ('_pandora_storage_start', '__GLOBAL__sub_I_PandoraStorage.cpp', '__GLOBAL__sub_I_IOBlockStorageDevice.cpp',
+                   '__GLOBAL__sub_I_NativeRamBlock.cpp', '_native_ram_block_volume_seed'):
         if symbol not in nm:
             raise SystemExit(f'{symbol} missing from {archive}')
     (out / 'report.json').write_text(json.dumps(dict(archive=str(archive), sources=inputs, headers=header_report,

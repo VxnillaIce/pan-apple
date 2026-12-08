@@ -26,3 +26,11 @@ CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="EC9BF0DA-59A1-45AD-8488-E9A736C65655"
 # SystemOS volume is union-mounted read-only over / (as sheng_ipados27_defconfig) instead of at /private/preboot (b17:
 # "not on process' root volume nor preboot volume", launchd could not load libSystem).
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+# Scratch Data (b19: tzinit exit 30, /private/var read-only): UniXNU RamBlock serves a packed APFS Data seed from
+# /chosen/memory-map PackedRAMDisk (volatile, RAM only) and the kernel mounts it read-write at /private/var before
+# launchd. The seed is out/ios27/data-seed/data.dbr (make_data_seed_linux.py: the OS volume's /private/var template,
+# skip-Setup preferences, 64 GiB sparse container). BOOT_MANIFEST publishes the owner identity of the two verified windows.
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="D33B40CE-B0B8-49AC-82E5-E4F6AF88EF76"
