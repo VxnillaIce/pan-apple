@@ -193,6 +193,54 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+# Optional hooks of drivers this board does not have yet (sheng links them from Adreno740, its GPU trace kit and ShengUfs's DPU
+# scanout). The driver declares them weak and tests their addresses, keeping its CPU-only path when they are absent; but a static
+# kernel link cannot leave a weak import undefined, and the driver calls them with BL, which cannot reach an absolute 0. So the
+# driver is compiled again, with the same command, from a copy in which each absent hook is a null constant pointer behind a
+# macro: its address folds to null at compile time and the guarded calls are removed. The original source is not changed.
+ABSENT_SRC = OUT / 'absent-src'
+ABSENT_SRC.mkdir(exist_ok=True)
+GOP = ROOT / 'drivers/GopFramebuffer'
+
+
+def absent(text, declaration, name, null_pointer):
+    """Replace the one weak declaration of NAME by NULL_POINTER (a null constant NAME_absent) and a macro naming it."""
+    require(text.count(declaration) == 1, f'absent hook declaration of {name}')
+    return text.replace(declaration, f'{null_pointer}\n#define {name} (*{name}_absent)')
+
+
+driver_text = (GOP / 'NativeLegacyDisplay.cpp').read_text()
+for name, ret, params in (
+        ('native_adreno_fences', 'bool', 'uint32_t *submitted,uint32_t *retired'),
+        ('native_adreno_fences_detail', 'bool', 'uint32_t *,uint32_t *,uint32_t *'),
+        ('native_adreno_surface_fence', 'bool',
+         'uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info'),
+        ('native_adreno_register_display_wake', 'void', 'void (*cb)(void *ctx),void *ctx'),
+        ('native_adreno_arm_display_watch', 'void', 'uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface'),
+        ('native_adreno_disarm_display_watch', 'void', 'void'),
+        ('native_ufs_dpu_map', 'uint32_t', 'unsigned slot,const uint64_t *pages,unsigned count')):
+    driver_text = absent(driver_text, f'extern "C" {ret} {name}({params}) __attribute__((weak_import));', name,
+                         f'static {ret} (*const {name}_absent)({params})=nullptr;')
+driver_text = absent(driver_text, 'extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));',
+                     'native_ufs_dpu_state', 'static volatile uint32_t *const native_ufs_dpu_state_absent=nullptr;')
+trace_text = (GOP / 'NativeGpuTrace.h').read_text()
+trace_text = absent(trace_text, 'int native_gpu_trace_enabled(void) NATIVE_GPU_TRACE_LINK;', 'native_gpu_trace_enabled',
+                    'static int (*const native_gpu_trace_enabled_absent)(void)=nullptr;')
+trace_text = absent(trace_text, 'void native_gpu_trace_record(uint32_t event,uint32_t pid,const uint64_t *values,uint32_t count) '
+                    'NATIVE_GPU_TRACE_LINK;', 'native_gpu_trace_record',
+                    'static void (*const native_gpu_trace_record_absent)(uint32_t,uint32_t,const uint64_t *,uint32_t)=nullptr;')
+require('weak_import' not in driver_text, 'every absent hook rewritten')
+(ABSENT_SRC / 'NativeLegacyDisplay.cpp').write_text(driver_text)
+(ABSENT_SRC / 'NativeGpuTrace.h').write_text(trace_text)
+driver_command = json.loads((OUT / 'compile-command.json').read_text())
+require(driver_command.count(str(GOP / 'NativeLegacyDisplay.cpp')) == 1, 'driver compile command names the driver source once')
+driver_command = [str(ABSENT_SRC / 'NativeLegacyDisplay.cpp') if a == str(GOP / 'NativeLegacyDisplay.cpp') else a
+                  for a in driver_command] + ['-I', str(GOP)]
+(ABSENT_SRC / 'compile-command.json').write_text(json.dumps(driver_command, indent=2) + '\n')
+driver_record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
+                           .read_text().strip().rstrip(','))
+run(driver_command, cwd=driver_record['directory'])
+print('NativeLegacyDisplay: compiled again with the absent hooks folded to null')
 
 
 
@@ -368,15 +416,6 @@ extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
 '''.replace('REQUEST_LAYOUT', ','.join(str(R[k]) for k in ('rect0', 'rect1', 'masks', 'options', 'dims', 'surfaces'))))
 compile_cpp(support, OUT / 'PandoraDisplaySupport.o')
-# Optional hooks of the drivers this board does not have yet (sheng links them from Adreno740, its GPU trace kit and ShengUfs's
-# DPU scanout). The driver tests their addresses (weak imports) and keeps its CPU-only path when they are absent; a static kernel
-# link cannot leave a weak import undefined, so they are absolute 0. XnuPrelink only rewrites absolute *.original adapters.
-# All weak imports of NativeLegacyDisplay.cpp, NativeGOPPresenter.cpp and the probe that nothing in this kernel defines.
-ABSENT = ('_native_adreno_surface_fence', '_native_adreno_fences', '_native_adreno_fences_detail',
-          '_native_adreno_register_display_wake', '_native_adreno_arm_display_watch', '_native_adreno_disarm_display_watch',
-          '_native_gpu_trace_enabled', '_native_gpu_trace_record', '_native_ufs_dpu_map', '_native_ufs_dpu_state')
-(OUT / 'absent-hooks.S').write_text(''.join(f'.globl {n}\n.set {n}, 0\n' for n in ABSENT))
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'absent-hooks.S', '-o', OUT / 'absent-hooks.o'])
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
 gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
@@ -385,8 +424,11 @@ run([objcopy, '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__G
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-     OUT / 'PandoraDisplayProbe.o', OUT / 'PandoraDisplaySupport.o', OUT / 'absent-hooks.o', gop_late])
+     OUT / 'PandoraDisplayProbe.o', OUT / 'PandoraDisplaySupport.o', gop_late])
 nm = run(['xcrun', 'nm', '-g', archive], text=True)
+undefined = run(['xcrun', 'nm', '-u', archive], text=True)
+require(not any(h in undefined for h in ('_native_adreno_', '_native_gpu_trace_', '_native_ufs_dpu_')),
+        'no reference to an absent hook is left in the archive')
 for symbol in ('_native_legacy_display_probe', '_native_legacy_display_late_probe', '__GLOBAL__sub_I_NativeLegacyDisplay.cpp',
                '__GLOBAL__sub_I_NativeGOPPresenter.cpp', '_native_legacy_display_allocate'):
     require(symbol in nm, f'{symbol} in {archive.name}')
