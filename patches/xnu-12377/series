@@ -7,3 +7,4 @@ pandora-fbcon.patch
 pandora-pmgr-nub.patch
 pandora-storage-hook.patch
 pandora-shared-region-size.patch
+pandora-ce-stack-probe.patch

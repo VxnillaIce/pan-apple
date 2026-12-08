@@ -1,0 +1,47 @@
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -2891,6 +2891,43 @@
+ 	ret
+ #endif /* CONFIG_SPTM && (DEVELOPMENT || DEBUG) */
+ 
++/*
++ * Pandora: stack probe for the prelinked CoreEntitlements DER walker in AMFI. The original walker bounds its
++ * recursion with (sp & (PAGE_SIZE - 1)) >= 128, which assumes one kernel stack page; with 4 KiB pages the
++ * kernel stack spans several pages and that test fails whenever SP is just above a page boundary. The prelink
++ * replaces only that computation with a BL here and keeps the original CMP #0x80 and failure branch.
++ * Returns in x8 the usable bytes below SP on the current thread's kernel stack or this CPU's interrupt stack
++ * (0 on any other stack). Clobbers only x8, x9, x16 and x17 and builds no frame: the caller has saved its
++ * return address, and may be close to the bottom of its stack. Same contract as UniXNU elden's probe.
++ */
++	.text
++	.align 2
++	.globl EXT(unixnu_ce_stack_remaining)
++	.no_dead_strip EXT(unixnu_ce_stack_remaining)
++LEXT(unixnu_ce_stack_remaining)
++	mrs		x16, TPIDR_EL1
++	cbz		x16, 2f
++	mov		x17, sp
++	ldr		x9, [x16, TH_KERNEL_STACK]
++	cbz		x9, 1f
++	sub		x8, x17, x9
++	adrp	x9, EXT(kernel_stack_size)@page
++	ldr		x9, [x9, EXT(kernel_stack_size)@pageoff]
++	cmp		x8, x9
++	b.lo	3f
++1:
++	ldr		x9, [x16, ACT_CPUDATAP]
++	cbz		x9, 2f
++	ldr		x9, [x9, CPU_INTSTACK_TOP]
++	sub		x9, x9, INTSTACK_SIZE_NUM
++	sub		x8, x17, x9
++	cmp		x8, INTSTACK_SIZE_NUM
++	b.lo	3f
++2:
++	mov		x8, xzr
++3:
++	ret
++
+ /* ARM64_TODO Is globals_asm.h needed? */
+ //#include	"globals_asm.h"
+ 
