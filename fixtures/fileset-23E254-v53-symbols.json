@@ -822,6 +822,34 @@
    "original_sha256": "07ce650f76f7c25823586280a4f7bfd8dcc68d743d87cf1316d9b8e171b08385",
    "native_symbol": "__ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_",
    "evidence": "Takes the IOReporter spin lock at this+0x80 with interrupts masked, the same lock field as native IOReporter::updateReport, and lies between bound IOReporter::updateAllReports and IOReporter::addChannel; the other native candidate, IOReporter::initialize, takes no lock. Callers: AppleARMPlatform. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000abdc098",
+   "original_size": 240,
+   "original_sha256": "8b9d553020ff35f6da0ab047c46b1b1f381c8740b1f2b14ae0a0757b299e19b3",
+   "native_symbol": "_code_signing_configuration",
+   "evidence": "Computes the code-signing configuration once (acquire load of a set flag, release store when done), then writes the monitor type to *x0 and the config bits to *x1 when non-NULL, the same ABI and once-latch as native code_signing_configuration (cs_config_set). Original stores monitor type 2; native reports its own (none). Only native candidate between bound _code_signing_deallocate and _disable_code_signing_feature. Callers: AppleMobileFileIntegrity, AppleImage4. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a820180",
+   "original_size": 8,
+   "original_sha256": "224d4df0836ae187285a713f6eab38d506f106d5205135a58ab1548d5684fce9",
+   "native_symbol": "_cpu_broadcast_xcall",
+   "evidence": "bti c; b to the adjacent broadcast body, exactly the native cpu_broadcast_xcall forwarder to cpu_broadcast_xcall_internal; the body saves the same argument registers and walks topology_info CPUs. Between bound _cpu_doshutdown and _cpu_signal_internal. Callers: ApplePMGR. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a6f6ab0",
+   "original_size": 16,
+   "original_sha256": "51fd78ef44ed5320dc061e6a84784ce885d8fe2415ca14cfd0bf4c983dbd70a3",
+   "native_symbol": "_task_is_app_suspended",
+   "evidence": "ldrb from the task, and #1, ret; native task_is_app_suspended is the same three instructions (offset 0x402 vs 0x5c1), and the next original function has the task_release shape (lock, active check, release_locked, 0/4/5), as in native order task_is_app_suspended, task_release. Callers: IOHIDFamily. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
+  },
+  {
+   "original": "0xfffffe000a6f68b4",
+   "original_size": 32,
+   "original_sha256": "233674abdbde46a4055c19aef581d38f987a6659bf97b0f2218ee258f3d20e09",
+   "native_symbol": "_task_set_cs_auxiliary_info",
+   "evidence": "cbz x0 -> 4; stores x1 into the task (offset 0x680 vs native 0x828) and returns 0: instruction-for-instruction native task_set_cs_auxiliary_info. Callers: AppleMobileFileIntegrity. Reviewed 2026-12-09 against the CI native kernel (run 48090361574) for the 23E254 prelink stub list."
   }
  ],
  "data": [
