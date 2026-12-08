@@ -722,6 +722,36 @@
    "native_symbol": "_gIOAllCPUInitializedKey",
    "addend": 0,
    "evidence": "IOService::initialize stores the OSSymbol made from \"IOAllCPUInitialized\" here (store after withCStringNoCopy at +0x880). Source: iokit/Kernel/IOService.cpp gIOAllCPUInitializedKey. Ported from fixture fileset-23F84-symbols.json (iPad17,1-4 iPadOS 26.5.2 kernelcache 0f7d50ac...) to iPhone18,1 23E254 (iOS 26.4.1) by port_fixture.py: 1 paired referencing functions agree; 23F84 original 0xfffffe000b3773d0."
+  },
+  {
+   "original": "0xfffffe0007d8f9f0",
+   "native_symbol": "__ZN9IOService9metaClassE",
+   "addend": 0,
+   "evidence": "Constant slot in __DATA_CONST whose chained pointer targets 0xfffffe000b23ece8, the object that OSMetaClass::OSMetaClass (0xfffffe000ad07480, matched by reference order) constructs with class name \"IOService\" and superclass object 0xfffffe000b23cc90 (call at 0xfffffe000ad9d86c). Lies between the matched OSNumber::metaClass (0xfffffe0007d8f9e0) and kOSBooleanFalse (0xfffffe0007d8fa00), 8 bytes before the OSString slot as in 24A446. Referenced by 9 root kexts. Reviewed 2026-12-08 for iPhone18,1 23E254 (iOS 26.4.1)."
+  },
+  {
+   "original": "0xfffffe0007d8f9f8",
+   "native_symbol": "__ZN8OSString9metaClassE",
+   "addend": 0,
+   "evidence": "Constant slot in __DATA_CONST whose chained pointer targets 0xfffffe000b23c3c0, the object that OSMetaClass::OSMetaClass (0xfffffe000ad07480) constructs with class name \"OSString\" and superclass object 0xfffffe000b23ec48 (call at 0xfffffe000ad44690). Next to the IOService slot, between OSNumber::metaClass and kOSBooleanFalse, as in 24A446. Referenced by 14 root kexts. Reviewed 2026-12-08 for iPhone18,1 23E254 (iOS 26.4.1)."
+  },
+  {
+   "original": "0xfffffe000b1a9070",
+   "native_symbol": "_vnop_getnamedstream_desc",
+   "addend": 0,
+   "evidence": "vnodeop_desc with vdesc_name at +8 pointing to the unique string vnop_getnamedstream (0xfffffe000706b7be); the ported _vnop_write_desc and _vnop_setlabel_desc in the same array read back their own names the same way. Referenced by com.apple.filesystems.apfs. Reviewed 2026-12-08 for iPhone18,1 23E254 (iOS 26.4.1)."
+  },
+  {
+   "original": "0xfffffe000b1a90b0",
+   "native_symbol": "_vnop_makenamedstream_desc",
+   "addend": 0,
+   "evidence": "vnodeop_desc with vdesc_name at +8 pointing to the unique string vnop_makenamedstream (0xfffffe000706b7d2), 0x40 after _vnop_getnamedstream_desc. Referenced by com.apple.filesystems.apfs. Reviewed 2026-12-08 for iPhone18,1 23E254 (iOS 26.4.1)."
+  },
+  {
+   "original": "0xfffffe000b1a90f0",
+   "native_symbol": "_vnop_removenamedstream_desc",
+   "addend": 0,
+   "evidence": "vnodeop_desc with vdesc_name at +8 pointing to the unique string vnop_removenamedstream (0xfffffe000706b7e7), 0x40 after _vnop_makenamedstream_desc. Referenced by com.apple.filesystems.apfs. Reviewed 2026-12-08 for iPhone18,1 23E254 (iOS 26.4.1)."
   }
  ]
 }
