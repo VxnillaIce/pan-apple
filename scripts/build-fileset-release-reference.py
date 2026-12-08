@@ -132,23 +132,6 @@ def sync_source(src, dst, transform):
     return changed
 
 
-def adopt_workspace(build_root, mode, stable, output):
-    """Rename the newest workspace of the earlier layout (keyed on every input) whose stable inputs match, so its
-    objects are reused instead of starting from nothing."""
-    candidates = []
-    for directory in build_root.glob(f'{mode}-*'):
-        try:
-            saved = json.loads((directory / 'inputs.json').read_text())
-        except (OSError, ValueError):
-            continue
-        if all(saved.get(name) == value for name, value in stable.items()) and (directory / 'source').is_dir():
-            candidates.append(((directory / 'inputs.json').stat().st_mtime, str(directory)))
-    if candidates:
-        newest = Path(max(candidates)[1])
-        newest.rename(output)
-        print(f'reference workspace {output.name} adopted from {newest.name}', flush=True)
-
-
 def prune_workspaces(build_root, mode, keep):
     """Other workspaces of this mode only grow the CI cache: remove them."""
     for directory in build_root.glob(f'{mode}-*'):
@@ -202,11 +185,16 @@ def main():
     # files) recompiles just what they affect. A source change used to start a new workspace and a full LTO build.
     stable = {name: inputs[name] for name in ('mode', 'target', 'versions', 'compiler', 'environment')}
     key = hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
-    output = build_root / f'{mode}-{key[:16]}'
-    if not output.exists():
-        adopt_workspace(build_root, mode, stable, output)
+    # The workspace keeps one path per mode: XNU's makefiles, link file lists and dependency files record absolute
+    # paths, so a renamed workspace links against objects that are no longer there. The key lives inside it.
+    output = build_root / f'{mode}-workspace'
+    stamp = output / 'workspace-key'
+    if output.exists() and (not stamp.is_file() or stamp.read_text() != key):
+        shutil.rmtree(output)
+        print(f'reference workspace {output.name}: compiler or environment changed, starting again', flush=True)
     prune_workspaces(build_root, mode, output)
     output.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(key)
     (output / 'inputs.json').write_text(json.dumps(inputs, indent=2) + '\n')
     source = output / 'source'
     record = output / 'omitted-unavailable-forced-exports.json'
