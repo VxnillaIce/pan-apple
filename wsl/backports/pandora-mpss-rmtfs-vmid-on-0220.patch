@@ -1,0 +1,28 @@
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -890,20 +890,20 @@
+ 	((volatile uint64_t *)page)[0] = pa;
+ 	((volatile uint64_t *)page)[1] = size;
+ 	*(volatile uint32_t *)(page + 64) = 3u;             /* source: HLOS */
+-	/* 3 destination entries (24 bytes each = 72 bytes): HLOS (3), MSS_MSA (15), NAV (0x2b) rw */
++	/* 2 destination entries (24 bytes each = 48 bytes): HLOS (3) + MSS_MSA (15) rw.
++	 * Pandora Android FDT qcom,rmtfs_sharedmem@0 has qcom,client-id = <1> and no qcom,vm-nav-path;
++	 * passing VMID_NAV (0x2b) returned a0=-2 a1=0x56 in k89d. */
+ 	*(volatile uint32_t *)(page + 128 + 0)  = 3u;
+ 	*(volatile uint32_t *)(page + 128 + 4)  = 6u;
+ 	*(volatile uint32_t *)(page + 128 + 24) = 15u;
+ 	*(volatile uint32_t *)(page + 128 + 28) = 6u;
+-	*(volatile uint32_t *)(page + 128 + 48) = 0x2bu;
+-	*(volatile uint32_t *)(page + 128 + 52) = 6u;
+ 	((volatile uint64_t *)(page + 240))[0] = 4;         /* source list size */
+ 	((volatile uint64_t *)(page + 240))[1] = ppa + 128; /* dest list */
+-	((volatile uint64_t *)(page + 240))[2] = 72;        /* 3 * 24 bytes */
++	((volatile uint64_t *)(page + 240))[2] = 48;        /* 2 * 24 bytes */
+ 	((volatile uint64_t *)(page + 240))[3] = 0;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	scm_smc(SCM_FN(0x0c, 0x16), 0x1117, ppa, 16, ppa + 64, ppa + 240, &r);
+-	printf("PANDORA MPSS RMTFS: assign %#llx+%#llx HLOS -> HLOS+MSS_MSA+NAV rw -> a0 %#llx a1 %#llx\n",
++	printf("PANDORA MPSS RMTFS: assign %#llx+%#llx HLOS -> HLOS+MSS_MSA rw -> a0 %#llx a1 %#llx\n",
+ 	    pa, size, r.a0, r.a1);
+ 	return r.a0 || r.a1 ? EIO : 0;
+ }
