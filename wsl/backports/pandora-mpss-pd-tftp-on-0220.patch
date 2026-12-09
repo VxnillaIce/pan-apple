@@ -1,0 +1,1094 @@
+# k91: Cellular QMI SERVREG_LOC (pd-mapper svc=64) + QRTR TFTP (svc=4096)
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -140,6 +140,8 @@ bsd/dev/pagani_bt/BtStandIn.c		standard
+ bsd/dev/radio/PandoraQrtr.c		standard
+ bsd/dev/radio/PandoraRamStore.c		standard
+ bsd/dev/radio/PandoraRmtfs.c		standard
++bsd/dev/radio/PandoraPdMapper.c		standard
++bsd/dev/radio/PandoraTftp.c		standard
+ bsd/dev/pandora_amp.c			standard
+ bsd/dev/pandora_selftest.c		standard
+ bsd/dev/pandora_adsp.c			standard
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+--- a/bsd/dev/pandora_adsp.c	2026-12-10 02:06:13.904280441 +0800
++++ b/bsd/dev/pandora_adsp.c	2026-12-10 02:10:46.535445440 +0800
+@@ -53,6 +53,8 @@
+ #include "qcom/QcomGlink.h"
+ #include "radio/PandoraQrtr.h"
+ #include "radio/PandoraRmtfs.h"
++#include "radio/PandoraPdMapper.h"
++#include "radio/PandoraTftp.h"
+ #include "qcom/ShengGpr.h"
+ #include "qcom/FatVolume.h"
+ #include "pandora_battery.h"
+@@ -1722,6 +1724,180 @@
+ 	}
+ }
+ 
++/* ---- MPSS QMI SERVREG_LOC (pd-mapper, svc=64) & QRTR TFTP (svc=4096) (k91) -------------- */
++
++static PandoraPdMapper mp_pdm;
++static uint32_t        mp_pdm_port;
++static uint32_t        mp_pdm_shown_req;
++
++static void
++mp_pdm_rx(void *ctx, uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t length)
++{
++	(void)ctx;
++	uint8_t resp[PANDORA_PDM_MAX_RESP];
++	uint32_t rlen = pandora_pdm_handle(&mp_pdm, data, length, resp, sizeof(resp));
++	if (rlen > 0u) {
++		int rc = pandora_qrtr_send(&mp_qrtr, mp_pdm_port, from_node, from_port, resp, rlen);
++		if (rc != PQRTR_OK) {
++			printf("PANDORA MPSS PDM: reply send err=%d\n", rc);
++		}
++	}
++	printf("PANDORA MPSS PDM: req=%u queries=%u pfr=%u last='%s' (%u domains)\n",
++	    mp_pdm.requests, mp_pdm.domain_queries, mp_pdm.pfr_events,
++	    mp_pdm.last_query, mp_pdm.last_matches);
++}
++
++static void
++mp_pdm_setup(void)
++{
++	pandora_pdm_init(&mp_pdm);
++	/* Domain map from Pandora /vendor/modem_firmware/image/modemr.jsn & modemuo.jsn (+ ADSP/CDSP). */
++	(void)pandora_pdm_add(&mp_pdm, "tms/servreg", "msm/modem/root_pd", 180u);
++	(void)pandora_pdm_add(&mp_pdm, "tms/servreg", "msm/modem/oem_pd", 180u);
++	(void)pandora_pdm_add(&mp_pdm, "tms/servreg", "msm/adsp/root_pd", 74u);
++	(void)pandora_pdm_add(&mp_pdm, "tms/servreg", "msm/cdsp/root_pd", 92u);
++	(void)pandora_pdm_add(&mp_pdm, "gps/gps_service", "msm/modem/root_pd", 180u);
++	(void)pandora_pdm_add(&mp_pdm, "oempd/srv1", "msm/modem/oem_pd", 180u);
++	if (pandora_qrtr_open_port(&mp_qrtr, mp_pdm_rx, NULL, &mp_pdm_port) == PQRTR_OK &&
++	    pandora_qrtr_publish(&mp_qrtr, PANDORA_PDM_SERVICE_ID, PANDORA_PDM_VERSION_INST, mp_pdm_port) == PQRTR_OK) {
++		printf("PANDORA MPSS PDM: published svc=64 inst=0x101 port=%u (%u entries)\n",
++		    mp_pdm_port, mp_pdm.entry_count);
++	}
++}
++
++struct mp_tftp_ro_slot {
++	bool used;
++	FatVolume *vol;
++	FatFile f;
++};
++
++static PandoraTftp            mp_tftp;
++static uint32_t               mp_tftp_ctrl_port;
++static uint32_t               mp_tftp_sess_ports[PANDORA_TFTP_MAX_SESSIONS];
++static struct mp_tftp_ro_slot mp_tftp_ro[PANDORA_TFTP_MAX_SESSIONS];
++static uint32_t               mp_tftp_shown_ops;
++
++static int
++mp_tftp_qrtr_send(void *ctx, uint32_t local_port, uint32_t to_node, uint32_t to_port,
++    const uint8_t *data, uint32_t len)
++{
++	(void)ctx;
++	return pandora_qrtr_send(&mp_qrtr, local_port, to_node, to_port, data, len);
++}
++
++static int
++mp_tftp_open_ro(void *ctx, const char *path, uint32_t *out_size, uint32_t *out_handle)
++{
++	(void)ctx;
++	if (!path) return -1;
++	const char *rel = path;
++	while (*rel == '/') rel++;
++	const char *fw_prefix = "readonly/firmware/";
++	size_t plen = strlen(fw_prefix);
++	if (!strncmp(rel, fw_prefix, plen)) {
++		rel += plen;
++	} else {
++		return -1;
++	}
++	if (!*rel) return -1;
++
++	int slot = -1;
++	for (unsigned i = 0; i < PANDORA_TFTP_MAX_SESSIONS; i++) {
++		if (!mp_tftp_ro[i].used) { slot = (int)i; break; }
++	}
++	if (slot < 0) return -1;
++
++	int rc = -1;
++	FatVolume *vol = NULL;
++	FatFile ff;
++	bzero(&ff, sizeof(ff));
++	lck_mtx_lock(&ad_fat_lock);
++	if (mf_fat_state == 1) {
++		if (fat_open(&mf_fat, rel, &ff) == 0 && !ff.directory) {
++			vol = &mf_fat;
++			rc = 0;
++		}
++	}
++	if (rc != 0 && ad_fat_state == 1) {
++		if (fat_open(&ad_fat, rel, &ff) == 0 && !ff.directory) {
++			vol = &ad_fat;
++			rc = 0;
++		}
++	}
++	lck_mtx_unlock(&ad_fat_lock);
++	if (rc != 0) return -1;
++
++	mp_tftp_ro[slot].used = true;
++	mp_tftp_ro[slot].vol = vol;
++	mp_tftp_ro[slot].f = ff;
++	*out_size = ff.size;
++	*out_handle = (uint32_t)slot;
++	return 0;
++}
++
++static int
++mp_tftp_read_ro(void *ctx, uint32_t handle, uint32_t offset, uint8_t *dst, uint32_t len)
++{
++	(void)ctx;
++	if (handle >= PANDORA_TFTP_MAX_SESSIONS || !mp_tftp_ro[handle].used) return -1;
++	lck_mtx_lock(&ad_fat_lock);
++	int err = fat_read(mp_tftp_ro[handle].vol, &mp_tftp_ro[handle].f, offset, dst, len);
++	lck_mtx_unlock(&ad_fat_lock);
++	return err ? -1 : 0;
++}
++
++static void
++mp_tftp_close_ro(void *ctx, uint32_t handle)
++{
++	(void)ctx;
++	if (handle < PANDORA_TFTP_MAX_SESSIONS) {
++		mp_tftp_ro[handle].used = false;
++	}
++}
++
++static void
++mp_tftp_on_event(void *ctx, int is_write, const char *path, int ok, uint32_t size)
++{
++	(void)ctx;
++	printf("PANDORA MPSS TFTP: %s '%s' -> %s (%u bytes)\n",
++	    is_write ? "WRQ" : "RRQ", path ? path : "", ok ? "OK" : "ENOENT", size);
++}
++
++static void
++mp_tftp_ctrl_port_rx(void *ctx, uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t length)
++{
++	(void)ctx;
++	pandora_tftp_ctrl_rx(&mp_tftp, from_node, from_port, data, length);
++}
++
++static void
++mp_tftp_sess_port_rx(void *ctx, uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t length)
++{
++	unsigned idx = (unsigned)(uintptr_t)ctx;
++	pandora_tftp_session_rx(&mp_tftp, idx, from_node, from_port, data, length);
++}
++
++static void
++mp_tftp_setup(void)
++{
++	pandora_tftp_init(&mp_tftp, mp_tftp_qrtr_send, mp_tftp_open_ro, mp_tftp_read_ro,
++	    mp_tftp_close_ro, mp_tftp_on_event, NULL);
++	if (pandora_qrtr_open_port(&mp_qrtr, mp_tftp_ctrl_port_rx, NULL, &mp_tftp_ctrl_port) != PQRTR_OK) {
++		return;
++	}
++	for (unsigned i = 0; i < PANDORA_TFTP_MAX_SESSIONS; i++) {
++		if (pandora_qrtr_open_port(&mp_qrtr, mp_tftp_sess_port_rx, (void *)(uintptr_t)i,
++		        &mp_tftp_sess_ports[i]) != PQRTR_OK) {
++			mp_tftp_sess_ports[i] = 0u;
++		}
++	}
++	pandora_tftp_set_ports(&mp_tftp, mp_tftp_ctrl_port, mp_tftp_sess_ports);
++	if (pandora_qrtr_publish(&mp_qrtr, PANDORA_TFTP_SERVICE_ID, PANDORA_TFTP_VERSION_INST, mp_tftp_ctrl_port) == PQRTR_OK) {
++		printf("PANDORA MPSS TFTP: published svc=4096 v1 port=%u (sessions %u..%u)\n",
++		    mp_tftp_ctrl_port, mp_tftp_sess_ports[0], mp_tftp_sess_ports[PANDORA_TFTP_MAX_SESSIONS - 1u]);
++	}
++}
++
+ static int
+ mp_qrtr_tx(void *ctx, const uint8_t *frame, uint32_t length)
+ {
+@@ -1782,6 +1958,8 @@
+ 		pandora_qrtr_init(&mp_qrtr, mp_qrtr_tx, NULL);
+ 		pandora_qrtr_set_events(&mp_qrtr, mp_qrtr_on_server, mp_qrtr_on_lookup, NULL);
+ 		mp_rmtfs_setup();
++		mp_pdm_setup();
++		mp_tftp_setup();
+ 		mp_ipcrtr = qcom_glink_channel_intents(&ed_mpss.gl, "IPCRTR", groups,
+ 		    (unsigned)(sizeof(groups) / sizeof(groups[0])), mp_ipcrtr_buf, &client, NULL, 1);
+ 		printf("PANDORA MPSS QRTR: channel IPCRTR %s (10 intents: 0x800x5 0x2000x3 0x4400x2)\n",
+@@ -1804,6 +1982,18 @@
+ 			    mp_rmtfs.requests, mp_rmtfs.reads, mp_rmtfs.sectors_read,
+ 			    mp_rmtfs.writes, mp_rmtfs.sectors_written, mp_rmtfs.refused);
+ 		}
++		if (mp_pdm_port != 0u && (force_log || mp_pdm.requests != mp_pdm_shown_req)) {
++			mp_pdm_shown_req = mp_pdm.requests;
++			printf("PANDORA MPSS PDM: req=%u queries=%u pfr=%u unk=%u\n",
++			    mp_pdm.requests, mp_pdm.domain_queries, mp_pdm.pfr_events, mp_pdm.unknown_msgs);
++		}
++		uint32_t tftp_ops = mp_tftp.rrq_count + mp_tftp.wrq_count;
++		if (mp_tftp_ctrl_port != 0u && (force_log || tftp_ops != mp_tftp_shown_ops)) {
++			mp_tftp_shown_ops = tftp_ops;
++			printf("PANDORA MPSS TFTP: rrq=%u wrq=%u ok=%u enoent=%u sent=%u recv=%u\n",
++			    mp_tftp.rrq_count, mp_tftp.wrq_count, mp_tftp.ok_count, mp_tftp.enoent_count,
++			    mp_tftp.bytes_sent, mp_tftp.bytes_recv);
++		}
+ 	}
+ }
+ 
+diff --git a/bsd/dev/radio/PandoraPdMapper.c b/bsd/dev/radio/PandoraPdMapper.c
+--- /dev/null
++++ b/bsd/dev/radio/PandoraPdMapper.c	2026-12-10 02:08:22.276867396 +0800
+@@ -0,0 +1,236 @@
++/* SPDX-License-Identifier: MIT */
++#include "PandoraPdMapper.h"
++
++#define QMI_TYPE_REQUEST         0u
++#define QMI_TYPE_RESPONSE        2u
++#define QMI_HDR_LEN              7u
++
++#define QMI_RESULT_SUCCESS       0u
++#define QMI_ERR_NONE             0u
++#define QMI_ERR_MALFORMED_MSG    1u
++#define QMI_ERR_NOT_SUPPORTED    94u
++
++#define SERVREG_GET_DOMAIN_LIST_REQ 0x0021u
++#define SERVREG_LOC_PFR_REQ         0x0024u
++
++static uint16_t get16(const uint8_t *p)
++{
++    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++
++static uint32_t get32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void put16(uint8_t *p, uint16_t v)
++{
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++}
++
++static void put32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++    p[2] = (uint8_t)(v >> 16);
++    p[3] = (uint8_t)(v >> 24);
++}
++
++static size_t cstr_len(const char *s)
++{
++    size_t n = 0;
++    while (s && s[n]) n++;
++    return n;
++}
++
++static int cstr_eq(const char *a, const char *b)
++{
++    if (!a || !b) return 0;
++    while (*a && *b) {
++        if (*a != *b) return 0;
++        a++;
++        b++;
++    }
++    return *a == *b;
++}
++
++static void copy_cstr(char *dst, size_t dst_cap, const uint8_t *src, uint32_t src_len)
++{
++    if (!dst || dst_cap == 0u) return;
++    size_t n = src_len < (dst_cap - 1u) ? (size_t)src_len : (dst_cap - 1u);
++    for (size_t i = 0; i < n; i++) {
++        uint8_t c = src[i];
++        if (c == 0u) {
++            n = i;
++            break;
++        }
++        dst[i] = (char)c;
++    }
++    dst[n] = '\0';
++}
++
++void pandora_pdm_init(PandoraPdMapper *m)
++{
++    if (!m) return;
++    uint8_t *p = (uint8_t *)m;
++    for (size_t i = 0; i < sizeof(*m); i++) p[i] = 0u;
++}
++
++int pandora_pdm_add(PandoraPdMapper *m, const char *service, const char *domain, uint32_t instance)
++{
++    if (!m || !service || !domain || m->entry_count >= PANDORA_PDM_MAX_ENTRIES) return -1;
++    if (cstr_len(service) == 0u || cstr_len(domain) == 0u || cstr_len(domain) >= PANDORA_PDM_NAME_MAX) return -1;
++    m->entries[m->entry_count].service = service;
++    m->entries[m->entry_count].domain = domain;
++    m->entries[m->entry_count].instance = instance;
++    m->entry_count++;
++    return 0;
++}
++
++static uint32_t write_tlv_result(uint8_t *out, uint32_t off, uint32_t cap, uint16_t result, uint16_t error)
++{
++    if (off + 7u > cap) return 0u;
++    out[off + 0u] = 0x02u;
++    put16(out + off + 1u, 4u);
++    put16(out + off + 3u, result);
++    put16(out + off + 5u, error);
++    return off + 7u;
++}
++
++static uint32_t finish_qmi(uint8_t *out, uint16_t txn, uint16_t msg_id, uint32_t total_len)
++{
++    if (total_len < QMI_HDR_LEN) return 0u;
++    out[0] = QMI_TYPE_RESPONSE;
++    put16(out + 1u, txn);
++    put16(out + 3u, msg_id);
++    put16(out + 5u, (uint16_t)(total_len - QMI_HDR_LEN));
++    return total_len;
++}
++
++static uint32_t handle_get_domain_list(PandoraPdMapper *m, uint16_t txn,
++                                       const uint8_t *tlvs, uint32_t tlv_len,
++                                       uint8_t *out, uint32_t cap)
++{
++    char svc_name[PANDORA_PDM_NAME_MAX];
++    svc_name[0] = '\0';
++    int has_svc = 0;
++    uint32_t domain_offset = 0u;
++
++    uint32_t pos = 0u;
++    while (pos + 3u <= tlv_len) {
++        uint8_t t = tlvs[pos];
++        uint16_t l = get16(tlvs + pos + 1u);
++        pos += 3u;
++        if (pos + l > tlv_len) break;
++        if (t == 0x01u) {
++            copy_cstr(svc_name, sizeof(svc_name), tlvs + pos, l);
++            has_svc = 1;
++        } else if (t == 0x10u && l == 4u) {
++            domain_offset = get32(tlvs + pos);
++        }
++        pos += l;
++    }
++
++    m->domain_queries++;
++    if (!has_svc) {
++        uint32_t end = write_tlv_result(out, QMI_HDR_LEN, cap, 1u, QMI_ERR_MALFORMED_MSG);
++        return finish_qmi(out, txn, SERVREG_GET_DOMAIN_LIST_REQ, end);
++    }
++
++    copy_cstr(m->last_query, sizeof(m->last_query), (const uint8_t *)svc_name, (uint32_t)cstr_len(svc_name));
++
++    /* Count matching domains and encode TLV 0x02, 0x10, 0x11, and optional 0x12. */
++    uint16_t total = 0u;
++    for (unsigned i = 0; i < m->entry_count; i++) {
++        if (cstr_eq(m->entries[i].service, svc_name)) total++;
++    }
++    m->last_matches = total;
++
++    uint32_t off = write_tlv_result(out, QMI_HDR_LEN, cap, QMI_RESULT_SUCCESS, QMI_ERR_NONE);
++    if (!off || off + 10u > cap) return 0u;
++
++    /* TLV 0x10: total_domains (u16) */
++    out[off + 0u] = 0x10u;
++    put16(out + off + 1u, 2u);
++    put16(out + off + 3u, total);
++    off += 5u;
++
++    /* TLV 0x11: db_rev_count (u16 = 1) */
++    out[off + 0u] = 0x11u;
++    put16(out + off + 1u, 2u);
++    put16(out + off + 3u, 1u);
++    off += 5u;
++
++    if (total > 0u && domain_offset < total) {
++        /* TLV 0x12: u8 count + entries of {u8 name_len, char name[], u32 instance, u8 data_valid, u32 data} */
++        if (off + 4u > cap) return 0u;
++        uint32_t tlv_start = off;
++        off += 3u;
++        uint32_t cnt_off = off++;
++        uint8_t written = 0u;
++        uint32_t match_idx = 0u;
++        for (unsigned i = 0; i < m->entry_count; i++) {
++            if (!cstr_eq(m->entries[i].service, svc_name)) continue;
++            if (match_idx++ < domain_offset) continue;
++            size_t dlen = cstr_len(m->entries[i].domain);
++            uint32_t need = 1u + (uint32_t)dlen + 4u + 1u + 4u;
++            if (off + need > cap || written == 32u) break;
++            out[off++] = (uint8_t)dlen;
++            for (size_t k = 0; k < dlen; k++) out[off++] = (uint8_t)m->entries[i].domain[k];
++            put32(out + off, m->entries[i].instance);
++            off += 4u;
++            out[off++] = 0u;  /* service_data_valid = 0 */
++            put32(out + off, 0u);  /* service_data = 0 */
++            off += 4u;
++            written++;
++        }
++        out[cnt_off] = written;
++        out[tlv_start] = 0x12u;
++        put16(out + tlv_start + 1u, (uint16_t)(off - tlv_start - 3u));
++    }
++
++    return finish_qmi(out, txn, SERVREG_GET_DOMAIN_LIST_REQ, off);
++}
++
++static uint32_t handle_pfr(PandoraPdMapper *m, uint16_t txn,
++                           const uint8_t *tlvs, uint32_t tlv_len,
++                           uint8_t *out, uint32_t cap)
++{
++    m->pfr_events++;
++    uint32_t pos = 0u;
++    while (pos + 3u <= tlv_len) {
++        uint8_t t = tlvs[pos];
++        uint16_t l = get16(tlvs + pos + 1u);
++        pos += 3u;
++        if (pos + l > tlv_len) break;
++        if (t == 0x01u) copy_cstr(m->last_pfr_svc, sizeof(m->last_pfr_svc), tlvs + pos, l);
++        else if (t == 0x02u) copy_cstr(m->last_pfr_reason, sizeof(m->last_pfr_reason), tlvs + pos, l);
++        pos += l;
++    }
++    uint32_t end = write_tlv_result(out, QMI_HDR_LEN, cap, QMI_RESULT_SUCCESS, QMI_ERR_NONE);
++    return finish_qmi(out, txn, SERVREG_LOC_PFR_REQ, end);
++}
++
++uint32_t pandora_pdm_handle(PandoraPdMapper *m, const uint8_t *req, uint32_t req_len,
++                            uint8_t *resp_out, uint32_t resp_cap)
++{
++    if (!m || !req || !resp_out || req_len < QMI_HDR_LEN || resp_cap < QMI_HDR_LEN + 7u) return 0u;
++    if (req[0] != QMI_TYPE_REQUEST) return 0u;
++    uint16_t txn = get16(req + 1u);
++    uint16_t msg_id = get16(req + 3u);
++    uint16_t body_len = get16(req + 5u);
++    if ((uint32_t)body_len + QMI_HDR_LEN > req_len) return 0u;
++
++    m->requests++;
++    const uint8_t *tlvs = req + QMI_HDR_LEN;
++    if (msg_id == SERVREG_GET_DOMAIN_LIST_REQ) {
++        return handle_get_domain_list(m, txn, tlvs, body_len, resp_out, resp_cap);
++    }
++    if (msg_id == SERVREG_LOC_PFR_REQ) {
++        return handle_pfr(m, txn, tlvs, body_len, resp_out, resp_cap);
++    }
++    m->unknown_msgs++;
++    uint32_t end = write_tlv_result(resp_out, QMI_HDR_LEN, resp_cap, 1u, QMI_ERR_NOT_SUPPORTED);
++    return finish_qmi(resp_out, txn, msg_id, end);
++}
+diff --git a/bsd/dev/radio/PandoraPdMapper.h b/bsd/dev/radio/PandoraPdMapper.h
+--- /dev/null
++++ b/bsd/dev/radio/PandoraPdMapper.h	2026-12-10 02:08:22.292994473 +0800
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: MIT
++ * Freestanding QMI SERVREG_LOC (pd-mapper, service 64, version 0x101) server
++ * over PandoraQrtr. Header-free, allocation-free, caller-owned state.
++ */
++#ifndef PANDORA_PD_MAPPER_H
++#define PANDORA_PD_MAPPER_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define PANDORA_PDM_SERVICE_ID   64u     /* QMI_SERVICE_ID_SERVREG_LOC (0x40) */
++#define PANDORA_PDM_VERSION_INST 0x101u  /* SERVREG_QMI_VERSION=0x101, instance=0 */
++#define PANDORA_PDM_MAX_RESP     512u
++#define PANDORA_PDM_MAX_ENTRIES  16u
++#define PANDORA_PDM_NAME_MAX     65u
++
++typedef struct {
++    const char *service;   /* e.g. "tms/servreg" */
++    const char *domain;    /* e.g. "msm/modem/root_pd" */
++    uint32_t instance;     /* e.g. 180 */
++} PandoraPdEntry;
++
++typedef struct {
++    PandoraPdEntry entries[PANDORA_PDM_MAX_ENTRIES];
++    unsigned entry_count;
++    uint32_t requests;
++    uint32_t domain_queries;
++    uint32_t pfr_events;
++    uint32_t unknown_msgs;
++    uint32_t last_matches;
++    char last_query[PANDORA_PDM_NAME_MAX];
++    char last_pfr_svc[PANDORA_PDM_NAME_MAX];
++    char last_pfr_reason[96];
++} PandoraPdMapper;
++
++void pandora_pdm_init(PandoraPdMapper *m);
++int  pandora_pdm_add(PandoraPdMapper *m, const char *service, const char *domain, uint32_t instance);
++
++/* Handles one QMI SERVREG_LOC request; writes QMI response into resp_out.
++ * Returns response byte length (>0) or 0 if not a valid QMI request. */
++uint32_t pandora_pdm_handle(PandoraPdMapper *m, const uint8_t *req, uint32_t req_len,
++                            uint8_t *resp_out, uint32_t resp_cap);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/bsd/dev/radio/PandoraTftp.c b/bsd/dev/radio/PandoraTftp.c
+--- /dev/null
++++ b/bsd/dev/radio/PandoraTftp.c	2026-12-10 02:08:22.309009285 +0800
+@@ -0,0 +1,465 @@
++/* SPDX-License-Identifier: MIT */
++#include "PandoraTftp.h"
++
++#define TFTP_OP_RRQ   1u
++#define TFTP_OP_WRQ   2u
++#define TFTP_OP_DATA  3u
++#define TFTP_OP_ACK   4u
++#define TFTP_OP_ERROR 5u
++#define TFTP_OP_OACK  6u
++
++#define TFTP_ERR_UNDEF    0u
++#define TFTP_ERR_ENOENT   1u
++#define TFTP_ERR_EACCESS  2u
++#define TFTP_ERR_ENOSPACE 3u
++#define TFTP_ERR_EBADOP   4u
++#define TFTP_ERR_EOPTNEG  8u
++
++static uint16_t be16(const uint8_t *p)
++{
++    return ((uint16_t)p[0] << 8) | (uint16_t)p[1];
++}
++
++static void put_be16(uint8_t *p, uint16_t v)
++{
++    p[0] = (uint8_t)(v >> 8);
++    p[1] = (uint8_t)v;
++}
++
++static char lower_ch(char c)
++{
++    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
++}
++
++static int cstr_ieq(const char *a, const char *b)
++{
++    while (*a && *b) {
++        if (lower_ch(*a) != lower_ch(*b)) return 0;
++        a++;
++        b++;
++    }
++    return *a == *b;
++}
++
++static int cstr_eq(const char *a, const char *b)
++{
++    while (*a && *b) {
++        if (*a != *b) return 0;
++        a++;
++        b++;
++    }
++    return *a == *b;
++}
++
++static size_t cstr_len(const char *s)
++{
++    size_t n = 0;
++    while (s[n]) n++;
++    return n;
++}
++
++static int parse_u32(const char *s, uint32_t *out)
++{
++    if (!s || !s[0]) return -1;
++    uint64_t v = 0;
++    for (size_t i = 0; s[i]; i++) {
++        if (s[i] < '0' || s[i] > '9') return -1;
++        v = v * 10u + (uint64_t)(s[i] - '0');
++        if (v > 0xffffffffull) return -1;
++    }
++    *out = (uint32_t)v;
++    return 0;
++}
++
++static uint32_t fmt_u32(uint32_t v, char *out, uint32_t cap)
++{
++    char tmp[16];
++    uint32_t n = 0;
++    if (v == 0u) {
++        tmp[n++] = '0';
++    } else {
++        while (v > 0u && n < sizeof(tmp)) {
++            tmp[n++] = (char)('0' + (v % 10u));
++            v /= 10u;
++        }
++    }
++    if (n + 1u > cap) return 0u;
++    for (uint32_t i = 0; i < n; i++) out[i] = tmp[n - 1u - i];
++    out[n] = '\0';
++    return n;
++}
++
++static int next_zstr(const uint8_t *buf, uint32_t len, uint32_t *pos, const char **out)
++{
++    uint32_t start = *pos;
++    if (start >= len) return 0;
++    uint32_t i = start;
++    while (i < len && buf[i] != 0u) i++;
++    if (i >= len) return 0;
++    *out = (const char *)(buf + start);
++    *pos = i + 1u;
++    return 1;
++}
++
++static void send_error(PandoraTftp *t, uint32_t local_port, uint32_t node, uint32_t port,
++                       uint16_t code, const char *msg)
++{
++    if (!t || !t->send) return;
++    size_t mlen = msg ? cstr_len(msg) : 0u;
++    if (4u + mlen + 1u > sizeof(t->tx_buf)) mlen = sizeof(t->tx_buf) - 5u;
++    put_be16(t->tx_buf + 0u, TFTP_OP_ERROR);
++    put_be16(t->tx_buf + 2u, code);
++    for (size_t i = 0; i < mlen; i++) t->tx_buf[4u + i] = (uint8_t)msg[i];
++    t->tx_buf[4u + mlen] = 0u;
++    (void)t->send(t->ctx, local_port, node, port, t->tx_buf, (uint32_t)(5u + mlen));
++}
++
++static void send_ack(PandoraTftp *t, uint32_t local_port, uint32_t node, uint32_t port, uint16_t block)
++{
++    if (!t || !t->send) return;
++    put_be16(t->tx_buf + 0u, TFTP_OP_ACK);
++    put_be16(t->tx_buf + 2u, block);
++    (void)t->send(t->ctx, local_port, node, port, t->tx_buf, 4u);
++}
++
++static uint32_t oack_append(uint8_t *buf, uint32_t off, uint32_t cap, const char *k, uint32_t val)
++{
++    char vbuf[16];
++    uint32_t vlen = fmt_u32(val, vbuf, sizeof(vbuf));
++    size_t klen = cstr_len(k);
++    if (!vlen || off + klen + 1u + vlen + 1u > cap) return off;
++    for (size_t i = 0; i < klen; i++) buf[off++] = (uint8_t)k[i];
++    buf[off++] = 0u;
++    for (uint32_t i = 0; i < vlen; i++) buf[off++] = (uint8_t)vbuf[i];
++    buf[off++] = 0u;
++    return off;
++}
++
++static void close_session(PandoraTftp *t, PandoraTftpSession *s)
++{
++    if (!s || !s->active) return;
++    if (!s->is_write && !s->is_ram && t->close_ro) {
++        t->close_ro(t->ctx, s->ro_handle);
++    }
++    s->active = 0u;
++}
++
++static PandoraTftpSession *alloc_session(PandoraTftp *t)
++{
++    for (unsigned i = 0; i < PANDORA_TFTP_MAX_SESSIONS; i++) {
++        if (!t->sessions[i].active && t->sessions[i].local_port != 0u) return &t->sessions[i];
++    }
++    /* Reclaim slot 0 if all sessions are busy (e.g., abandoned by peer). */
++    if (t->sessions[0].local_port != 0u) {
++        close_session(t, &t->sessions[0]);
++        return &t->sessions[0];
++    }
++    return NULL;
++}
++
++static int find_ram_file(const PandoraTftp *t, const char *path)
++{
++    for (unsigned i = 0; i < PANDORA_TFTP_RAM_FILES; i++) {
++        if (t->ram_files[i].used && cstr_eq(t->ram_files[i].path, path)) return (int)i;
++    }
++    return -1;
++}
++
++static int alloc_ram_file(PandoraTftp *t, const char *path)
++{
++    int idx = find_ram_file(t, path);
++    if (idx >= 0) return idx;
++    for (unsigned i = 0; i < PANDORA_TFTP_RAM_FILES; i++) {
++        if (!t->ram_files[i].used) {
++            size_t n = cstr_len(path);
++            if (n >= PANDORA_TFTP_PATH_MAX) return -1;
++            t->ram_files[i].used = 1u;
++            t->ram_files[i].size = 0u;
++            for (size_t k = 0; k <= n; k++) t->ram_files[i].path[k] = path[k];
++            return (int)i;
++        }
++    }
++    return -1;
++}
++
++static void send_next_data_block(PandoraTftp *t, PandoraTftpSession *s)
++{
++    uint32_t idx = (uint32_t)(s->next_block - 1u);
++    uint32_t sent_so_far = idx * s->blksize;
++    uint32_t off = s->seek + sent_so_far;
++    uint32_t max_len = s->blksize;
++
++    if (s->rsize > 0u) {
++        if (sent_so_far >= s->rsize) {
++            close_session(t, s);
++            return;
++        }
++        if (s->rsize - sent_so_far < max_len) max_len = s->rsize - sent_so_far;
++    }
++
++    uint32_t avail = (off < s->file_size) ? (s->file_size - off) : 0u;
++    uint32_t n = avail < max_len ? avail : max_len;
++    if (n > PANDORA_TFTP_MAX_BLKSIZE) n = PANDORA_TFTP_MAX_BLKSIZE;
++
++    put_be16(t->tx_buf + 0u, TFTP_OP_DATA);
++    put_be16(t->tx_buf + 2u, s->next_block);
++    if (n > 0u) {
++        if (s->is_ram) {
++            const uint8_t *src = t->ram_files[s->ram_idx].data + off;
++            for (uint32_t i = 0; i < n; i++) t->tx_buf[4u + i] = src[i];
++        } else if (!t->read_ro || t->read_ro(t->ctx, s->ro_handle, off, t->tx_buf + 4u, n) != 0) {
++            t->err_count++;
++            send_error(t, s->local_port, s->peer_node, s->peer_port, TFTP_ERR_UNDEF, "read error");
++            close_session(t, s);
++            return;
++        }
++    }
++    (void)t->send(t->ctx, s->local_port, s->peer_node, s->peer_port, t->tx_buf, 4u + n);
++    t->bytes_sent += n;
++    if (n < s->blksize || (s->rsize > 0u && sent_so_far + n >= s->rsize)) {
++        s->done_sent = 1u;
++    }
++}
++
++void pandora_tftp_init(PandoraTftp *t, PandoraTftpSendFn send,
++                       PandoraTftpOpenRoFn open_ro, PandoraTftpReadRoFn read_ro,
++                       PandoraTftpCloseRoFn close_ro, PandoraTftpEventFn on_event, void *ctx)
++{
++    if (!t) return;
++    uint8_t *p = (uint8_t *)t;
++    for (size_t i = 0; i < sizeof(*t); i++) p[i] = 0u;
++    t->send = send;
++    t->open_ro = open_ro;
++    t->read_ro = read_ro;
++    t->close_ro = close_ro;
++    t->on_event = on_event;
++    t->ctx = ctx;
++}
++
++void pandora_tftp_set_ports(PandoraTftp *t, uint32_t ctrl_port,
++                            const uint32_t session_ports[PANDORA_TFTP_MAX_SESSIONS])
++{
++    if (!t) return;
++    t->ctrl_port = ctrl_port;
++    for (unsigned i = 0; i < PANDORA_TFTP_MAX_SESSIONS; i++) {
++        t->sessions[i].local_port = session_ports ? session_ports[i] : 0u;
++    }
++}
++
++static void handle_rwq(PandoraTftp *t, int is_write, uint32_t from_node, uint32_t from_port,
++                       const uint8_t *data, uint32_t len)
++{
++    uint32_t pos = 2u;
++    const char *path = NULL;
++    const char *mode = NULL;
++    if (!next_zstr(data, len, &pos, &path) || !next_zstr(data, len, &pos, &mode)) {
++        t->err_count++;
++        send_error(t, t->ctrl_port, from_node, from_port, TFTP_ERR_EBADOP, "bad request");
++        return;
++    }
++    if (!cstr_ieq(mode, "octet")) {
++        t->err_count++;
++        send_error(t, t->ctrl_port, from_node, from_port, TFTP_ERR_EBADOP, "octet only");
++        return;
++    }
++
++    uint32_t blksize = 512u, timeout_val = 0u, seek = 0u, rsize = 0u;
++    int has_blksize = 0, has_tsize = 0, has_timeout = 0, has_wsize = 0, has_rsize = 0, has_seek = 0;
++
++    const char *opt = NULL;
++    const char *val = NULL;
++    while (next_zstr(data, len, &pos, &opt) && next_zstr(data, len, &pos, &val)) {
++        uint32_t v = 0u;
++        if (parse_u32(val, &v) != 0) continue;
++        if (cstr_ieq(opt, "blksize")) {
++            blksize = v < 8u ? 8u : (v > PANDORA_TFTP_MAX_BLKSIZE ? PANDORA_TFTP_MAX_BLKSIZE : v);
++            has_blksize = 1;
++        } else if (cstr_ieq(opt, "tsize")) {
++            has_tsize = 1;
++        } else if (cstr_ieq(opt, "timeout")) {
++            timeout_val = v ? v : 1u;
++            has_timeout = 1;
++        } else if (cstr_ieq(opt, "wsize")) {
++            has_wsize = 1; /* always negotiate wsize=1 */
++        } else if (cstr_ieq(opt, "rsize")) {
++            rsize = v;
++            has_rsize = 1;
++        } else if (cstr_ieq(opt, "seek")) {
++            seek = v;
++            has_seek = 1;
++        }
++    }
++
++    if (!is_write) {
++        t->rrq_count++;
++        uint32_t fsize = 0u, ro_handle = 0u;
++        int is_ram = 0;
++        int ram_idx = find_ram_file(t, path);
++        if (ram_idx >= 0) {
++            is_ram = 1;
++            fsize = t->ram_files[ram_idx].size;
++        } else if (!t->open_ro || t->open_ro(t->ctx, path, &fsize, &ro_handle) != 0) {
++            t->enoent_count++;
++            if (t->on_event) t->on_event(t->ctx, 0, path, 0, 0u);
++            send_error(t, t->ctrl_port, from_node, from_port, TFTP_ERR_ENOENT, "file not found");
++            return;
++        }
++
++        PandoraTftpSession *s = alloc_session(t);
++        if (!s) {
++            if (!is_ram && t->close_ro) t->close_ro(t->ctx, ro_handle);
++            t->err_count++;
++            send_error(t, t->ctrl_port, from_node, from_port, TFTP_ERR_UNDEF, "busy");
++            return;
++        }
++        s->active = 1u;
++        s->is_write = 0u;
++        s->is_ram = (uint8_t)is_ram;
++        s->done_sent = 0u;
++        s->peer_node = from_node;
++        s->peer_port = from_port;
++        s->ro_handle = ro_handle;
++        s->ram_idx = is_ram ? (unsigned)ram_idx : 0u;
++        s->file_size = fsize;
++        s->blksize = blksize;
++        s->seek = seek;
++        s->rsize = rsize;
++        s->next_block = 1u;
++        t->ok_count++;
++        if (t->on_event) t->on_event(t->ctx, 0, path, 1, fsize);
++
++        if (has_blksize || has_tsize || has_timeout || has_wsize || has_rsize || has_seek) {
++            put_be16(t->tx_buf, TFTP_OP_OACK);
++            uint32_t off = 2u;
++            if (has_blksize) off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "blksize", s->blksize);
++            if (has_tsize)   off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "tsize", fsize);
++            if (has_timeout) off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "timeout", timeout_val);
++            if (has_wsize)   off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "wsize", 1u);
++            if (has_rsize)   off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "rsize", s->rsize);
++            if (has_seek)    off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "seek", s->seek);
++            (void)t->send(t->ctx, s->local_port, s->peer_node, s->peer_port, t->tx_buf, off);
++        } else {
++            send_next_data_block(t, s);
++        }
++        return;
++    }
++
++    /* WRQ: RAM-only backing (never writes to flash). */
++    t->wrq_count++;
++    int ram_idx = alloc_ram_file(t, path);
++    if (ram_idx < 0 || seek >= PANDORA_TFTP_RAM_FILE_MAX) {
++        t->err_count++;
++        if (t->on_event) t->on_event(t->ctx, 1, path, 0, 0u);
++        send_error(t, t->ctrl_port, from_node, from_port, TFTP_ERR_ENOSPACE, "ram full");
++        return;
++    }
++    PandoraTftpSession *s = alloc_session(t);
++    if (!s) {
++        t->err_count++;
++        send_error(t, t->ctrl_port, from_node, from_port, TFTP_ERR_UNDEF, "busy");
++        return;
++    }
++    if (seek == 0u) t->ram_files[ram_idx].size = 0u;
++    s->active = 1u;
++    s->is_write = 1u;
++    s->is_ram = 1u;
++    s->done_sent = 0u;
++    s->peer_node = from_node;
++    s->peer_port = from_port;
++    s->ram_idx = (unsigned)ram_idx;
++    s->blksize = blksize;
++    s->seek = seek;
++    s->write_pos = seek;
++    s->next_block = 1u;
++    t->ok_count++;
++    if (t->on_event) t->on_event(t->ctx, 1, path, 1, seek);
++
++    if (has_blksize || has_timeout || has_wsize || has_seek) {
++        put_be16(t->tx_buf, TFTP_OP_OACK);
++        uint32_t off = 2u;
++        if (has_blksize) off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "blksize", s->blksize);
++        if (has_timeout) off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "timeout", timeout_val);
++        if (has_wsize)   off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "wsize", 1u);
++        if (has_seek)    off = oack_append(t->tx_buf, off, sizeof(t->tx_buf), "seek", s->seek);
++        (void)t->send(t->ctx, s->local_port, s->peer_node, s->peer_port, t->tx_buf, off);
++    } else {
++        send_ack(t, s->local_port, s->peer_node, s->peer_port, 0u);
++    }
++}
++
++void pandora_tftp_ctrl_rx(PandoraTftp *t, uint32_t from_node, uint32_t from_port,
++                          const uint8_t *data, uint32_t len)
++{
++    if (!t || !data || len < 2u) return;
++    uint16_t op = be16(data);
++    if (op == TFTP_OP_RRQ) {
++        handle_rwq(t, 0, from_node, from_port, data, len);
++    } else if (op == TFTP_OP_WRQ) {
++        handle_rwq(t, 1, from_node, from_port, data, len);
++    }
++}
++
++void pandora_tftp_session_rx(PandoraTftp *t, unsigned session_idx, uint32_t from_node, uint32_t from_port,
++                             const uint8_t *data, uint32_t len)
++{
++    if (!t || session_idx >= PANDORA_TFTP_MAX_SESSIONS || !data || len < 4u) return;
++    PandoraTftpSession *s = &t->sessions[session_idx];
++    if (!s->active || s->peer_node != from_node || s->peer_port != from_port) return;
++
++    uint16_t op = be16(data);
++    uint16_t blk = be16(data + 2u);
++
++    if (op == TFTP_OP_ERROR) {
++        close_session(t, s);
++        return;
++    }
++
++    if (!s->is_write) {
++        if (op != TFTP_OP_ACK) {
++            send_error(t, s->local_port, s->peer_node, s->peer_port, TFTP_ERR_EBADOP, "expected ACK");
++            close_session(t, s);
++            return;
++        }
++        if (s->done_sent && blk == s->next_block) {
++            close_session(t, s);
++            return;
++        }
++        if (blk == 0u && s->next_block == 1u) {
++            /* ACK #0 after OACK -> send DATA #1 */
++            send_next_data_block(t, s);
++        } else if (blk == s->next_block) {
++            s->next_block = (uint16_t)(s->next_block + 1u);
++            send_next_data_block(t, s);
++        }
++        return;
++    }
++
++    /* WRQ data reception */
++    if (op != TFTP_OP_DATA) {
++        send_error(t, s->local_port, s->peer_node, s->peer_port, TFTP_ERR_EBADOP, "expected DATA");
++        close_session(t, s);
++        return;
++    }
++    if (blk != s->next_block) {
++        send_error(t, s->local_port, s->peer_node, s->peer_port, TFTP_ERR_EBADOP, "bad block");
++        close_session(t, s);
++        return;
++    }
++    uint32_t plen = len - 4u;
++    if (s->write_pos + plen > PANDORA_TFTP_RAM_FILE_MAX) {
++        t->err_count++;
++        send_error(t, s->local_port, s->peer_node, s->peer_port, TFTP_ERR_ENOSPACE, "ram full");
++        close_session(t, s);
++        return;
++    }
++    PandoraTftpRamFile *rf = &t->ram_files[s->ram_idx];
++    for (uint32_t i = 0; i < plen; i++) rf->data[s->write_pos + i] = data[4u + i];
++    s->write_pos += plen;
++    if (s->write_pos > rf->size) rf->size = s->write_pos;
++    t->bytes_recv += plen;
++    send_ack(t, s->local_port, s->peer_node, s->peer_port, blk);
++    s->next_block = (uint16_t)(s->next_block + 1u);
++    if (plen < s->blksize) {
++        close_session(t, s);
++    }
++}
+diff --git a/bsd/dev/radio/PandoraTftp.h b/bsd/dev/radio/PandoraTftp.h
+--- /dev/null
++++ b/bsd/dev/radio/PandoraTftp.h	2026-12-10 02:08:22.320385541 +0800
+@@ -0,0 +1,91 @@
++/* SPDX-License-Identifier: MIT
++ * Freestanding QRTR TFTP server (service 4096, version 1, instance 0) for Pandora MPSS.
++ * Supports RFC 1350 + RFC 2347 options (blksize, tsize, timeout, wsize, rsize, seek),
++ * caller-backed read-only files (e.g. modemfirmware_a FAT), and a bounded RAM-only
++ * write store (never writes to flash). Header-free, allocation-free C11.
++ */
++#ifndef PANDORA_TFTP_H
++#define PANDORA_TFTP_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define PANDORA_TFTP_SERVICE_ID     4096u   /* 0x1000 */
++#define PANDORA_TFTP_VERSION_INST   1u      /* version=1, instance=0 */
++#define PANDORA_TFTP_MAX_SESSIONS   4u
++#define PANDORA_TFTP_MAX_BLKSIZE    1024u   /* fits cleanly inside 2 KiB GLINK intents */
++#define PANDORA_TFTP_PATH_MAX       128u
++#define PANDORA_TFTP_RAM_FILES      8u
++#define PANDORA_TFTP_RAM_FILE_MAX   8192u   /* 8 KiB per RAM-only file (64 KiB total) */
++
++typedef int (*PandoraTftpSendFn)(void *ctx, uint32_t local_port, uint32_t to_node, uint32_t to_port,
++                                 const uint8_t *data, uint32_t len);
++typedef int (*PandoraTftpOpenRoFn)(void *ctx, const char *path, uint32_t *out_size, uint32_t *out_handle);
++typedef int (*PandoraTftpReadRoFn)(void *ctx, uint32_t handle, uint32_t offset, uint8_t *dst, uint32_t len);
++typedef void (*PandoraTftpCloseRoFn)(void *ctx, uint32_t handle);
++typedef void (*PandoraTftpEventFn)(void *ctx, int is_write, const char *path, int ok, uint32_t size);
++
++typedef struct {
++    uint8_t used;
++    char path[PANDORA_TFTP_PATH_MAX];
++    uint32_t size;
++    uint8_t data[PANDORA_TFTP_RAM_FILE_MAX];
++} PandoraTftpRamFile;
++
++typedef struct {
++    uint8_t active;
++    uint8_t is_write;
++    uint8_t is_ram;
++    uint8_t done_sent;
++    uint32_t local_port;
++    uint32_t peer_node;
++    uint32_t peer_port;
++    uint32_t ro_handle;
++    unsigned ram_idx;
++    uint32_t file_size;
++    uint32_t blksize;
++    uint32_t seek;
++    uint32_t rsize;
++    uint32_t write_pos;
++    uint16_t next_block;
++} PandoraTftpSession;
++
++typedef struct {
++    PandoraTftpSendFn send;
++    PandoraTftpOpenRoFn open_ro;
++    PandoraTftpReadRoFn read_ro;
++    PandoraTftpCloseRoFn close_ro;
++    PandoraTftpEventFn on_event;
++    void *ctx;
++    uint32_t ctrl_port;
++    PandoraTftpSession sessions[PANDORA_TFTP_MAX_SESSIONS];
++    PandoraTftpRamFile ram_files[PANDORA_TFTP_RAM_FILES];
++    uint8_t tx_buf[4u + PANDORA_TFTP_MAX_BLKSIZE];
++    uint32_t rrq_count, wrq_count, ok_count, enoent_count, err_count;
++    uint32_t bytes_sent, bytes_recv;
++} PandoraTftp;
++
++void pandora_tftp_init(PandoraTftp *t, PandoraTftpSendFn send,
++                       PandoraTftpOpenRoFn open_ro, PandoraTftpReadRoFn read_ro,
++                       PandoraTftpCloseRoFn close_ro, PandoraTftpEventFn on_event, void *ctx);
++
++void pandora_tftp_set_ports(PandoraTftp *t, uint32_t ctrl_port,
++                            const uint32_t session_ports[PANDORA_TFTP_MAX_SESSIONS]);
++
++/* Dispatch an incoming QRTR data packet for ctrl_port. */
++void pandora_tftp_ctrl_rx(PandoraTftp *t, uint32_t from_node, uint32_t from_port,
++                          const uint8_t *data, uint32_t len);
++
++/* Dispatch an incoming QRTR data packet for session index (0..PANDORA_TFTP_MAX_SESSIONS-1). */
++void pandora_tftp_session_rx(PandoraTftp *t, unsigned session_idx, uint32_t from_node, uint32_t from_port,
++                             const uint8_t *data, uint32_t len);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
