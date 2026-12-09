@@ -1,0 +1,86 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -29,6 +29,7 @@
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
+ #include <sys/mount.h>
++#include <IOKit/IOBSD.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+@@ -573,12 +574,75 @@
+ } sweet_priv_logged[SWEET_PRIV_LOG_MAX];
+ static int sweet_priv_logged_count;
+ 
++static const char *
++sweet_skywalk_priv_entitlement(int priv)
++{
++	switch (priv) {
++#ifdef PRIV_SKYWALK_REGISTER_USER_PIPE
++	case PRIV_SKYWALK_REGISTER_USER_PIPE:
++		return "com.apple.private.skywalk.register-user-pipe";
++#endif
++#ifdef PRIV_SKYWALK_REGISTER_KERNEL_PIPE
++	case PRIV_SKYWALK_REGISTER_KERNEL_PIPE:
++		return "com.apple.private.skywalk.register-kernel-pipe";
++#endif
++#ifdef PRIV_SKYWALK_REGISTER_NET_IF
++	case PRIV_SKYWALK_REGISTER_NET_IF:
++		return "com.apple.private.skywalk.register-net-if";
++#endif
++#ifdef PRIV_SKYWALK_REGISTER_FLOW_SWITCH
++	case PRIV_SKYWALK_REGISTER_FLOW_SWITCH:
++		return "com.apple.private.skywalk.register-flow-switch";
++#endif
++#ifdef PRIV_SKYWALK_LOW_LATENCY_CHANNEL
++	case PRIV_SKYWALK_LOW_LATENCY_CHANNEL:
++		return "com.apple.private.skywalk.low-latency-channel";
++#endif
++#ifdef PRIV_SKYWALK_OBSERVE_ALL
++	case PRIV_SKYWALK_OBSERVE_ALL:
++		return "com.apple.private.skywalk.observe-all";
++#endif
++#ifdef PRIV_SKYWALK_OBSERVE_STATS
++	case PRIV_SKYWALK_OBSERVE_STATS:
++		return "com.apple.private.skywalk.observe-stats";
++#endif
++	default:
++		return NULL;
++	}
++}
++
++static struct {
++	int  priv;
++	char name[20];
++} sweet_priv_granted[16];
++static int sweet_priv_granted_count;
++
+ static int
+ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL) {
+ 		return 0;
+ 	}
++	const char *skywalk_ent = sweet_skywalk_priv_entitlement(priv);
++	if (skywalk_ent != NULL && IOCurrentTaskHasEntitlement(skywalk_ent)) {
++		char gname[20];
++		proc_selfname(gname, sizeof(gname));
++		bool seen = false;
++		for (int i = 0; i < sweet_priv_granted_count; i++) {
++			if (sweet_priv_granted[i].priv == priv &&
++			    strncmp(sweet_priv_granted[i].name, gname, sizeof(gname)) == 0) {
++				seen = true;
++				break;
++			}
++		}
++		if (!seen && sweet_priv_granted_count < 16) {
++			sweet_priv_granted[sweet_priv_granted_count].priv = priv;
++			strlcpy(sweet_priv_granted[sweet_priv_granted_count].name, gname, sizeof(gname));
++			sweet_priv_granted_count++;
++			printf("SWEET Sandbox: %s privilege %d granted (%s)\n", gname, priv, skywalk_ent);
++		}
++		return 0;
++	}
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
+ 	for (int i = 0; i < sweet_priv_logged_count; i++) {
