@@ -1,0 +1,727 @@
+# k88: Cellular QRTR over MPSS IPCRTR (multi-group GLINK intents + freestanding PandoraQrtr router)
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -139,6 +139,7 @@ bsd/dev/pagani_bt/BtH4.c		standard
+ bsd/dev/pagani_bt/BtIbs.c		standard
+ bsd/dev/pagani_bt/BtBridge.c		standard
+ bsd/dev/pagani_bt/BtStandIn.c		standard
++bsd/dev/radio/PandoraQrtr.c		standard
+ bsd/dev/pandora_amp.c			standard
+ bsd/dev/pandora_selftest.c		standard
+ bsd/dev/pandora_adsp.c			standard
+--- a/bsd/dev/qcom/QcomGlink.h
++++ b/bsd/dev/qcom/QcomGlink.h
+@@ -57,7 +57,7 @@
+     /* Our receive intents: count buffers of size bytes in storage (count * size). */
+     uint8_t *storage;
+     uint32_t intent_size, intent_count;
+-    struct {uint32_t fill; uint8_t advertised, busy;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
++    struct {uint32_t fill, size, offset; uint8_t advertised, busy;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
+     /* The remote's intents we may send into. */
+     struct {uint32_t id, size; uint8_t valid, busy;} remote[QCOM_GLINK_MAX_REMOTE_INTENTS];
+ };
+@@ -84,6 +84,9 @@
+  * otherwise we answer when the remote opens it. */
+ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t intent_size, uint32_t intent_count, uint8_t *storage,
+                                      const QcomGlinkClient *client, void *context, int open_now);
++typedef struct {uint32_t size, count;} QcomGlinkIntentGroup;
++QcomGlinkChannel *qcom_glink_channel_intents(QcomGlink *g, const char *name, const QcomGlinkIntentGroup *groups, unsigned count,
++                                             uint8_t *storage, const QcomGlinkClient *client, void *context, int open_now);
+ /* Sends VERSION (once) and any channel OPEN that is due, then handles every complete message in the receive FIFO. Returns the number of
+  * messages handled or QcomGlinkCorrupt. Rings the remote when anything was written. */
+ int qcom_glink_poll(QcomGlink *g);
+--- a/bsd/dev/qcom/QcomGlink.c
++++ b/bsd/dev/qcom/QcomGlink.c
+@@ -101,10 +101,9 @@
+     g->rx.length = length;
+ }
+ 
+-QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t intent_size, uint32_t intent_count, uint8_t *storage,
+-                                     const QcomGlinkClient *client, void *context, int open_now)
++static QcomGlinkChannel *register_channel(QcomGlink *g, const char *name, uint8_t *storage, const QcomGlinkClient *client,
++                                          void *context, int open_now)
+ {
+-    if (!name || !client || intent_count > QCOM_GLINK_MAX_LOCAL_INTENTS || (intent_count && (!storage || !intent_size))) return 0;
+     for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+         QcomGlinkChannel *c = &g->channel[i];
+         if (c->used) continue;
+@@ -116,8 +115,6 @@
+         c->client = *client;
+         c->context = context;
+         c->storage = storage;
+-        c->intent_size = intent_size;
+-        c->intent_count = intent_count;
+         c->initiator = open_now != 0;
+         c->open_sent = open_now ? 0 : 2;  /* 2: wait for the remote's OPEN before sending ours */
+         return c;
+@@ -125,6 +122,48 @@
+     return 0;
+ }
+ 
++QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t intent_size, uint32_t intent_count, uint8_t *storage,
++                                     const QcomGlinkClient *client, void *context, int open_now)
++{
++    if (!name || !client || intent_count > QCOM_GLINK_MAX_LOCAL_INTENTS || (intent_count && (!storage || !intent_size))) return 0;
++    QcomGlinkChannel *c = register_channel(g, name, storage, client, context, open_now);
++    if (!c) return 0;
++    c->intent_size = intent_size;
++    c->intent_count = intent_count;
++    for (unsigned k = 0; k < intent_count; ++k) {
++        c->local[k].size = intent_size;
++        c->local[k].offset = k * intent_size;
++    }
++    return c;
++}
++
++QcomGlinkChannel *qcom_glink_channel_intents(QcomGlink *g, const char *name, const QcomGlinkIntentGroup *groups, unsigned count,
++                                             uint8_t *storage, const QcomGlinkClient *client, void *context, int open_now)
++{
++    if (!name || !client || !groups || !count || !storage) return 0;
++    unsigned slots = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        if (!groups[i].size || !groups[i].count) return 0;
++        if (groups[i].count > QCOM_GLINK_MAX_LOCAL_INTENTS - slots) return 0;
++        slots += groups[i].count;
++    }
++    QcomGlinkChannel *c = register_channel(g, name, storage, client, context, open_now);
++    if (!c) return 0;
++    unsigned slot = 0;
++    uint32_t offset = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        for (uint32_t k = 0; k < groups[i].count; ++k) {
++            c->local[slot].size = groups[i].size;
++            c->local[slot].offset = offset;
++            offset += groups[i].size;
++            slot++;
++        }
++    }
++    c->intent_count = slot;
++    c->intent_size = groups[0].size;
++    return c;
++}
++
+ static QcomGlinkChannel *by_lcid(QcomGlink *g, uint32_t lcid)
+ {
+     for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
+@@ -155,7 +194,7 @@
+     uint8_t m[16];
+     m[0] = QCOM_GLINK_INTENT; m[1] = 0; m[2] = (uint8_t)c->lcid; m[3] = (uint8_t)(c->lcid >> 8);
+     put32(m + 4, 1);
+-    put32(m + 8, c->intent_size);
++    put32(m + 8, c->local[index].size);
+     put32(m + 12, index + 1);
+     const int rc = tx(g, m, 16, 0, 0);
+     if (!rc) {c->local[index].advertised = 1; c->local[index].fill = 0;}
+@@ -210,16 +249,17 @@
+         g->dropped++;
+     } else {
+         uint32_t fill = cmd == QCOM_GLINK_TX_DATA ? 0 : c->local[index].fill;
+-        if ((uint64_t)fill + chunk + left > c->intent_size) {
++        if ((uint64_t)fill + chunk + left > c->local[index].size) {
+             g->dropped++;
+             fill = 0;
+         } else {
+-            rx_peek(&g->rx, 16, c->storage + (size_t)index * c->intent_size + fill, chunk);
++            uint8_t *slot = c->storage + c->local[index].offset;
++            rx_peek(&g->rx, 16, slot + fill, chunk);
+             fill += chunk;
+             if (!left) {
+                 c->local[index].busy = 1;
+                 g->rx_data++;
+-                if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
++                if (c->client.receive) c->client.receive(c->context, c, slot, fill);
+                 c->local[index].busy = 0;
+                 fill = 0;
+                 /* The intent is ours again once the remote knows it is done; with reuse it stays advertised. */
+@@ -366,9 +406,9 @@
+     case QCOM_GLINK_RX_INTENT_REQ: {
+         /* Grant it if a buffer of ours that is big enough is not advertised (all are, normally: then refuse). */
+         int granted = 0;
+-        if ((c = by_rcid(g, param1)) && c->up && param2 <= c->intent_size)
++        if ((c = by_rcid(g, param1)) && c->up)
+             for (unsigned k = 0; k < c->intent_count; ++k)
+-                if (!c->local[k].advertised && !c->local[k].busy) {
++                if (!c->local[k].advertised && !c->local[k].busy && param2 <= c->local[k].size) {
+                     if (advertise(g, c, k)) return 0;
+                     granted = 1;
+                     break;
+--- /dev/null
++++ b/bsd/dev/radio/PandoraQrtr.h
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: MIT
++ * Freestanding QRTR router core (v1/v2 decode, v1 encode, control name service,
++ * port dispatch) for Pandora MPSS/ADSP GLINK IPCRTR. Allocation-free, caller-owned
++ * state and transport callback.
++ */
++#ifndef PANDORA_QRTR_H
++#define PANDORA_QRTR_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define PANDORA_QRTR_MAX_PAYLOAD   8192u
++#define PANDORA_QRTR_MAX_PACKET    (32u + PANDORA_QRTR_MAX_PAYLOAD)
++#define PANDORA_QRTR_NODE_LOCAL    1u
++#define PANDORA_QRTR_PORT_CTRL     0xfffffffeu
++#define PANDORA_QRTR_FIRST_PORT    0x4000u
++#define PANDORA_QRTR_MAX_PORTS     16u
++#define PANDORA_QRTR_MAX_SERVERS   64u
++#define PANDORA_QRTR_MAX_LOCAL_SVC 8u
++
++enum {
++    PQRTR_TYPE_DATA       = 1u,
++    PQRTR_TYPE_HELLO      = 2u,
++    PQRTR_TYPE_BYE        = 3u,
++    PQRTR_TYPE_NEW_SERVER = 4u,
++    PQRTR_TYPE_DEL_SERVER = 5u,
++    PQRTR_TYPE_DEL_CLIENT = 6u,
++    PQRTR_TYPE_RESUME_TX  = 7u,
++    PQRTR_TYPE_NEW_LOOKUP = 10u,
++    PQRTR_TYPE_DEL_LOOKUP = 11u,
++};
++
++enum {
++    PQRTR_OK        = 0,
++    PQRTR_EINVAL    = -1,
++    PQRTR_EMSGSIZE  = -2,
++    PQRTR_EFULL     = -3,
++    PQRTR_EAGAIN    = -4,
++    PQRTR_EIO       = -5,
++};
++
++typedef int (*PandoraQrtrSendFn)(void *ctx, const uint8_t *frame, uint32_t length);
++typedef void (*PandoraQrtrPortRxFn)(void *ctx, uint32_t from_node, uint32_t from_port,
++                                    const uint8_t *data, uint32_t length);
++typedef void (*PandoraQrtrServerEvtFn)(void *ctx, int arrived, uint32_t service,
++                                       uint32_t instance, uint32_t node, uint32_t port);
++typedef void (*PandoraQrtrLookupEvtFn)(void *ctx, uint32_t from_node, uint32_t service,
++                                       uint32_t instance, uint32_t matches);
++
++typedef struct {
++    uint32_t port;
++    PandoraQrtrPortRxFn rx;
++    void *ctx;
++} PandoraQrtrPort;
++
++typedef struct {
++    uint32_t service, instance, node, port;
++    uint8_t active;
++} PandoraQrtrServer;
++
++typedef struct {
++    uint32_t service, instance, port;
++    uint8_t active;
++} PandoraQrtrLocalSvc;
++
++typedef struct {
++    PandoraQrtrSendFn send;
++    void *send_ctx;
++    PandoraQrtrServerEvtFn on_server;
++    PandoraQrtrLookupEvtFn on_lookup;
++    void *evt_ctx;
++    uint32_t local_node;
++    uint32_t peer_node;
++    uint32_t next_port;
++    uint32_t rx_packets, tx_packets, rx_dropped, hellos_sent, lookups_seen;
++    uint8_t hello_pending;
++    uint32_t hello_node;
++    PandoraQrtrPort ports[PANDORA_QRTR_MAX_PORTS];
++    PandoraQrtrServer servers[PANDORA_QRTR_MAX_SERVERS];
++    PandoraQrtrLocalSvc local_svcs[PANDORA_QRTR_MAX_LOCAL_SVC];
++    uint8_t tx_buf[PANDORA_QRTR_MAX_PACKET];
++} PandoraQrtr;
++
++void pandora_qrtr_init(PandoraQrtr *q, PandoraQrtrSendFn send, void *send_ctx);
++void pandora_qrtr_set_events(PandoraQrtr *q, PandoraQrtrServerEvtFn on_server,
++                             PandoraQrtrLookupEvtFn on_lookup, void *evt_ctx);
++int  pandora_qrtr_open_port(PandoraQrtr *q, PandoraQrtrPortRxFn rx, void *ctx, uint32_t *port_out);
++void pandora_qrtr_close_port(PandoraQrtr *q, uint32_t port);
++int  pandora_qrtr_publish(PandoraQrtr *q, uint32_t service, uint32_t instance, uint32_t port);
++int  pandora_qrtr_send(PandoraQrtr *q, uint32_t from_port, uint32_t to_node, uint32_t to_port,
++                       const void *data, uint32_t length);
++void pandora_qrtr_input(PandoraQrtr *q, const uint8_t *frame, uint32_t length);
++int  pandora_qrtr_poll(PandoraQrtr *q);
++int  pandora_qrtr_find_server(const PandoraQrtr *q, uint32_t service, uint32_t instance,
++                              uint32_t *node_out, uint32_t *port_out);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/radio/PandoraQrtr.c
+@@ -0,0 +1,348 @@
++/* SPDX-License-Identifier: MIT */
++#include "PandoraQrtr.h"
++
++static void qrtr_zero(void *dst, size_t n)
++{
++    uint8_t *d = (uint8_t *)dst;
++    for (size_t i = 0; i < n; ++i) d[i] = 0;
++}
++
++static void qrtr_copy(void *dst, const void *src, size_t n)
++{
++    uint8_t *d = (uint8_t *)dst;
++    const uint8_t *s = (const uint8_t *)src;
++    for (size_t i = 0; i < n; ++i) d[i] = s[i];
++}
++
++static uint16_t rd16(const uint8_t *p)
++{
++    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static uint32_t rd32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void wr32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)(v & 0xffu);
++    p[1] = (uint8_t)((v >> 8) & 0xffu);
++    p[2] = (uint8_t)((v >> 16) & 0xffu);
++    p[3] = (uint8_t)((v >> 24) & 0xffu);
++}
++
++static int qrtr_send_raw(PandoraQrtr *q, uint32_t type, uint32_t from_port,
++                         uint32_t to_node, uint32_t to_port,
++                         const void *data, uint32_t length)
++{
++    uint32_t padded;
++    int rc;
++
++    if (!q || !q->send) return PQRTR_EINVAL;
++    if (length == 0u || length > PANDORA_QRTR_MAX_PAYLOAD || !data) return PQRTR_EMSGSIZE;
++    padded = (length + 3u) & ~3u;
++    if (32u + padded > sizeof(q->tx_buf)) return PQRTR_EMSGSIZE;
++
++    wr32(q->tx_buf + 0, 1u);
++    wr32(q->tx_buf + 4, type);
++    wr32(q->tx_buf + 8, q->local_node);
++    wr32(q->tx_buf + 12, from_port);
++    wr32(q->tx_buf + 16, 0u);
++    wr32(q->tx_buf + 20, length);
++    wr32(q->tx_buf + 24, to_node);
++    wr32(q->tx_buf + 28, to_port);
++    qrtr_copy(q->tx_buf + 32, data, length);
++    if (padded > length) qrtr_zero(q->tx_buf + 32 + length, padded - length);
++
++    rc = q->send(q->send_ctx, q->tx_buf, 32u + padded);
++    if (rc == 0) q->tx_packets++;
++    return rc;
++}
++
++static int qrtr_announce_one(PandoraQrtr *q, uint32_t to_node, uint32_t service,
++                             uint32_t instance, uint32_t port, int terminator)
++{
++    uint8_t msg[20];
++    wr32(msg + 0, PQRTR_TYPE_NEW_SERVER);
++    wr32(msg + 4, terminator ? 0u : service);
++    wr32(msg + 8, terminator ? 0u : instance);
++    wr32(msg + 12, terminator ? 0u : q->local_node);
++    wr32(msg + 16, terminator ? 0u : port);
++    return qrtr_send_raw(q, PQRTR_TYPE_NEW_SERVER, PANDORA_QRTR_PORT_CTRL,
++                         to_node, PANDORA_QRTR_PORT_CTRL, msg, sizeof(msg));
++}
++
++static void qrtr_announce_all(PandoraQrtr *q, uint32_t to_node)
++{
++    for (size_t i = 0; i < PANDORA_QRTR_MAX_LOCAL_SVC; ++i) {
++        if (q->local_svcs[i].active) {
++            (void)qrtr_announce_one(q, to_node, q->local_svcs[i].service,
++                                    q->local_svcs[i].instance, q->local_svcs[i].port, 0);
++        }
++    }
++}
++
++static int qrtr_answer_hello(PandoraQrtr *q, uint32_t to_node)
++{
++    uint8_t msg[20];
++    int rc;
++
++    qrtr_zero(msg, sizeof(msg));
++    wr32(msg + 0, PQRTR_TYPE_HELLO);
++    rc = qrtr_send_raw(q, PQRTR_TYPE_HELLO, PANDORA_QRTR_PORT_CTRL,
++                       to_node, PANDORA_QRTR_PORT_CTRL, msg, sizeof(msg));
++    if (rc == 0) {
++        q->hellos_sent++;
++        q->hello_pending = 0;
++        qrtr_announce_all(q, to_node);
++    } else {
++        q->hello_pending = 1;
++        q->hello_node = to_node;
++    }
++    return rc;
++}
++
++void pandora_qrtr_init(PandoraQrtr *q, PandoraQrtrSendFn send, void *send_ctx)
++{
++    if (!q) return;
++    qrtr_zero(q, sizeof(*q));
++    q->send = send;
++    q->send_ctx = send_ctx;
++    q->local_node = PANDORA_QRTR_NODE_LOCAL;
++    q->next_port = PANDORA_QRTR_FIRST_PORT;
++}
++
++void pandora_qrtr_set_events(PandoraQrtr *q, PandoraQrtrServerEvtFn on_server,
++                             PandoraQrtrLookupEvtFn on_lookup, void *evt_ctx)
++{
++    if (!q) return;
++    q->on_server = on_server;
++    q->on_lookup = on_lookup;
++    q->evt_ctx = evt_ctx;
++}
++
++int pandora_qrtr_open_port(PandoraQrtr *q, PandoraQrtrPortRxFn rx, void *ctx, uint32_t *port_out)
++{
++    if (!q || !rx || !port_out) return PQRTR_EINVAL;
++    for (size_t i = 0; i < PANDORA_QRTR_MAX_PORTS; ++i) {
++        if (q->ports[i].port == 0u) {
++            uint32_t num = q->next_port++;
++            if (num == 0u || num == PANDORA_QRTR_PORT_CTRL) num = q->next_port++;
++            q->ports[i].port = num;
++            q->ports[i].rx = rx;
++            q->ports[i].ctx = ctx;
++            *port_out = num;
++            return PQRTR_OK;
++        }
++    }
++    return PQRTR_EFULL;
++}
++
++void pandora_qrtr_close_port(PandoraQrtr *q, uint32_t port)
++{
++    if (!q || port == 0u) return;
++    for (size_t i = 0; i < PANDORA_QRTR_MAX_PORTS; ++i) {
++        if (q->ports[i].port == port) {
++            qrtr_zero(&q->ports[i], sizeof(q->ports[i]));
++            return;
++        }
++    }
++}
++
++int pandora_qrtr_publish(PandoraQrtr *q, uint32_t service, uint32_t instance, uint32_t port)
++{
++    if (!q || service == 0u || port == 0u) return PQRTR_EINVAL;
++    for (size_t i = 0; i < PANDORA_QRTR_MAX_LOCAL_SVC; ++i) {
++        if (q->local_svcs[i].active &&
++            q->local_svcs[i].service == service && q->local_svcs[i].instance == instance) {
++            q->local_svcs[i].port = port;
++            return PQRTR_OK;
++        }
++    }
++    for (size_t i = 0; i < PANDORA_QRTR_MAX_LOCAL_SVC; ++i) {
++        if (!q->local_svcs[i].active) {
++            q->local_svcs[i].active = 1;
++            q->local_svcs[i].service = service;
++            q->local_svcs[i].instance = instance;
++            q->local_svcs[i].port = port;
++            if (q->hellos_sent && q->peer_node) {
++                (void)qrtr_announce_one(q, q->peer_node, service, instance, port, 0);
++            }
++            return PQRTR_OK;
++        }
++    }
++    return PQRTR_EFULL;
++}
++
++int pandora_qrtr_send(PandoraQrtr *q, uint32_t from_port, uint32_t to_node, uint32_t to_port,
++                      const void *data, uint32_t length)
++{
++    if (!q || from_port == 0u || to_port == 0u) return PQRTR_EINVAL;
++    return qrtr_send_raw(q, PQRTR_TYPE_DATA, from_port, to_node, to_port, data, length);
++}
++
++static void qrtr_handle_control(PandoraQrtr *q, uint32_t from_node, const uint8_t *body, uint32_t size)
++{
++    uint32_t cmd, w0 = 0, w1 = 0, w2 = 0, w3 = 0;
++    if (size < 4u) return;
++    cmd = rd32(body + 0);
++    if (size >= 8u)  w0 = rd32(body + 4);
++    if (size >= 12u) w1 = rd32(body + 8);
++    if (size >= 16u) w2 = rd32(body + 12);
++    if (size >= 20u) w3 = rd32(body + 16);
++
++    switch (cmd) {
++    case PQRTR_TYPE_HELLO:
++        if (q->hellos_sent == 0u && !q->hello_pending) {
++            (void)qrtr_answer_hello(q, from_node);
++        }
++        break;
++    case PQRTR_TYPE_NEW_SERVER: {
++        int slot = -1;
++        if (size < 20u || w0 == 0u) break;
++        for (size_t i = 0; i < PANDORA_QRTR_MAX_SERVERS; ++i) {
++            if (q->servers[i].active && q->servers[i].node == w2 && q->servers[i].port == w3) {
++                slot = (int)i;
++                break;
++            }
++            if (!q->servers[i].active && slot < 0) slot = (int)i;
++        }
++        if (slot >= 0) {
++            q->servers[slot].active = 1;
++            q->servers[slot].service = w0;
++            q->servers[slot].instance = w1;
++            q->servers[slot].node = w2;
++            q->servers[slot].port = w3;
++        }
++        if (q->on_server) q->on_server(q->evt_ctx, 1, w0, w1, w2, w3);
++        break;
++    }
++    case PQRTR_TYPE_DEL_SERVER:
++    case PQRTR_TYPE_BYE:
++        for (size_t i = 0; i < PANDORA_QRTR_MAX_SERVERS; ++i) {
++            if (!q->servers[i].active) continue;
++            if ((cmd == PQRTR_TYPE_BYE && q->servers[i].node == from_node) ||
++                (cmd == PQRTR_TYPE_DEL_SERVER && size >= 20u &&
++                 q->servers[i].node == w2 && q->servers[i].port == w3)) {
++                uint32_t svc = q->servers[i].service, inst = q->servers[i].instance;
++                uint32_t nd = q->servers[i].node, pt = q->servers[i].port;
++                q->servers[i].active = 0;
++                if (q->on_server) q->on_server(q->evt_ctx, 0, svc, inst, nd, pt);
++            }
++        }
++        break;
++    case PQRTR_TYPE_NEW_LOOKUP: {
++        uint32_t matches = 0;
++        for (size_t i = 0; i < PANDORA_QRTR_MAX_LOCAL_SVC; ++i) {
++            if (!q->local_svcs[i].active) continue;
++            if ((w0 == 0u || q->local_svcs[i].service == w0) &&
++                (w1 == 0u || q->local_svcs[i].instance == w1)) {
++                (void)qrtr_announce_one(q, from_node, q->local_svcs[i].service,
++                                        q->local_svcs[i].instance, q->local_svcs[i].port, 0);
++                matches++;
++            }
++        }
++        (void)qrtr_announce_one(q, from_node, 0u, 0u, 0u, 1);
++        q->lookups_seen++;
++        if (q->on_lookup) q->on_lookup(q->evt_ctx, from_node, w0, w1, matches);
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++void pandora_qrtr_input(PandoraQrtr *q, const uint8_t *frame, uint32_t length)
++{
++    uint32_t type, from_node, from_port, to_node, to_port, size, confirm, off;
++
++    if (!q || !frame || length < 16u) {
++        if (q) q->rx_dropped++;
++        return;
++    }
++    if (frame[0] == 1u) {
++        if (length < 32u || rd32(frame + 0) != 1u) {
++            q->rx_dropped++;
++            return;
++        }
++        type      = rd32(frame + 4);
++        from_node = rd32(frame + 8);
++        from_port = rd32(frame + 12);
++        confirm   = rd32(frame + 16);
++        size      = rd32(frame + 20);
++        to_node   = rd32(frame + 24);
++        to_port   = rd32(frame + 28);
++        off       = 32u;
++    } else if (frame[0] == 3u) {
++        type      = frame[1];
++        confirm   = frame[2] & 1u;
++        off       = 16u + (uint32_t)frame[3];
++        size      = rd32(frame + 4);
++        from_node = rd16(frame + 8);
++        from_port = rd16(frame + 10);
++        to_node   = rd16(frame + 12);
++        to_port   = rd16(frame + 14);
++        if (from_port == 0xfffeu) from_port = PANDORA_QRTR_PORT_CTRL;
++        if (to_port == 0xfffeu)   to_port   = PANDORA_QRTR_PORT_CTRL;
++    } else {
++        q->rx_dropped++;
++        return;
++    }
++
++    if (size == 0u || size > PANDORA_QRTR_MAX_PAYLOAD || off > length || size > length - off) {
++        q->rx_dropped++;
++        return;
++    }
++
++    q->rx_packets++;
++    if (q->peer_node == 0u && from_node != q->local_node) q->peer_node = from_node;
++    if (type == PQRTR_TYPE_RESUME_TX) return;
++
++    if (confirm) {
++        uint8_t resume[20];
++        qrtr_zero(resume, sizeof(resume));
++        wr32(resume + 0, PQRTR_TYPE_RESUME_TX);
++        wr32(resume + 4, to_node);
++        wr32(resume + 8, to_port);
++        (void)qrtr_send_raw(q, PQRTR_TYPE_RESUME_TX, to_port, from_node, from_port, resume, sizeof(resume));
++    }
++
++    if (to_port == PANDORA_QRTR_PORT_CTRL || type == PQRTR_TYPE_HELLO || type == PQRTR_TYPE_BYE ||
++        type == PQRTR_TYPE_NEW_SERVER || type == PQRTR_TYPE_DEL_SERVER || type == PQRTR_TYPE_NEW_LOOKUP) {
++        qrtr_handle_control(q, from_node, frame + off, size);
++        return;
++    }
++
++    if (type == PQRTR_TYPE_DATA) {
++        for (size_t i = 0; i < PANDORA_QRTR_MAX_PORTS; ++i) {
++            if (q->ports[i].port == to_port && q->ports[i].rx) {
++                q->ports[i].rx(q->ports[i].ctx, from_node, from_port, frame + off, size);
++                return;
++            }
++        }
++    }
++    q->rx_dropped++;
++}
++
++int pandora_qrtr_poll(PandoraQrtr *q)
++{
++    if (!q) return PQRTR_EINVAL;
++    if (q->hello_pending) return qrtr_answer_hello(q, q->hello_node);
++    return PQRTR_OK;
++}
++
++int pandora_qrtr_find_server(const PandoraQrtr *q, uint32_t service, uint32_t instance,
++                             uint32_t *node_out, uint32_t *port_out)
++{
++    if (!q || !node_out || !port_out) return PQRTR_EINVAL;
++    for (size_t i = 0; i < PANDORA_QRTR_MAX_SERVERS; ++i) {
++        if (q->servers[i].active && q->servers[i].service == service &&
++            (instance == 0u || q->servers[i].instance == instance)) {
++            *node_out = q->servers[i].node;
++            *port_out = q->servers[i].port;
++            return PQRTR_OK;
++        }
++    }
++    return PQRTR_EINVAL;
++}
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -51,6 +51,7 @@
+ #include "qcom/QcomSmem.h"
+ #include "qcom/QcomSmp2p.h"
+ #include "qcom/QcomGlink.h"
++#include "radio/PandoraQrtr.h"
+ #include "qcom/ShengGpr.h"
+ #include "qcom/FatVolume.h"
+ #include "pandora_battery.h"
+@@ -1555,6 +1556,93 @@
+ 	    ad_ipcc_last, ad_irq_state, ad_irq_count, ad_irq_empty);
+ }
+ 
++/* ---- MPSS IPCRTR QRTR router (k88: multi-group DT intents + service discovery) ---------- */
++
++#define MP_QRTR_STORAGE_BYTES (0x800u * 5u + 0x2000u * 3u + 0x4400u * 2u)
++static QcomGlinkChannel *mp_ipcrtr;
++static uint8_t mp_ipcrtr_buf[MP_QRTR_STORAGE_BYTES];
++static PandoraQrtr mp_qrtr;
++static bool mp_ipcrtr_tried, mp_ipcrtr_up;
++static uint32_t mp_qrtr_shown_rx, mp_qrtr_shown_tx, mp_qrtr_shown_drop;
++
++static int
++mp_qrtr_tx(void *ctx, const uint8_t *frame, uint32_t length)
++{
++	(void)ctx;
++	if (!mp_ipcrtr) {
++		return PQRTR_EIO;
++	}
++	int rc = qcom_glink_send(&ed_mpss.gl, mp_ipcrtr, frame, length);
++	if (rc == QcomGlinkOk) {
++		return PQRTR_OK;
++	}
++	return rc == QcomGlinkAgain ? PQRTR_EAGAIN : PQRTR_EIO;
++}
++
++static void
++mp_qrtr_on_server(void *ctx, int arrived, uint32_t svc, uint32_t inst, uint32_t node, uint32_t port)
++{
++	(void)ctx;
++	printf("PANDORA MPSS QRTR: %s svc=%u inst=%#x node=%u port=%u\n",
++	    arrived ? "NEW_SERVER" : "DEL_SERVER", svc, inst, node, port);
++}
++
++static void
++mp_qrtr_on_lookup(void *ctx, uint32_t from_node, uint32_t svc, uint32_t inst, uint32_t matches)
++{
++	(void)ctx;
++	printf("PANDORA MPSS QRTR: LOOKUP from node=%u svc=%u inst=%#x matches=%u\n",
++	    from_node, svc, inst, matches);
++}
++
++static void
++mp_ipcrtr_state(void *ctx, QcomGlinkChannel *ch, int up)
++{
++	(void)ctx;
++	(void)ch;
++	mp_ipcrtr_up = up != 0;
++	printf("PANDORA MPSS QRTR: IPCRTR %s\n", mp_ipcrtr_up ? "UP" : "DOWN");
++}
++
++static void
++mp_ipcrtr_receive(void *ctx, QcomGlinkChannel *ch, const uint8_t *data, uint32_t len)
++{
++	(void)ctx;
++	(void)ch;
++	pandora_qrtr_input(&mp_qrtr, data, len);
++}
++
++static void
++mpss_qrtr_step(bool force_log)
++{
++	if (!ed_mpss.gl_on) {
++		return;
++	}
++	if (!mp_ipcrtr_tried && ed_mpss.gl.version_agreed) {
++		static const QcomGlinkIntentGroup groups[] = {{0x800u, 5u}, {0x2000u, 3u}, {0x4400u, 2u}};
++		static const QcomGlinkClient client = {mp_ipcrtr_state, mp_ipcrtr_receive};
++		mp_ipcrtr_tried = true;
++		pandora_qrtr_init(&mp_qrtr, mp_qrtr_tx, NULL);
++		pandora_qrtr_set_events(&mp_qrtr, mp_qrtr_on_server, mp_qrtr_on_lookup, NULL);
++		mp_ipcrtr = qcom_glink_channel_intents(&ed_mpss.gl, "IPCRTR", groups,
++		    (unsigned)(sizeof(groups) / sizeof(groups[0])), mp_ipcrtr_buf, &client, NULL, 1);
++		printf("PANDORA MPSS QRTR: channel IPCRTR %s (10 intents: 0x800x5 0x2000x3 0x4400x2)\n",
++		    mp_ipcrtr != NULL ? "opened" : "NOT OPENED");
++	}
++	if (mp_ipcrtr != NULL) {
++		(void)pandora_qrtr_poll(&mp_qrtr);
++		if (force_log || mp_qrtr.rx_packets != mp_qrtr_shown_rx ||
++		    mp_qrtr.tx_packets != mp_qrtr_shown_tx || mp_qrtr.rx_dropped != mp_qrtr_shown_drop) {
++			mp_qrtr_shown_rx = mp_qrtr.rx_packets;
++			mp_qrtr_shown_tx = mp_qrtr.tx_packets;
++			mp_qrtr_shown_drop = mp_qrtr.rx_dropped;
++			printf("PANDORA MPSS QRTR: peer=%u rx=%u tx=%u drop=%u hellos=%u lookups=%u\n",
++			    mp_qrtr.peer_node, mp_qrtr.rx_packets, mp_qrtr.tx_packets,
++			    mp_qrtr.rx_dropped, mp_qrtr.hellos_sent, mp_qrtr.lookups_seen);
++		}
++	}
++}
++
+ /* ---- the audio DSP's GPR channel ------------------------------------------------------- */
+ 
+ #define GPR_INTENT       512u            /* DT qcom,gpr qcom,intents = <0x200 0x14> */
+@@ -3192,7 +3280,7 @@
+ 					printf("PANDORA MPSS: pas_is_supported(%#x) -> a0 %#llx a1 %#llx\n", mp_ids[i], r.a0, r.a1);
+ 				}
+ 			}
+-			clock_interval_to_deadline(30000, NSEC_PER_MSEC, &fast_until);
++			clock_interval_to_deadline(50000, NSEC_PER_MSEC, &fast_until);
+ 		}
+ 		ipcc_poll();
+ 		for (unsigned i = 0; i < AD_EDGES; i++) {
+@@ -3203,6 +3291,7 @@
+ 		spk_step();
+ 		bm_step();
+ 		now = mach_absolute_time();
++		mpss_qrtr_step(now >= next_report);
+ 		for (unsigned i = 0; i < AD_EDGES; i++) {
+ 			gl_report(ad_edges[i], now >= next_report);
+ 		}
