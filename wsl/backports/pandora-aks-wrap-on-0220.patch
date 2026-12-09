@@ -1,0 +1,276 @@
+# k82: AppleKeyStore key wrap (aks_wrap_key/aks_unwrap_key, selectors 10/11) in the SWEET stand-in: RFC 3394 AES-256 under per-class keys derived from /chosen/unique-chip-id. Software compatibility only (no SEP, no confidentiality). securityd needs it for every keychain item; bluetoothd readRootKeys failed without it.
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index d11fe26..816e908 100755
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -13,6 +13,15 @@
+  * Every call is logged (selector, caller, argument shapes, result) so the
+  * next selectors the system needs show up on the console; unknown ones fail
+  * with kIOReturnUnsupported.
++ *
++ * Key wrap (selectors 10/11, aks_wrap_key/aks_unwrap_key): securityd wraps
++ * every keychain item key with the class key of its protection class, and
++ * unwraps it to read the item. Here that is RFC 3394 AES-256 key wrap
++ * (SweetKeyWrap.h) under a per-class key derived with SHA-256 from the
++ * device tree's fixed synthetic /chosen/unique-chip-id, so items written in
++ * one boot stay readable in the next. SOFTWARE COMPATIBILITY ONLY: anyone
++ * with the device tree can derive these keys; this gives no confidentiality
++ * and is not Secure Enclave-backed protection.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -22,8 +31,13 @@
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSString.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/crypto/aes.h>
++#include <libkern/crypto/sha2.h>
+ #include <sys/proc.h>
++#include "SweetKeyWrap.h"
+ 
+ /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
+ enum {
+@@ -170,6 +184,124 @@ sweet_aks_struct_out_size(IOExternalMethodArguments *args)
+ 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+ }
+ 
++/*
++ * The key-encryption key of protection class keyclass: SHA-256 over a fixed
++ * label, the 8-byte /chosen/unique-chip-id and the class (little endian).
++ * False when the device tree has no 8-byte unique-chip-id.
++ */
++static bool
++sweet_aks_class_key(uint32_t keyclass, uint8_t kek[32])
++{
++	static const char label[] = "pandora sweet-aks key wrap v1: software only, no SEP, not confidential";
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	OSData *id = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : NULL;
++	bool ok = id != NULL && id->getLength() == 8;
++	if (ok) {
++		uint8_t le[4] = { (uint8_t)keyclass, (uint8_t)(keyclass >> 8), (uint8_t)(keyclass >> 16),
++			          (uint8_t)(keyclass >> 24) };
++		SHA256_CTX ctx;
++		SHA256_Init(&ctx);
++		SHA256_Update(&ctx, label, sizeof(label));
++		SHA256_Update(&ctx, id->getBytesNoCopy(), 8);
++		SHA256_Update(&ctx, le, sizeof(le));
++		SHA256_Final(kek, &ctx);
++		bzero(&ctx, sizeof(ctx));
++	}
++	OSSafeReleaseNULL(chosen);
++	return ok;
++}
++
++/* One AES block for SweetKeyWrap.h: CBC with a zero IV over a single block is ECB. */
++static void
++sweet_aks_aes_encrypt(void *ctx, const uint8_t in[16], uint8_t out[16])
++{
++	static const uint8_t zero_iv[16] = { 0 };
++	uint8_t block[16];
++	memcpy(block, in, 16);
++	aes_encrypt_cbc(block, zero_iv, 1, out, (aes_encrypt_ctx *)ctx);
++	bzero(block, sizeof(block));
++}
++
++static void
++sweet_aks_aes_decrypt(void *ctx, const uint8_t in[16], uint8_t out[16])
++{
++	static const uint8_t zero_iv[16] = { 0 };
++	uint8_t block[16];
++	memcpy(block, in, 16);
++	aes_decrypt_cbc(block, zero_iv, 1, out, (aes_decrypt_ctx *)ctx);
++	bzero(block, sizeof(block));
++}
++
++/*
++ * aks_wrap_key (wrap) / aks_unwrap_key: scalars [bag handle, class], the key
++ * (or wrapped key) as the input structure, the result as the output
++ * structure; wrap also returns the class as its one output scalar. Only the
++ * system bag exists. Failures are reported, never answered with success.
++ */
++static IOReturn
++sweet_aks_key_wrap(IOExternalMethodArguments *args, bool wrap)
++{
++	uint8_t in[8 * (SWEET_KW_MAX_BLOCKS + 1)], out[8 * (SWEET_KW_MAX_BLOCKS + 1)], kek[32];
++	uint32_t len, out_scalars = args->scalarOutputCount;
++	IOReturn ret;
++	int rc;
++
++	args->scalarOutputCount = 0;
++	if (args->scalarInputCount < 2 || args->scalarInput[1] > 0xffff) {
++		return kIOReturnBadArgument;
++	}
++	if (args->scalarInput[0] != SWEET_AKS_SYSTEM_HANDLE) {
++		return kIOReturnNotFound;
++	}
++	len = args->structureInputDescriptor != NULL ?
++	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++	if (len == 0 || len > (wrap ? 8 * SWEET_KW_MAX_BLOCKS : sizeof(in))) {
++		return kIOReturnBadArgument;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		if (args->structureInputDescriptor->readBytes(0, in, len) != len) {
++			return kIOReturnIOError;
++		}
++	} else {
++		if (args->structureInput == NULL) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(in, args->structureInput, len);
++	}
++	if (!sweet_aks_class_key((uint32_t)args->scalarInput[1], kek)) {
++		bzero(in, sizeof(in));
++		IOLog("SWEET AKS: no 8-byte /chosen/unique-chip-id, key wrap unavailable\n");
++		return kIOReturnNotReady;
++	}
++	if (wrap) {
++		aes_encrypt_ctx ctx[1];
++		aes_encrypt_key256(kek, ctx);
++		rc = sweet_kw_wrap(in, len, out, sweet_aks_aes_encrypt, ctx);
++		bzero(ctx, sizeof(ctx));
++	} else {
++		aes_decrypt_ctx ctx[1];
++		aes_decrypt_key256(kek, ctx);
++		rc = sweet_kw_unwrap(in, len, out, sweet_aks_aes_decrypt, ctx);
++		bzero(ctx, sizeof(ctx));
++	}
++	bzero(kek, sizeof(kek));
++	bzero(in, sizeof(in));
++	if (rc == -1) {
++		ret = kIOReturnBadArgument;
++	} else if (rc != 0) {
++		ret = kIOReturnError;   /* integrity check failed: not wrapped by this key store, or damaged */
++	} else {
++		ret = sweet_aks_struct_out(args, out, wrap ? len + 8 : len - 8);
++	}
++	bzero(out, sizeof(out));
++	if (ret == kIOReturnSuccess && wrap && out_scalars >= 1) {
++		/* The class the key was wrapped under (aks_wrap_key's class_out): the requested one. */
++		args->scalarOutput[0] = args->scalarInput[1];
++		args->scalarOutputCount = 1;
++	}
++	return ret;
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -227,6 +359,10 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++	case kAKSWrapKey:
++	case kAKSUnwrapKey:
++		ret = sweet_aks_key_wrap(args, selector == kAKSWrapKey);
++		break;
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;
+diff --git a/b/iokit/Kernel/arm/SweetKeyWrap.h b/iokit/Kernel/arm/SweetKeyWrap.h
+new file mode 100755
+index 0000000..b16c6b4
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetKeyWrap.h
+@@ -0,0 +1,99 @@
++/*
++ * RFC 3394 AES key wrap for the SWEET AppleKeyStore stand-in.
++ *
++ * The AES block operation is passed in, so the same code runs in the kernel (libkern AES) and in the host test
++ * (OpenSSL, against the RFC 3394 section 4 vectors). Plaintext is n 64-bit blocks, 2 <= n <= SWEET_KW_MAX_BLOCKS;
++ * the wrapped form is n + 1 blocks. Unwrap checks the integrity value and clears its output on failure.
++ */
++#ifndef SWEET_KEY_WRAP_H
++#define SWEET_KEY_WRAP_H
++
++#include <stdint.h>
++#include <string.h>
++
++#define SWEET_KW_MAX_BLOCKS 8           /* up to 64-byte keys; libaks wraps 32-byte keys */
++
++typedef void (*sweet_kw_block_fn)(void *ctx, const uint8_t in[16], uint8_t out[16]);
++
++static const uint8_t sweet_kw_iv[8] = { 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6 };
++
++static inline void
++sweet_kw_xor_t(uint8_t a[8], uint64_t t)
++{
++	for (int k = 7; k >= 0; k--) {
++		a[k] ^= (uint8_t)t;
++		t >>= 8;
++	}
++}
++
++/* Wrap plain (len bytes, a multiple of 8, 16..64) into wrapped (len + 8 bytes). Returns 0, or -1 on a bad length. */
++static inline int
++sweet_kw_wrap(const uint8_t *plain, uint32_t len, uint8_t *wrapped, sweet_kw_block_fn encrypt, void *ctx)
++{
++	uint32_t n = len / 8;
++	uint8_t a[8], r[SWEET_KW_MAX_BLOCKS][8], b[16];
++
++	if (len % 8 != 0 || n < 2 || n > SWEET_KW_MAX_BLOCKS) {
++		return -1;
++	}
++	memcpy(a, sweet_kw_iv, 8);
++	memcpy(r, plain, len);
++	for (uint32_t j = 0; j <= 5; j++) {
++		for (uint32_t i = 1; i <= n; i++) {
++			memcpy(b, a, 8);
++			memcpy(b + 8, r[i - 1], 8);
++			encrypt(ctx, b, b);
++			memcpy(a, b, 8);
++			sweet_kw_xor_t(a, (uint64_t)n * j + i);
++			memcpy(r[i - 1], b + 8, 8);
++		}
++	}
++	memcpy(wrapped, a, 8);
++	memcpy(wrapped + 8, r, len);
++	memset(r, 0, sizeof(r));
++	memset(b, 0, sizeof(b));
++	return 0;
++}
++
++/*
++ * Unwrap wrapped (len bytes, a multiple of 8, 24..72) into plain (len - 8 bytes). Returns 0, -1 on a bad length,
++ * or -2 when the integrity value does not match (plain is then zeroed).
++ */
++static inline int
++sweet_kw_unwrap(const uint8_t *wrapped, uint32_t len, uint8_t *plain, sweet_kw_block_fn decrypt, void *ctx)
++{
++	uint32_t n = len / 8 - 1;
++	uint8_t a[8], r[SWEET_KW_MAX_BLOCKS][8], b[16];
++	uint8_t diff = 0;
++
++	if (len % 8 != 0 || len < 24 || n > SWEET_KW_MAX_BLOCKS) {
++		return -1;
++	}
++	memcpy(a, wrapped, 8);
++	memcpy(r, wrapped + 8, (size_t)n * 8);
++	for (int j = 5; j >= 0; j--) {
++		for (uint32_t i = n; i >= 1; i--) {
++			sweet_kw_xor_t(a, (uint64_t)n * (uint32_t)j + i);
++			memcpy(b, a, 8);
++			memcpy(b + 8, r[i - 1], 8);
++			decrypt(ctx, b, b);
++			memcpy(a, b, 8);
++			memcpy(r[i - 1], b + 8, 8);
++		}
++	}
++	for (int k = 0; k < 8; k++) {
++		diff |= (uint8_t)(a[k] ^ sweet_kw_iv[k]);
++	}
++	if (diff != 0) {
++		memset(plain, 0, (size_t)n * 8);
++		memset(r, 0, sizeof(r));
++		memset(b, 0, sizeof(b));
++		return -2;
++	}
++	memcpy(plain, r, (size_t)n * 8);
++	memset(r, 0, sizeof(r));
++	memset(b, 0, sizeof(b));
++	return 0;
++}
++
++#endif /* SWEET_KEY_WRAP_H */
