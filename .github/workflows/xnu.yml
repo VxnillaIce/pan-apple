@@ -17,6 +17,9 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      upload_relink:
+        description: upload xnu-buildtree and xnu-objects for local WSL relinks (~4 min extra)
+        default: "false"
   # no push trigger: every run is started by hand (private-repo macOS minutes are limited)
 
 concurrency:
@@ -32,7 +35,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -349,6 +352,9 @@ jobs:
           ls -d /Applications/Xcode*.app
           # Keep the compiler selection stable while validating xnu-8796 on Xcode 16.
           XC=/Applications/Xcode_16.0.app
+          if [ ! -d "$XC/Contents/Developer" ]; then
+            XC=$(ls -d /Applications/Xcode_16*.app | head -n 1)
+          fi
           test -d "$XC/Contents/Developer"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
@@ -406,7 +412,7 @@ jobs:
           PY
 
       - name: Package build tree for local compiles
-        if: always()
+        if: ${{ inputs.upload_relink == 'true' }}
         run: |
           # Generated headers, config option headers, mig output and the patched
           # source: enough to re-run any single compile command from the log locally.
@@ -421,7 +427,7 @@ jobs:
           ls -la buildtree.tgz
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ inputs.upload_relink == 'true' }}
         with:
           name: xnu-buildtree
           path: buildtree.tgz
@@ -440,7 +446,7 @@ jobs:
           ls -la out/kdk-libs
 
       - name: Package objects for local relinks
-        if: always()
+        if: ${{ inputs.upload_relink == 'true' }}
         run: |
           # Every object, file list and export list of the kernel link, plus the two link
           # libraries that only Xcode/blacktop have: wsl/local_relink.sh recompiles changed
@@ -458,7 +464,7 @@ jobs:
           ls -la objects.tgz linklibs.tgz linklibs
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ inputs.upload_relink == 'true' }}
         with:
           name: xnu-objects
           path: |

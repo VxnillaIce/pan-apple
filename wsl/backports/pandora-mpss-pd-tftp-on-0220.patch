@@ -233,6 +233,7 @@ diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
  }
  
 diff --git a/bsd/dev/radio/PandoraPdMapper.c b/bsd/dev/radio/PandoraPdMapper.c
+new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/radio/PandoraPdMapper.c	2026-12-10 02:08:22.276867396 +0800
 @@ -0,0 +1,236 @@
@@ -473,6 +474,7 @@ diff --git a/bsd/dev/radio/PandoraPdMapper.c b/bsd/dev/radio/PandoraPdMapper.c
 +    return finish_qmi(resp_out, txn, msg_id, end);
 +}
 diff --git a/bsd/dev/radio/PandoraPdMapper.h b/bsd/dev/radio/PandoraPdMapper.h
+new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/radio/PandoraPdMapper.h	2026-12-10 02:08:22.292994473 +0800
 @@ -0,0 +1,52 @@
@@ -529,6 +531,7 @@ diff --git a/bsd/dev/radio/PandoraPdMapper.h b/bsd/dev/radio/PandoraPdMapper.h
 +
 +#endif
 diff --git a/bsd/dev/radio/PandoraTftp.c b/bsd/dev/radio/PandoraTftp.c
+new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/radio/PandoraTftp.c	2026-12-10 02:08:22.309009285 +0800
 @@ -0,0 +1,465 @@
@@ -998,6 +1001,7 @@ diff --git a/bsd/dev/radio/PandoraTftp.c b/bsd/dev/radio/PandoraTftp.c
 +    }
 +}
 diff --git a/bsd/dev/radio/PandoraTftp.h b/bsd/dev/radio/PandoraTftp.h
+new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/radio/PandoraTftp.h	2026-12-10 02:08:22.320385541 +0800
 @@ -0,0 +1,91 @@
