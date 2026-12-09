@@ -1,0 +1,98 @@
+# k83: Bluetooth bridge HCI trace: the first 64 frames after the first client connects (bluetoothd commands ">" and controller frames "<", up to 40 bytes each) as "[bt] trace" lines, queued as notes and printed outside the lock; bounded, nothing else changes. To see which reply bluetoothd rejects after 0x0c31 (k82).
+diff --git a/bsd/dev/pagani_bt/BtBridge.c b/bsd/dev/pagani_bt/BtBridge.c
+index a7bdbb4..72cff53 100644
+--- a/bsd/dev/pagani_bt/BtBridge.c
++++ b/bsd/dev/pagani_bt/BtBridge.c
+@@ -5,7 +5,7 @@
+ #include "BtTlv.h"
+ #include "BtUtil.h"
+ 
+-enum {NoteConnect, NoteRefused, NoteGone, NoteVsc, NoteReady, NoteUp, NoteRefusedCommand, NoteGuard};
++enum {NoteConnect, NoteRefused, NoteGone, NoteVsc, NoteReady, NoteUp, NoteRefusedCommand, NoteTrace, NoteGuard};
+ enum {kRingMask = PbBridgeRingBytes - 1};
+ 
+ static void lock(PbBridge *b) {b->io->lock(b->io->ctx, 1);}
+@@ -50,6 +50,21 @@ static void note(PbBridge *b, uint32_t kind, uint32_t x, uint32_t y)
+     n->a = x;
+     n->b = y;
+ }
++/* One traced frame (dir 1: client to controller, 0: controller to client), held in the note itself. */
++static void trace(PbBridge *b, uint32_t dir, const uint8_t *f, uint32_t bytes)
++{
++    if (!b->connections || b->traced >= PbBridgeTraceFrames) return;
++    if (b->note_tail - b->note_head == PbBridgeNotes) {
++        b->notes_lost++;
++        return;
++    }
++    b->traced++;
++    PbBridgeNote *n = &b->notes[b->note_tail++ % PbBridgeNotes];
++    n->kind = NoteTrace;
++    n->a = dir;
++    n->b = bytes;
++    for (uint32_t i = 0; i < PbBridgeTraceBytes; ++i) n->data[i] = i < bytes ? f[i] : 0;
++}
+ static void say(PbBridge *b, const PbBridgeNote *n)
+ {
+     char line[160];
+@@ -84,6 +99,11 @@ static void say(PbBridge *b, const PbBridgeNote *n)
+         pb_text_kd(&t, "held_bytes", n->a);
+         pb_text_kd(&t, "client", n->b);
+         break;
++    case NoteTrace:
++        pb_text_str(&t, n->a ? "[bt] trace >" : "[bt] trace <");
++        pb_text_kd(&t, "len", n->b);
++        pb_text_bytes(&t, n->data, n->b < PbBridgeTraceBytes ? n->b : PbBridgeTraceBytes);
++        break;
+     case NoteRefusedCommand:
+         pb_text_str(&t, "[bt] controller refused");
+         pb_text_kx(&t, "opcode", n->a);
+@@ -195,6 +215,7 @@ static void from_client_packet(PbBridge *b)
+     uint32_t reply_bytes = 0;
+     uint16_t vendor = 0;
+     if (p[0] == PbH4Cmd) b->recent[b->recent_count++ % PbBridgeRecent] = (uint16_t)(p[1] | (uint16_t)p[2] << 8);
++    trace(b, 1, p, bytes);
+     /* 成帧已经保证了包的长度，这里只有回和不回两种 */
+     if (pb_h4_filter_tx(p, bytes, reply, &reply_bytes, &vendor) == PbFilterAnswered) {
+         remember_vsc(b, vendor);
+@@ -268,6 +289,7 @@ static void on_frame(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now
+         trip(b, PbGuardCrash);
+         return;
+     }
++    if (b->client) trace(b, 0, f, bytes);
+     const int own = command_answered(b, f, bytes, now);
+     const int verdict = pb_h4_filter_rx(f, bytes);
+     if (verdict == PbFilterDrop) {
+diff --git a/bsd/dev/pagani_bt/BtBridge.h b/bsd/dev/pagani_bt/BtBridge.h
+index 4684e1d..5b59b55 100644
+--- a/bsd/dev/pagani_bt/BtBridge.h
++++ b/bsd/dev/pagani_bt/BtBridge.h
+@@ -54,9 +54,11 @@ enum {
+     PbBridgeWaitStepMs = 50,
+     PbBridgeActiveMs = 64,          /* 最近这么久有过字节：1 ms 一轮 */
+     PbBridgeBusyPollMs = 1, PbBridgeIdlePollMs = 16, PbBridgeNoClientPollMs = 100,
+-    PbBridgeVscMax = 64, PbBridgeRecent = 16, PbBridgeNotes = 32,
++    PbBridgeVscMax = 64, PbBridgeRecent = 16, PbBridgeNotes = 64,
+     PbBridgeLogConnections = 32,    /* 崩溃循环别冲掉 ramoops */
+     PbBridgeLogRefusals = 16,
++    PbBridgeTraceFrames = 64,       /* k83: frames traced after the first client connects (both directions) */
++    PbBridgeTraceBytes = 40,        /* bytes of each traced frame that are logged */
+ };
+ 
+ typedef struct {
+@@ -83,7 +85,7 @@ typedef struct {
+     uint8_t data[PbBridgeRingBytes];
+ } PbRing;
+ 
+-typedef struct {uint32_t kind, a, b;} PbBridgeNote;
++typedef struct {uint32_t kind, a, b; uint8_t data[PbBridgeTraceBytes];} PbBridgeNote;
+ 
+ typedef struct {
+     const PbBridgeIo *io;
+@@ -108,6 +110,7 @@ typedef struct {
+     PbBridgeNote notes[PbBridgeNotes];
+     uint32_t note_head, note_tail, notes_lost;
+     uint32_t connections, refused, logged_connections, refused_logged;
++    uint32_t traced;
+     uint32_t packets_out, frames_in, frames_up, frames_dropped, frames_bad, frames_no_client, put_full, put_lost;
+     uint32_t tx_dropped, rx_paused, up_full;
+ } PbBridge;
