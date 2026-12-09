@@ -1,0 +1,202 @@
+# k84: Bluetooth: after HCI up the kernel sends Read/Write_Default_Erroneous_Data_Reporting (0x0c5a, 0x0c5b mode 0x00) and logs the results; only if the controller executes both with status 0 does the bridge set octet 18 bits 2,3 in the Read_Local_Supported_Commands reply bluetoothd receives (k83: the controller omits them and bluetoothd stops where 0x0c5b comes). Nothing answered locally.
+diff --git a/bsd/dev/pagani_bt/BtBridge.c b/bsd/dev/pagani_bt/BtBridge.c
+index 72cff53..3240fff 100644
+--- a/bsd/dev/pagani_bt/BtBridge.c
++++ b/bsd/dev/pagani_bt/BtBridge.c
+@@ -5,7 +5,8 @@
+ #include "BtTlv.h"
+ #include "BtUtil.h"
+ 
+-enum {NoteConnect, NoteRefused, NoteGone, NoteVsc, NoteReady, NoteUp, NoteRefusedCommand, NoteTrace, NoteGuard};
++enum {NoteConnect, NoteRefused, NoteGone, NoteVsc, NoteReady, NoteUp, NoteRefusedCommand, NoteTrace, NoteCommands,
++      NoteGuard};
+ enum {kRingMask = PbBridgeRingBytes - 1};
+ 
+ static void lock(PbBridge *b) {b->io->lock(b->io->ctx, 1);}
+@@ -104,6 +105,9 @@ static void say(PbBridge *b, const PbBridgeNote *n)
+         pb_text_kd(&t, "len", n->b);
+         pb_text_bytes(&t, n->data, n->b < PbBridgeTraceBytes ? n->b : PbBridgeTraceBytes);
+         break;
++    case NoteCommands:
++        pb_text_str(&t, "[bt] supported commands: octet 18 bits 2,3 set (controller executed 0x0c5a/0x0c5b)");
++        break;
+     case NoteRefusedCommand:
+         pb_text_str(&t, "[bt] controller refused");
+         pb_text_kx(&t, "opcode", n->a);
+@@ -282,6 +286,30 @@ static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint6
+     return 0;
+ }
+ 
++/* Read_Local_Supported_Commands answered with status 0 (Command Complete: 04 0e len n 02 10 status octets...):
++ * with erroneous_supported, a copy with octet 18 bits 2 and 3 set goes to the client. Anything else is unchanged. */
++enum {kCommandsFrame = 7 + 64, kOctet18 = 7 + 18};
++static const uint8_t *commands_reply(PbBridge *b, const uint8_t *f, uint32_t bytes, uint8_t copy[kCommandsFrame])
++{
++    if (!b->erroneous_supported || bytes != kCommandsFrame || f[0] != PbH4Evt || f[1] != PbEvtCommandComplete ||
++        f[4] != 0x02 || f[5] != 0x10 || f[6] != 0)
++        return f;
++    pb_copy(copy, f, bytes);
++    copy[kOctet18] |= 0x0c;
++    if (!b->erroneous_noted) {
++        b->erroneous_noted = 1;
++        note(b, NoteCommands, 0, 0);
++    }
++    return copy;
++}
++
++void pb_bridge_erroneous_supported(PbBridge *b, int ok)
++{
++    lock(b);
++    b->erroneous_supported = ok ? 1 : 0;
++    unlock(b);
++}
++
+ static void on_frame(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now)
+ {
+     b->frames_in++;
+@@ -289,6 +317,7 @@ static void on_frame(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now
+         trip(b, PbGuardCrash);
+         return;
+     }
++    uint8_t copy[kCommandsFrame];
+     if (b->client) trace(b, 0, f, bytes);
+     const int own = command_answered(b, f, bytes, now);
+     const int verdict = pb_h4_filter_rx(f, bytes);
+@@ -298,7 +327,7 @@ static void on_frame(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now
+         b->frames_bad++;
+     } else if (!b->client || own) {
+         b->frames_no_client++;
+-    } else if (!ring_put(&b->to_client, f, bytes)) {
++    } else if (!ring_put(&b->to_client, commands_reply(b, f, bytes, copy), bytes)) {
+         b->up_full++;                   /* PbBridgeReadRoom 管着，到不了这里 */
+     }
+ }
+diff --git a/bsd/dev/pagani_bt/BtBridge.h b/bsd/dev/pagani_bt/BtBridge.h
+index 5b59b55..d8b81ff 100644
+--- a/bsd/dev/pagani_bt/BtBridge.h
++++ b/bsd/dev/pagani_bt/BtBridge.h
+@@ -111,6 +111,7 @@ typedef struct {
+     uint32_t note_head, note_tail, notes_lost;
+     uint32_t connections, refused, logged_connections, refused_logged;
+     uint32_t traced;
++    uint8_t erroneous_supported, erroneous_noted;     /* k84: pb_bridge_erroneous_supported */
+     uint32_t packets_out, frames_in, frames_up, frames_dropped, frames_bad, frames_no_client, put_full, put_lost;
+     uint32_t tx_dropped, rx_paused, up_full;
+ } PbBridge;
+@@ -124,6 +125,9 @@ void pb_bridge_disconnect(PbBridge *b, uint32_t unit);
+ void pb_bridge_write(PbBridge *b, uint32_t unit, const uint8_t *data, uint32_t bytes);
+ /* 下载完成：接过成帧状态和下载路径多读的字节，开始工作。 */
+ void pb_bridge_up(PbBridge *b, const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes);
++/* k84: ok = the controller executed 0x0c5a and 0x0c5b at bring-up. Then octet 18 bits 2 and 3 are set in the
++ * Read_Local_Supported_Commands reply passed to the client; with ok = 0 the reply passes unchanged. */
++void pb_bridge_erroneous_supported(PbBridge *b, int ok);
+ /* 上电或下载失败。 */
+ void pb_bridge_fail(PbBridge *b);
+ /* 工作线程的一步。大于等于 0：下一步之前最多睡这么多毫秒（kick 能提前叫醒）；PbBridgeStop：trip 了。 */
+diff --git a/bsd/dev/pagani_bt/BtDownload.c b/bsd/dev/pagani_bt/BtDownload.c
+index 3f30fff..59f7300 100644
+--- a/bsd/dev/pagani_bt/BtDownload.c
++++ b/bsd/dev/pagani_bt/BtDownload.c
+@@ -529,6 +529,31 @@ int pb_dl_check(PbDl *d)
+     return done(d, PbStepCheck);
+ }
+ 
++/* Read_ and Write_Default_Erroneous_Data_Reporting: the controller does not list them in its supported commands,
++ * bluetoothd needs them. Ask the controller itself; mode 0x00 (disabled) is the spec default. */
++void pb_dl_erroneous_probe(PbDl *d)
++{
++    static const uint8_t mode_off = 0x00;
++    uint8_t rs = 0xff, ws = 0xff;
++    const int rr = hci_command(d, 0x0c5a, NULL, 0, &rs);
++    d->erroneous_mode = !rr && !rs && d->h4.have >= 8 ? d->h4.buf[7] : 0xff;
++    const int wr = hci_command(d, 0x0c5b, &mode_off, 1, &ws);
++    d->erroneous_read_status = rr ? 0xff : rs;
++    d->erroneous_write_status = wr ? 0xff : ws;
++    d->erroneous_ok = !rr && !wr && !rs && !ws;
++    char line[160];
++    PbText t;
++    pb_text_start(&t, line, sizeof line);
++    pb_text_str(&t, "[bt] erroneous data reporting probe");
++    pb_text_kd(&t, "read_rc", rr);
++    pb_text_kx(&t, "read_status", d->erroneous_read_status);
++    pb_text_kx(&t, "mode", d->erroneous_mode);
++    pb_text_kd(&t, "write_rc", wr);
++    pb_text_kx(&t, "write_status", d->erroneous_write_status);
++    pb_text_kd(&t, "supported", d->erroneous_ok);
++    say(d, line);
++}
++
+ int pb_dl_handover(PbDl *d)
+ {
+     /* Android 在 HCI_Reset 之后、协议栈第一次发送之前发一个 0xfd（跟踪 15.329925）。没有应答 HAL 也往下走，这里也只记录 */
+diff --git a/bsd/dev/pagani_bt/BtDownload.h b/bsd/dev/pagani_bt/BtDownload.h
+index a509163..fbb9803 100644
+--- a/bsd/dev/pagani_bt/BtDownload.h
++++ b/bsd/dev/pagani_bt/BtDownload.h
+@@ -80,6 +80,9 @@ typedef struct {
+     uint8_t local_version[8], local_addr[6], label_ok;
+     uint32_t packets, bytes, frames, ignored, acl_logs, log_budget, adverts;
+     int hci_ok;                     /* 步 409 通过 */
++    /* k84: Default Erroneous Data Reporting probe (0x0c5a read, 0x0c5b write mode 0); statuses 0xff = no answer */
++    uint8_t erroneous_read_status, erroneous_write_status, erroneous_mode;
++    int erroneous_ok;               /* both executed with status 0 */
+ } PbDl;
+ 
+ void pb_dl_init(PbDl *d, const PbXport *x, const PbDlConfig *cfg);
+@@ -91,6 +94,8 @@ int pb_dl_check(PbDl *d);           /* 步 409 */
+ int pb_dl_le_scan(PbDl *d, unsigned seconds);   /* 步 501 */
+ /* 步 601：把控制器交给 bluetoothd 之前再唤一次。下载路径多读的字节在 d->rx[rx_pos..rx_len)，成帧状态在 d->h4，由 BtBridge.c 接着用。 */
+ int pb_dl_handover(PbDl *d);
++/* k84: after pb_dl_check. Never fails the bring-up; the result is in erroneous_*. */
++void pb_dl_erroneous_probe(PbDl *d);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/bsd/dev/pandora_bt.c b/bsd/dev/pandora_bt.c
+index 17ce54b..35484db 100644
+--- a/bsd/dev/pandora_bt.c
++++ b/bsd/dev/pandora_bt.c
+@@ -5236,6 +5236,7 @@ uint32_t pagani_bt_uart_read(uint8_t *data, uint32_t max);
+ int pagani_bt_host_publish(const uint8_t address[6], uint32_t baud, int stand_in);
+ void pagani_bt_host_run(const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes);
+ void pagani_bt_host_failed(void);
++void pagani_bt_host_erroneous(int ok);       /* k84 */
+ 
+ int
+ pagani_bt_uart_write(const uint8_t *data, uint32_t bytes, unsigned timeout_ms)
+@@ -5337,6 +5338,10 @@ bt_level21(void)
+ 	pandora_log_sync();
+ 	if (host) {
+ 		if (!rc) {
++			/* k84: bluetoothd needs 0x0c5a/0x0c5b, the controller does not list them: ask it (logged). */
++			pb_dl_erroneous_probe(d);
++			pagani_bt_host_erroneous(d->erroneous_ok);
++			pandora_log_sync();
+ 			rc = pb_dl_handover(d);
+ 		}
+ 		if (rc) {
+diff --git a/iokit/Kernel/arm/PandoraBtHost.cpp b/iokit/Kernel/arm/PandoraBtHost.cpp
+index 8351458..8e58ed2 100644
+--- a/iokit/Kernel/arm/PandoraBtHost.cpp
++++ b/iokit/Kernel/arm/PandoraBtHost.cpp
+@@ -31,6 +31,7 @@ void proc_signal(int pid, int signum);
+ int pagani_bt_host_publish(const uint8_t address[6], uint32_t baud, int stand_in);
+ void pagani_bt_host_run(const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes);
+ void pagani_bt_host_failed(void);
++void pagani_bt_host_erroneous(int ok);
+ }
+ 
+ namespace {
+@@ -310,6 +311,12 @@ pagani_bt_host_run(const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes)
+ 	finish();
+ }
+ 
++extern "C" void
++pagani_bt_host_erroneous(int ok)
++{
++	pb_bridge_erroneous_supported(gBridge, ok);
++}
++
+ extern "C" void
+ pagani_bt_host_failed(void)
+ {
