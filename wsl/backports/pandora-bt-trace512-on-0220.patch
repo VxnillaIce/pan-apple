@@ -1,0 +1,18 @@
+# k85: Bluetooth diagnostics only: bridge traces 512 frames after the first client connects (k83: 64, ran out before bluetoothd's VSC stall), note queue 256. No behaviour change.
+diff --git a/bsd/dev/pagani_bt/BtBridge.h b/bsd/dev/pagani_bt/BtBridge.h
+index d8b81ff..8d1d356 100644
+--- a/bsd/dev/pagani_bt/BtBridge.h
++++ b/bsd/dev/pagani_bt/BtBridge.h
+@@ -54,10 +54,10 @@ enum {
+     PbBridgeWaitStepMs = 50,
+     PbBridgeActiveMs = 64,          /* 最近这么久有过字节：1 ms 一轮 */
+     PbBridgeBusyPollMs = 1, PbBridgeIdlePollMs = 16, PbBridgeNoClientPollMs = 100,
+-    PbBridgeVscMax = 64, PbBridgeRecent = 16, PbBridgeNotes = 64,
++    PbBridgeVscMax = 64, PbBridgeRecent = 16, PbBridgeNotes = 256,
+     PbBridgeLogConnections = 32,    /* 崩溃循环别冲掉 ramoops */
+     PbBridgeLogRefusals = 16,
+-    PbBridgeTraceFrames = 64,       /* k83: frames traced after the first client connects (both directions) */
++    PbBridgeTraceFrames = 512,      /* k83/k85: frames traced after the first client connects (both directions) */
+     PbBridgeTraceBytes = 40,        /* bytes of each traced frame that are logged */
+ };
+ 
