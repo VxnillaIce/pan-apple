@@ -1,0 +1,147 @@
+# k86: BtBridge marks stack_ready on 0x0c7a (Write_Synchronous_Flow_Control_Enable) when 0x0c5b is skipped, and sends a real HCI_LE_Set_Random_Address (0x2005) before 0x200b (Own_Address_Type=1/3) when no random address has been set since HCI_Reset.
+diff --git a/bsd/dev/pagani_bt/BtBridge.c b/bsd/dev/pagani_bt/BtBridge.c
+index 3240fff..d56746b 100644
+--- a/bsd/dev/pagani_bt/BtBridge.c
++++ b/bsd/dev/pagani_bt/BtBridge.c
+@@ -6,7 +6,8 @@
+ #include "BtUtil.h"
+ 
+ enum {NoteConnect, NoteRefused, NoteGone, NoteVsc, NoteReady, NoteUp, NoteRefusedCommand, NoteTrace, NoteCommands,
+-      NoteGuard};
++      NoteRand, NoteGuard};
++enum {kOpWriteSyncFlow = 0x0c7a, kOpLeSetRandomAddr = 0x2005, kOpLeSetScanParams = 0x200b};
+ enum {kRingMask = PbBridgeRingBytes - 1};
+ 
+ static void lock(PbBridge *b) {b->io->lock(b->io->ctx, 1);}
+@@ -108,6 +109,10 @@ static void say(PbBridge *b, const PbBridgeNote *n)
+     case NoteCommands:
+         pb_text_str(&t, "[bt] supported commands: octet 18 bits 2,3 set (controller executed 0x0c5a/0x0c5b)");
+         break;
++    case NoteRand:
++        pb_text_str(&t, "[bt] le random addr");
++        pb_text_kx(&t, "status", n->a);
++        break;
+     case NoteRefusedCommand:
+         pb_text_str(&t, "[bt] controller refused");
+         pb_text_kx(&t, "opcode", n->a);
+@@ -226,17 +231,35 @@ static void from_client_packet(PbBridge *b)
+         answer(b, reply, reply_bytes);
+     } else if (b->link == PbLinkStandIn) {
+         if (p[0] == PbH4Cmd) {
+-            if (p[1] == (uint8_t)PbOpErroneousData && p[2] == (uint8_t)(PbOpErroneousData >> 8)) stack_ready(b, now_ms(b));
++            const uint16_t op = (uint16_t)(p[1] | (uint16_t)p[2] << 8);
++            if (op == PbOpErroneousData || op == kOpWriteSyncFlow) stack_ready(b, now_ms(b));
+             reply_bytes = pb_standin_reply(p, bytes, b->address, reply);
+             if (reply_bytes) answer(b, reply, reply_bytes);
+         }
+     } else if (b->link == PbLinkDead) {
+         b->tx_dropped++;
+-    } else if (room_for(b, &b->to_uart, bytes) && ring_put(&b->to_uart, p, bytes)) {
+-        b->io->kick(b->io->ctx);
+     } else {
+-        b->tx_dropped++;
++        const int need_rand = p[0] == PbH4Cmd && bytes == 11 && p[1] == (uint8_t)kOpLeSetScanParams &&
++            p[2] == (uint8_t)(kOpLeSetScanParams >> 8) && p[3] == 7 && (p[9] == 1 || p[9] == 3) &&
++            !b->le_rand_set && !b->own_rand;
++        if (need_rand) {
++            const uint8_t rand_cmd[10] = {PbH4Cmd, (uint8_t)kOpLeSetRandomAddr, (uint8_t)(kOpLeSetRandomAddr >> 8), 6,
++                (uint8_t)(b->address[0] ^ 0x01), b->address[1], b->address[2],
++                b->address[3], b->address[4], (uint8_t)(b->address[5] | 0xc0)};
++            if (room_for(b, &b->to_uart, (uint32_t)sizeof rand_cmd + 2 + bytes) &&
++                ring_put(&b->to_uart, rand_cmd, sizeof rand_cmd) && ring_put(&b->to_uart, p, bytes)) {
++                b->own_rand = 1;
++                b->io->kick(b->io->ctx);
++            } else {
++                b->tx_dropped++;
++            }
++        } else if (room_for(b, &b->to_uart, bytes) && ring_put(&b->to_uart, p, bytes)) {
++            b->io->kick(b->io->ctx);
++        } else {
++            b->tx_dropped++;
++        }
+     }
++
+ }
+ 
+ /* 一包发下去了。 */
+@@ -249,7 +272,8 @@ static void after_write(PbBridge *b, uint64_t now)
+     if (opcode == PbOpHostCompleted) return;
+     if (!b->pending) b->pending_at = now;
+     b->pending++;
+-    if (opcode == PbOpErroneousData) stack_ready(b, now);
++    if (opcode == PbOpErroneousData || opcode == kOpWriteSyncFlow) stack_ready(b, now);
++    if (opcode == kOpLeSetRandomAddr && b->own_rand == 1) b->own_rand = 2;
+ }
+ 
+ /* Command Complete 和 Command Status 结清一条命令，opcode 0 只是控制器在报额度。返回 1：这是内核自己那条 HCI_Reset 的应答，不上交。 */
+@@ -276,12 +300,22 @@ static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint6
+     b->pending_at = now;
+     if (opcode == PbOpReset) {
+         b->pending = 0;                 /* 控制器复位了，别的命令不会再有应答 */
++        b->le_rand_set = 0;
++        b->own_rand = 0;
+         if (b->own_reset) {
+             b->own_reset = 0;
+             return 1;
+         }
+-    } else if (b->pending) {
+-        b->pending--;
++    } else {
++        if (b->pending) b->pending--;
++        if (opcode == kOpLeSetRandomAddr) {
++            if (!status) b->le_rand_set = 1;
++            if (b->own_rand == 2) {
++                b->own_rand = 0;
++                note(b, NoteRand, status, 0);
++                return 1;
++            }
++        }
+     }
+     return 0;
+ }
+@@ -380,6 +414,7 @@ int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid)
+         b->unit = unit;
+         b->pid = pid;
+         b->ready = b->ready_noted = 0;
++        b->le_rand_set = b->own_rand = 0;
+         b->connected_at = now_ms(b);
+         b->connections++;
+         pb_h4_tx_reset(&b->from_client);
+@@ -404,6 +439,7 @@ void pb_bridge_disconnect(PbBridge *b, uint32_t unit)
+         return;
+     }
+     b->client = 0;
++    b->le_rand_set = b->own_rand = 0;
+     ring_clear(&b->to_client);
+     ring_clear(&b->to_uart);
+     if (b->link == PbLinkUp) {
+@@ -460,7 +496,7 @@ int pb_bridge_step(PbBridge *b)
+         unlock(b);
+         return stop ? PbBridgeStop : PbBridgeIdlePollMs;
+     }
+-    const uint32_t bytes = ring_peek(&b->to_uart, b->out);
++    const uint32_t bytes = b->own_rand == 2 ? 0 : ring_peek(&b->to_uart, b->out);
+     if (bytes) {
+         ring_drop(&b->to_uart, bytes);
+         io->wake_room(io->ctx);
+@@ -513,7 +549,7 @@ int pb_bridge_step(PbBridge *b)
+     flush_client(b);
+     if (b->link == PbLinkUp) check_guards(b, now);
+     if (b->link != PbLinkUp) sleep_ms = PbBridgeStop;
+-    else if (ring_used(&b->to_uart)) sleep_ms = 0;
++    else if (ring_used(&b->to_uart) && b->own_rand != 2) sleep_ms = 0;
+     else if (b->pending || now < b->active_at + PbBridgeActiveMs) sleep_ms = PbBridgeBusyPollMs;
+     else sleep_ms = b->client ? PbBridgeIdlePollMs : PbBridgeNoClientPollMs;
+     unlock(b);
+diff --git a/bsd/dev/pagani_bt/BtBridge.h b/bsd/dev/pagani_bt/BtBridge.h
+index 8d1d356..8a051a2 100644
+--- a/bsd/dev/pagani_bt/BtBridge.h
++++ b/bsd/dev/pagani_bt/BtBridge.h
+@@ -112,6 +112,7 @@ typedef struct {
+     uint32_t connections, refused, logged_connections, refused_logged;
+     uint32_t traced;
+     uint8_t erroneous_supported, erroneous_noted;     /* k84: pb_bridge_erroneous_supported */
++    uint8_t le_rand_set, own_rand;                    /* k86: 0x2005 LE_Set_Random_Address state */
+     uint32_t packets_out, frames_in, frames_up, frames_dropped, frames_bad, frames_no_client, put_full, put_lost;
+     uint32_t tx_dropped, rx_paused, up_full;
+ } PbBridge;
