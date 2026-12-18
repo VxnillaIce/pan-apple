@@ -25,11 +25,10 @@ defaults:
 
 jobs:
   build:
-    # arm64 image again (2026-12-19): Homebrew no longer pours bottles on macos-26-intel, so `brew install llvm` built
-    # python, z3 and LLVM from source there (run 50370458928, 2 h 45 min in, cancelled). The arm64 queue waited for a
-    # runner on 2026-12-07 and again on 2026-12-19 (run 50398842444), so use the main arm64 pool, macos-15; Homebrew
-    # has arm64_sequoia bottles for llvm, lld and dtc. The build cross-compiles for arm64e on either host.
-    runs-on: macos-15
+    # Intel image (the arm64 macos-26 and macos-15 queues gave this repo no runner on 2026-12-07 and 2026-12-19, runs
+    # 50398842444 and 50399994282). Homebrew has no Intel macOS bottles of llvm or lld any more (run 50370458928 spent
+    # 2 h 45 min compiling them), so LLVM 23.1.7 comes from conda-forge below. The build cross-compiles for arm64e.
+    runs-on: macos-26-intel
     timeout-minutes: 300
     env:
       UNIXNU_DEVICE: ${{ github.workspace }}/device
@@ -56,10 +55,17 @@ jobs:
           # Part of the cache key: objects from one compiler are never reused with another.
           echo "XCODE_ID=$(basename "$x" .app)-$(xcodebuild -version | tail -1 | awk '{print $NF}')" >> "$GITHUB_ENV"
       - name: Install host tools
-        # Bottles only: fail in minutes instead of compiling LLVM for hours when a bottle is missing.
+        # LLVM and LLD 23.1.7 (Homebrew's current version) from conda-forge's osx-64 builds, linked where
+        # scripts/unixnu looks for Homebrew's keg-only LLVM. dtc and unifdef are small; Homebrew may build them.
         timeout-minutes: 20
         run: |
-          brew install --force-bottle llvm lld dtc
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP" bin/micromamba
+          "$RUNNER_TEMP/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$HOME/llvm" -c conda-forge             clang=23.1.7 lld=23.1.7 llvm-tools=23.1.7
+          mkdir -p /usr/local/opt
+          ln -sfn "$HOME/llvm" /usr/local/opt/llvm; ln -sfn "$HOME/llvm" /usr/local/opt/lld
+          /usr/local/opt/llvm/bin/clang --version | head -n 1; /usr/local/opt/lld/bin/ld64.lld --version
+          ls /usr/local/opt/llvm/bin/llvm-objcopy /usr/local/opt/llvm/bin/llvm-nm
+          brew install dtc
           command -v unifdef >/dev/null || { brew install unifdef; echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"; }
       - name: Toolchain
         run: |
