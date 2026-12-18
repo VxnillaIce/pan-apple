@@ -25,9 +25,10 @@ defaults:
 
 jobs:
   build:
-    # Intel image: the arm64 macos-26 queue left the job waiting for a runner (2026-12-07). The build cross-compiles
-    # for arm64e on either host.
-    runs-on: macos-26-intel
+    # arm64 image again (2026-12-19): Homebrew no longer pours bottles on macos-26-intel, so `brew install llvm` built
+    # python, z3 and LLVM from source there (run 50370458928, 2 h 45 min in, cancelled). The arm64 queue waited for a
+    # runner on 2026-12-07. The build cross-compiles for arm64e on either host.
+    runs-on: macos-26
     timeout-minutes: 300
     env:
       UNIXNU_DEVICE: ${{ github.workspace }}/device
@@ -54,8 +55,10 @@ jobs:
           # Part of the cache key: objects from one compiler are never reused with another.
           echo "XCODE_ID=$(basename "$x" .app)-$(xcodebuild -version | tail -1 | awk '{print $NF}')" >> "$GITHUB_ENV"
       - name: Install host tools
+        # Bottles only: fail in minutes instead of compiling LLVM for hours when a bottle is missing.
+        timeout-minutes: 20
         run: |
-          brew install llvm lld dtc
+          brew install --force-bottle llvm lld dtc
           command -v unifdef >/dev/null || { brew install unifdef; echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"; }
       - name: Toolchain
         run: |
