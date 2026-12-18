@@ -27,8 +27,9 @@ jobs:
   build:
     # arm64 image again (2026-12-19): Homebrew no longer pours bottles on macos-26-intel, so `brew install llvm` built
     # python, z3 and LLVM from source there (run 50370458928, 2 h 45 min in, cancelled). The arm64 queue waited for a
-    # runner on 2026-12-07. The build cross-compiles for arm64e on either host.
-    runs-on: macos-26
+    # runner on 2026-12-07 and again on 2026-12-19 (run 50398842444), so use the main arm64 pool, macos-15; Homebrew
+    # has arm64_sequoia bottles for llvm, lld and dtc. The build cross-compiles for arm64e on either host.
+    runs-on: macos-15
     timeout-minutes: 300
     env:
       UNIXNU_DEVICE: ${{ github.workspace }}/device
