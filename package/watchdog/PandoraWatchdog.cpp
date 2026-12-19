@@ -29,6 +29,14 @@
 // the user client (kIOUserClientEntitlementsKey, Apple's com.apple.private.iowatchdog.user-access) still applies.
 // k272e (2026-12-19): without the grant, IOServiceOpen failed before the user client was created and watchdogd trapped.
 //
+// Boot stage (PandoraBootStage, same file): after connecting, watchdogd matches IOPropertyMatch {IOPMUPrimary = 1} (the
+// Apple PMU) and aborts (brk #1) when nothing matches, k272f. It then sets IOPMUBootStage (a number) and IOPMUBootAppName
+// (the foreground application) there, which the PMU keeps across a panic. Its -wdt_no_pmu boot-arg and the ADT no-pmu
+// property are honoured only on internal builds (os_variant_has_internal_diagnostics), k272g. This service carries
+// IOPMUPrimary = 1 and records exactly those two properties: each is kept as a registry property and printed to the
+// Pandora log, the pinned file that survives a panic. Any other property is refused (kIOReturnUnsupported) and logged.
+// It has no user client and drives no hardware.
+//
 // APFS also looks IOWatchdog up (PFK transcription only), passes it to AppleARMWatchdogTimer's exported message function
 // (which returns an error when that driver has no instance) and releases it; no code outside that driver calls the
 // IOWatchdog virtual methods. IOWatchdog's own fields (after IOService, up to its 248-byte size) are kept zero here.
@@ -36,6 +44,10 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
@@ -339,6 +351,58 @@ IOReturn PandoraWatchdogUserClient::sIOKitMonitoring(OSObject *target, void *, I
   return kIOReturnSuccess;
 }
 
+class PandoraBootStage : public IOService {
+  OSDeclareDefaultStructors(PandoraBootStage);
+
+public:
+  bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+  IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(PandoraBootStage, IOService)
+
+bool PandoraBootStage::start(IOService *provider)
+{
+  if (!IOService::start(provider)) return false;
+  setProperty("IOPMUPrimary", 1ULL, 32);
+  registerService();
+  printf("PANDORA BOOTSTAGE: published (IOPMUPrimary; boot stage and foreground app are recorded in this log)\n");
+  return true;
+}
+
+IOReturn PandoraBootStage::setProperties(OSObject *properties)
+{
+  OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+  if (!dict) return kIOReturnBadArgument;
+  IOReturn result = kIOReturnSuccess;
+  OSCollectionIterator *keys = OSCollectionIterator::withCollection(dict);
+  if (!keys) return kIOReturnNoMemory;
+  while (OSSymbol *key = OSDynamicCast(OSSymbol, keys->getNextObject())) {
+    OSObject *value = dict->getObject(key);
+    OSNumber *number = OSDynamicCast(OSNumber, value);
+    OSString *string = OSDynamicCast(OSString, value);
+    OSData *data = OSDynamicCast(OSData, value);
+    if (key->isEqualTo("IOPMUBootStage") && number) {
+      setProperty(key, number);
+      printf("PANDORA BOOTSTAGE: stage 0x%llx\n", number->unsigned64BitValue());
+    } else if (key->isEqualTo("IOPMUBootAppName") && (string || data)) {
+      char name[64] = {};
+      if (string) {
+        strlcpy(name, string->getCStringNoCopy(), sizeof(name));
+      } else {
+        __builtin_memcpy(name, data->getBytesNoCopy(), (data->getLength() < sizeof(name) - 1 ? data->getLength() : sizeof(name) - 1));
+      }
+      setProperty(key, value);
+      printf("PANDORA BOOTSTAGE: foreground app %s\n", name);
+    } else {
+      printf("PANDORA BOOTSTAGE: property %s refused\n", key->getCStringNoCopy());
+      result = kIOReturnUnsupported;
+    }
+  }
+  keys->release();
+  return result;
+}
+
 extern "C" void pandora_watchdog_start(void)
 {
   uint32_t on = 1;
@@ -388,5 +452,13 @@ extern "C" void pandora_watchdog_start(void)
     if (watchdog && step[0] == 's') watchdog->detach(provider);
   }
   OSSafeReleaseNULL(watchdog);
+  PandoraBootStage *stage = OSTypeAlloc(PandoraBootStage);
+  step = !stage ? "alloc" : !stage->init() ? "init" : !stage->attach(provider) ? "attach" :
+         !stage->start(provider) ? "start" : nullptr;
+  if (step) {
+    printf("PANDORA BOOTSTAGE: %s failed\n", step);
+    if (stage && step[0] == 's') stage->detach(provider);
+  }
+  OSSafeReleaseNULL(stage);
   provider->release();
 }
