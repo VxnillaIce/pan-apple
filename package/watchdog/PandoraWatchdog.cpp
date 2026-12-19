@@ -22,6 +22,13 @@
 // panics with Apple's message. Kernel IOKit-quiesce monitoring is not implemented and is reported as off (selector 9).
 // Boot-arg pandora_watchdog=0 publishes nothing.
 //
+// Sandbox: watchdogd's profile admits only the user-client classes its entitlement com.apple.security.iokit-user-client-
+// class names (IOWatchdogUserClient for the watchdog), and the class name is that of the original driver, which this one
+// cannot reuse. So the service names watchdogd in NativeSandboxGrantProcess (the UniXNU kernel's grant, as the native GPU
+// driver's: it stands in for the sandbox's verdict on that process's open of this service only). The entitlement check of
+// the user client (kIOUserClientEntitlementsKey, Apple's com.apple.private.iowatchdog.user-access) still applies.
+// k272e (2026-12-19): without the grant, IOServiceOpen failed before the user client was created and watchdogd trapped.
+//
 // APFS also looks IOWatchdog up (PFK transcription only), passes it to AppleARMWatchdogTimer's exported message function
 // (which returns an error when that driver has no instance) and releases it; no code outside that driver calls the
 // IOWatchdog virtual methods. IOWatchdog's own fields (after IOService, up to its 248-byte size) are kept zero here.
@@ -101,6 +108,7 @@ bool PandoraWatchdog::start(IOService *provider)
   enabled = true;
   enabledAt = mach_absolute_time();
   setProperty(kIOUserClientClassKey, "PandoraWatchdogUserClient");
+  setProperty("NativeSandboxGrantProcess", "watchdogd");
   setProperty("PandoraWatchdogDefanged", defanged);
   registerService();
   printf("PANDORA WATCHDOG: IOWatchdog published (no watchdog hardware: missed check-ins are logged, never enforced%s)\n",
