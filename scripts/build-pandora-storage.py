@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parents[1]
 STORAGE_REVISION = '7edb88fbae296fb7c8ce2f64e115e116e566d51c'   # IOStorageFamily-337.100.1
 HID_REVISION = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'       # IOHIDFamily-2238.120.5
 HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice',
-            '__ZN16IOHIDEventDriver10gMetaClassE', '__ZTV16IOHIDEventDriver'}
+            '__ZN16IOHIDEventDriver10gMetaClassE', '__ZTV16IOHIDEventDriver',
+            '__ZN15IOAcceleratorES10gMetaClassE', '__ZTV15IOAcceleratorES'}
 
 
 def helper(name, path):
@@ -118,6 +119,8 @@ def object_vtable(raw, found, sections, name, count):
 HID_BASES = {
     'IOHIDDevice': dict(slots=207, pure={180}, original=('11IOHIDDevice',)),
     'IOHIDEventDriver': dict(slots=220, pure=set(), original=('16IOHIDEventDriver', '17IOHIDEventService')),
+    # IOGPUFamily's IOAcceleratorES: no virtual of its own (all 168 slots are IOService's), only its structors and metaclass.
+    'IOAcceleratorES': dict(slots=168, pure=set(), original=('15IOAcceleratorES',)),
 }
 HID_IOSERVICE_SLOTS = 168
 
@@ -258,7 +261,11 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     touch = device / 'package/input/PandoraTouch.cpp'
     # Apple's IOHIDEventDriver plus the edge-origin mark for the touch device (registered by pandora_touch_hid_start).
     touch_driver = device / 'package/input/PandoraTouchDriver.cpp'
-    for source in (base, driver, ram, watchdog, keystore, backlight, buttons, touch, touch_driver):
+    # The Adreno's user interface: AGXAccelerator on the original IOAcceleratorES, AGXDeviceUserClient (native); registered
+    # by pandora_adreno_start with boot-arg pandora_gpu_metal=1 (GPU driver: pandora-gpu.patch).
+    adreno = device / 'package/gpu/PandoraAdreno.cpp'
+    adreno_client = device / 'package/gpu/PandoraAdrenoClient.cpp'
+    for source in (base, driver, ram, watchdog, keystore, backlight, buttons, touch, touch_driver, adreno, adreno_client):
         output = out / (source.stem + '.o')
         extra = ['-idirafter', str(sdk_kernel)] if source in (buttons, touch, touch_driver) else []
         command = build.compile_command(cpp, source, output, includes, extra)
@@ -275,10 +282,12 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         objects.append(late)
         inputs[str(source)] = hashlib.sha256(source.read_bytes()).hexdigest()
     record_paths = {'IOHIDDevice': device / 'package/input/hid-device-24B156.json',
-                    'IOHIDEventDriver': device / 'package/input/hid-event-driver-24B156.json'}
+                    'IOHIDEventDriver': device / 'package/input/hid-event-driver-24B156.json',
+                    'IOAcceleratorES': device / 'package/gpu/accelerator-24B156.json'}
     hid_objects, hid_report = bind_hid({'PandoraButtons': (out / 'PandoraButtons.o', 'IOHIDDevice'),
                                         'PandoraTouch': (out / 'PandoraTouch.o', 'IOHIDDevice'),
-                                        'PandoraTouchDriver': (out / 'PandoraTouchDriver.o', 'IOHIDEventDriver')},
+                                        'PandoraTouchDriver': (out / 'PandoraTouchDriver.o', 'IOHIDEventDriver'),
+                                        'AGXAccelerator': (out / 'PandoraAdreno.o', 'IOAcceleratorES')},
                                        {base: json.loads(path.read_text()) for base, path in record_paths.items()},
                                        out, target.TRIPLE,
                                        subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'],
@@ -300,6 +309,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                    '__GLOBAL__sub_I_PandoraButtons.cpp', '_pandora_buttons_start',
                    '__GLOBAL__sub_I_PandoraTouch.cpp', '_pandora_touch_hid_start',
                    '__GLOBAL__sub_I_PandoraTouchDriver.cpp', '_pandora_touch_driver_register',
+                   '__GLOBAL__sub_I_PandoraAdreno.cpp', '__GLOBAL__sub_I_PandoraAdrenoClient.cpp', '_pandora_adreno_start',
+                   '_pandora_adreno_new_client',
                    '_native_ufs_store_write', '_sheng_boot_watchdog_policy'):
         if symbol not in nm:
             raise SystemExit(f'{symbol} missing from {archive}')

@@ -1,0 +1,4 @@
+NativeAdrenoABI.h: UniXNU/Adreno740 NativeAdrenoABI.h (MIT, SPDX header kept), NativeAdreno user-client wire ABI version 2,
+copied unchanged (sha256 53e57897984e1333b96b51f850320acc9916265e78eab99cfb93252790612912, fetched 2026-12-20). Struct
+layouts equal the iOS 16 version-1 header (pan-apple wsl/adreno/NativeAdrenoABI.h) for methods 1-16.
+accelerator-24B156.json: written by gen-accelerator-24B156.py from the 24B156 fileset kernelcache (not in this repository).
