@@ -40,6 +40,8 @@
 #include <kern/clock.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <libkern/c++/OSSymbol.h>
@@ -123,7 +125,33 @@ class PandoraButtons : public IOHIDDevice {
   uint8_t candidate, stable, seen;
   uint64_t since[4], until[4];
   uint8_t lastReport;
-  uint32_t polls, reports, readErrors;
+  uint32_t polls, reports, readErrors, treeDumps;
+
+  // Diagnostic (k272x): the service plane below this device, to see whether backboardd opened the IOHIDEventDriver
+  // service (its user clients carry IOUserClientCreator) and what the driver published.
+  static uint32_t number(IORegistryEntry *entry, const char *key) {
+    OSNumber *value = OSDynamicCast(OSNumber, entry->getProperty(key));
+    return value ? value->unsigned32BitValue() : 0xffffffffu;
+  }
+  static void dumpEntry(IORegistryEntry *entry, unsigned depth) {
+    if (depth > 5) return;
+    OSString *creator = OSDynamicCast(OSString, entry->getProperty("IOUserClientCreator"));
+    OSArray *pairs = OSDynamicCast(OSArray, entry->getProperty("DeviceUsagePairs"));
+    printf("PANDORA BUTTONS: tree %u %s 0x%llx usage %#x/%#x pairs %u creator %s\n", depth,
+           entry->getMetaClass()->getClassName(), entry->getRegistryEntryID(), number(entry, "PrimaryUsagePage"),
+           number(entry, "PrimaryUsage"), pairs ? pairs->getCount() : 0, creator ? creator->getCStringNoCopy() : "-");
+    OSIterator *children = entry->getChildIterator(gIOServicePlane);
+    if (!children) return;
+    while (OSObject *child = children->getNextObject()) {
+      IORegistryEntry *next = OSDynamicCast(IORegistryEntry, child);
+      if (next) dumpEntry(next, depth + 1);
+    }
+    children->release();
+  }
+  void dumpTree(const char *why) {
+    printf("PANDORA BUTTONS: tree dump %u (%s, %u reports)\n", ++treeDumps, why, reports);
+    dumpEntry(this, 0);
+  }
 
   bool spmiRead(uint16_t apid, uint8_t reg, uint8_t *out) {
     if (apid == kNoApid || !observer) return false;
@@ -247,7 +275,10 @@ class PandoraButtons : public IOHIDDevice {
       printf("PANDORA BUTTONS: power %d volume-up %d volume-down %d (pon %#x) -> report %#x handleReport %#x, %u sent\n",
              !!(report & KEY_POWER), !!(report & KEY_VOLUME_UP), !!(report & KEY_VOLUME_DOWN), pon, report, rc, reports);
       if (rc == kIOReturnSuccess) lastReport = report;
+      if ((report & KEYS_ALL) && treeDumps < 7) dumpTree("key down");
     }
+    if (polls == 5625u || polls == 11250u || polls == 22500u)  // 45 s, 90 s, 180 s
+      dumpTree("timer");
     if (++polls == 3750u || polls % 37500u == 0)  // after 30 s, then every 5 min
       printf("PANDORA BUTTONS: %u polls, %u reports, %u read errors\n", polls, reports, readErrors);
   }
