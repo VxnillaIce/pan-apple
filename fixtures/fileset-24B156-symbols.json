@@ -1,0 +1,936 @@
+{
+ "inputs": {
+  "kernelcache_sha256": "31bfa6e44934c0cfce3a1633eab90f27555cb285b6f417402965bcf8eca07a9e",
+  "entry": "com.apple.kernel"
+ },
+ "functions": [
+  {
+   "original": "0xfffffff00a1e2b18",
+   "original_size": 12,
+   "original_sha256": "fd0dd9fefbfab363cbac4739eb12ac083e7d06fcc28a2476146b8fbc2733a75f",
+   "native_symbol": "_mach_continuous_time",
+   "evidence": "Kext GOT alignment: 7 pointer slot(s) of com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleM2ScalerCSCDriver, com.apple.driver.ApplePMGR, com.apple.driver.IODARTFamily, com.apple.filesystems.apfs, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOMobileGraphicsFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _mach_continuous_time (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a1ea70c",
+   "original_size": 100,
+   "original_sha256": "78d58ef1c0374f048866a135e9b2cc67ee5b5461bef2e4c03c387262cc72a22e",
+   "native_symbol": "_kdp_register_callout",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMPlatform that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _kdp_register_callout (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a209114",
+   "original_size": 16,
+   "original_sha256": "c360777a1ce3d462d5bd6237e2cd32764c47dc29cd312d121caac55b5db11742",
+   "native_symbol": "_wakeup_all_with_inheritor",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _wakeup_all_with_inheritor (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a2093bc",
+   "original_size": 324,
+   "original_sha256": "bd325c80c6cfe458e1434ea5707f118ed91ed3b4e3391e438af142b53f2fa514",
+   "native_symbol": "_lck_rw_gate_destroy",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _lck_rw_gate_destroy (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a20aab8",
+   "original_size": 308,
+   "original_sha256": "0b60bcc86aeda73c9f07b8af321290b0165afac63dcab78b2c513252b73c0385",
+   "native_symbol": "_lck_mtx_gate_try_close",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.AppleImage4 that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _lck_mtx_gate_try_close (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a20abec",
+   "original_size": 296,
+   "original_sha256": "1d02ab14e944efd9c0d81565f726bb23956670e82ad6f3ee1bbec752e7be020d",
+   "native_symbol": "_lck_mtx_gate_close",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.AppleImage4 that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _lck_mtx_gate_close (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a20efd0",
+   "original_size": 56,
+   "original_sha256": "fc40ae160d329d2103fe9e9278509ed29d360daa7f457b36a61ddb3db9e4b7d4",
+   "native_symbol": "_printf",
+   "evidence": "Kext GOT alignment: 11 pointer slot(s) of com.apple.AppleFSCompression.AppleFSCompressionTypeZlib, com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleIISController, com.apple.driver.AppleMobileFileIntegrity, com.apple.filesystems.apfs, com.apple.iokit.IOCryptoAcceleratorFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHDCPFamily, com.apple.iokit.IOSurface, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _printf (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a20f150",
+   "original_size": 36,
+   "original_sha256": "7a7c5dafbe7f84f5eda81981230c2cb2c4a3432432ec2a1be3192f236a9eb51f",
+   "native_symbol": "_vprintf",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleEffaceableStorage, com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vprintf (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a23bb0c",
+   "original_size": 8,
+   "original_sha256": "4ff8a41cf6e76de52072073d56b34b20d5c51498c580a61b7843bb0f8c9b9a05",
+   "native_symbol": "_task_is_privileged",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _task_is_privileged (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a24a580",
+   "original_size": 140,
+   "original_sha256": "0d671cebff87b51906e95f5eedeb42494fb46c90a1fd84ee21cc4178ad31b6f4",
+   "native_symbol": "_task_reference",
+   "evidence": "Kext GOT alignment: 5 pointer slot(s) of com.apple.iokit.CoreAnalyticsFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOReportFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _task_reference (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a24f098",
+   "original_size": 12,
+   "original_sha256": "7b3960a8a9121a2f56675d87243500d7ec33ed3f269a1b13b0d28b4a8f047621",
+   "native_symbol": "_thread_tid",
+   "evidence": "Kext GOT alignment: 5 pointer slot(s) of com.apple.driver.AppleM2ScalerCSCDriver, com.apple.filesystems.apfs, com.apple.iokit.IOAVFamily, com.apple.iokit.IOHDCPFamily, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _thread_tid (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a2727ec",
+   "original_size": 124,
+   "original_sha256": "ee6f54529c19daa393c8bf05ded50e5b51909070f05a716df6b59b4af2e718fa",
+   "native_symbol": "_zone_require_ro",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _zone_require_ro (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a2769a8",
+   "original_size": 12,
+   "original_sha256": "acaf6bfba8e9050c18e42f30617bbae0210e2d0e24db2142deb8f01685e09c12",
+   "native_symbol": "_get_task_pidsuspended",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _get_task_pidsuspended (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a2bd574",
+   "original_size": 672,
+   "original_sha256": "3df12b16ccb05407d6c32f2449df7e94d74a4e7430a89ed439c03adca0d5e323",
+   "native_symbol": "_vm_map_copy_discard",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vm_map_copy_discard (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a2c3998",
+   "original_size": 32,
+   "original_sha256": "e8953bc1c3c4e2a104003f3b2f866ea2f0b0424acf53b9466fb57051f84794fc",
+   "native_symbol": "_vm_map_page_mask",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vm_map_page_mask (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a2f3074",
+   "original_size": 56,
+   "original_sha256": "5495730cedd78d283385a9824d476b35d81400f52740c8e91ac05b8de05a36f8",
+   "native_symbol": "_mach_vm_wire_level_monitor",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOGPUFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _mach_vm_wire_level_monitor (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a32042c",
+   "original_size": 28,
+   "original_sha256": "f706ae3bbefc11540dd5fa3348f6e6352442a278d0c8222b7853f00694a729c7",
+   "native_symbol": "_mach_vm_region",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOGPUFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _mach_vm_region (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3664a4",
+   "original_size": 52,
+   "original_sha256": "5bb0b7cdef55b56ff31061c4834417f2a71a86ceff9f96a6599d2b8464a365e1",
+   "native_symbol": "_cpu_to_processor",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMWatchdogTimer that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _cpu_to_processor (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36cdfc",
+   "original_size": 12,
+   "original_sha256": "6a0dfe064c40fb77df6131b0974a518eb5ff7b0edf8f838158283b688be0ceb4",
+   "native_symbol": "_ml_set_reset_time",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.ApplePMGR that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_set_reset_time (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36d384",
+   "original_size": 56,
+   "original_sha256": "44071423d7024e667e9b0f9c799a42aaac7f2c8ec6ab4d59debccee03eb6d38b",
+   "native_symbol": "_ml_cpu_signal",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMPlatform that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_cpu_signal (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36d5bc",
+   "original_size": 8,
+   "original_sha256": "60af1bf1add726603c59774b8e133b14246e3c45151b2009c733eb008a59f7e2",
+   "native_symbol": "_OSSynchronizeIO",
+   "evidence": "Kext GOT alignment: 3 pointer slot(s) of com.apple.iokit.IOAVFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _OSSynchronizeIO (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36d5c4",
+   "original_size": 20,
+   "original_sha256": "36dc1248589bdf947b57eb13a5a6cc6372e6b62bc6fc580b0778e24743f01e89",
+   "native_symbol": "_ml_get_interrupts_enabled",
+   "evidence": "Kext GOT alignment: 4 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.ApplePMGR, com.apple.driver.IODARTFamily, com.apple.iokit.IOSlowAdaptiveClockingFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_interrupts_enabled (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36eaf4",
+   "original_size": 12,
+   "original_sha256": "0e898276c9182b023e701ff336b39871162227b342552e94c0155e45fb59c188",
+   "native_symbol": "_ml_get_cpu_count",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_cpu_count (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36eb00",
+   "original_size": 16,
+   "original_sha256": "20e0d32de2fcb1afe0121d981f4735b16ee8b3a1f6fc87eee64f5b5b8d51018b",
+   "native_symbol": "_ml_get_boot_cpu_number",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMPlatform that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_boot_cpu_number (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36eb10",
+   "original_size": 88,
+   "original_sha256": "fbb3ecad7ba1c61d5dcf74f98e1a074fc81b3c355658cf5f44e828a913c9651a",
+   "native_symbol": "_ml_get_cpu_number",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_cpu_number (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36eb68",
+   "original_size": 120,
+   "original_sha256": "90fc70c4a6cd1d0aed3ce95cb95d2261be8122969c03c13e0a48dbfd3892e4ce",
+   "native_symbol": "_ml_get_cluster_number",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMPlatform that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_cluster_number (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36ebe0",
+   "original_size": 88,
+   "original_sha256": "ccb793a30331293327b04ea4eebebeef0262988e7a3cef09a5a8d5babf0ea7a7",
+   "native_symbol": "_ml_get_cpu_number_local",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.ApplePMGR that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_cpu_number_local (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36ec38",
+   "original_size": 124,
+   "original_sha256": "d3cb99f567a788b1efbebe54af6305f23e01c2ba4262e9adb48be7ccf054d50d",
+   "native_symbol": "_ml_get_cluster_number_local",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.ApplePMGR that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_cluster_number_local (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a36ecb4",
+   "original_size": 12,
+   "original_sha256": "70ee878a470295b5c8b286d26353e050c79dab68ccd60ebfa65f8b7091dc45fd",
+   "native_symbol": "_ml_get_max_cpu_number",
+   "evidence": "Kext GOT alignment: 3 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer, com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ml_get_max_cpu_number (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3753cc",
+   "original_size": 60,
+   "original_sha256": "a8dea71e7fb22b338fb2b35ab4445005665bfec5952e643eddfa63f61eda4a73",
+   "native_symbol": "_absolutetime_to_nanoseconds",
+   "evidence": "Kext GOT alignment: 12 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleM2ScalerCSCDriver, com.apple.driver.ApplePMGR, com.apple.driver.IODARTFamily, com.apple.filesystems.apfs, com.apple.iokit.IOAVFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHDCPFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOMobileGraphicsFamily, com.apple.iokit.IOStorageFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _absolutetime_to_nanoseconds (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a375408",
+   "original_size": 88,
+   "original_sha256": "d1edc0c24cb8111292fc833615f6804b0b405c3d184d4439b3989fa016b2fac3",
+   "native_symbol": "_nanoseconds_to_absolutetime",
+   "evidence": "Kext GOT alignment: 10 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.ApplePMGR, com.apple.driver.IODARTFamily, com.apple.filesystems.apfs, com.apple.iokit.IOAVFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOMobileGraphicsFamily, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _nanoseconds_to_absolutetime (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a375460",
+   "original_size": 96,
+   "original_sha256": "d3adf1ad256d231674726e4318e998f6352fa1336422f366010936a7f91ea771",
+   "native_symbol": "_clock_interval_to_absolutetime_interval",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleM2ScalerCSCDriver, com.apple.iokit.IOGPUFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _clock_interval_to_absolutetime_interval (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a379080",
+   "original_size": 12,
+   "original_sha256": "05129bc60c8e4ed242445628b030760f3f51335f68db123202ee04739b5b6c4a",
+   "native_symbol": "__get_commpage_priv_address",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __get_commpage_priv_address (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a38a884",
+   "original_size": 52,
+   "original_sha256": "7f3f988c723b78c7c6714899aa3f14ba49227afe7abb87e53cf23996b5e2e2d6",
+   "native_symbol": "_crc32",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleEffaceableStorage, com.apple.iokit.IOStorageFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _crc32 (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a38a8b8",
+   "original_size": 116,
+   "original_sha256": "7d3e60c1daa1f146cc5f0dc7a9a9c69aabb5c3309df4347797788b683fa2c808",
+   "native_symbol": "_random",
+   "evidence": "Kext GOT alignment: 3 pointer slot(s) of com.apple.driver.AppleM2ScalerCSCDriver, com.apple.filesystems.apfs, com.apple.iokit.IOAVFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _random (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a38a92c",
+   "original_size": 76,
+   "original_sha256": "afd7f0f988daad004bf2e5568f3a6e97c2e9c2a6955f356af7ee234d3ad715dd",
+   "native_symbol": "_strsep",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.AppleImage4 that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _strsep (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a38a978",
+   "original_size": 68,
+   "original_sha256": "0234c6f26c200cafecea311114863d9480183075613cae80421e67d70ad5a0a4",
+   "native_symbol": "_memchr",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _memchr (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3a0920",
+   "original_size": 116,
+   "original_sha256": "5be1386febde0a99d4e02e38f6385a6d4594d6f518e9d7d87973d9d7dce852f8",
+   "native_symbol": "_cluster_max_io_size",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _cluster_max_io_size (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3bb7c0",
+   "original_size": 8,
+   "original_sha256": "8ec97a677e97f9fa8d3463acaa2b21692eb8ff199b67178c31bfef6d91ead4a1",
+   "native_symbol": "_vnode_lookup",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.filesystems.apfs, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vnode_lookup (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3cb4e8",
+   "original_size": 12,
+   "original_sha256": "aac83474e3a71b6c090f6a5a9b818d547ce0051f47ec61e04a2380f07ebd1163",
+   "native_symbol": "_vnode_getfromfd",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.filesystems.apfs, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vnode_getfromfd (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3ee5c0",
+   "original_size": 80,
+   "original_sha256": "85691f66a26d333762d497715b314cd531c5f4f6ceccffdd889cdf33a0c06a65",
+   "native_symbol": "_vfs_context_iopolicy_unassigned_0x8000",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vfs_context_iopolicy_unassigned_0x8000 (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3f971c",
+   "original_size": 188,
+   "original_sha256": "8adce3dc87462fc4b351c52371f9b51022455b400987e89cc1c2aa69c8e86ef3",
+   "native_symbol": "_cp_os_version",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _cp_os_version (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a3fafc8",
+   "original_size": 76,
+   "original_sha256": "70df5505852c7172457fc9d8c4463ad20f24b7555b2b803ed7e8ba2731f9003d",
+   "native_symbol": "_fifo_pathconf",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _fifo_pathconf (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6bdcf0",
+   "original_size": 60,
+   "original_sha256": "c3655affb4b6340719620b41e759fe59fe186eec92d75c7164b1f89b3d861716",
+   "native_symbol": "_csblob_get_trust_level",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _csblob_get_trust_level (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6bf2e0",
+   "original_size": 8,
+   "original_sha256": "cb54949d467f73d9dcbdbcb28d5a644a4eec1b14f07f76f0b273836bd51115b8",
+   "native_symbol": "_launch_constraint_data_get_launch_type",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _launch_constraint_data_get_launch_type (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6fa5b0",
+   "original_size": 116,
+   "original_sha256": "e2d8dc3374c7e7800967ce835b6e96cbbfcbf2440d01113184698905e19b2ea0",
+   "native_symbol": "_proc_ppid",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_ppid (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6faef0",
+   "original_size": 428,
+   "original_sha256": "f513d039aeeace44ab50af85d4d4da138c5634b61d86a20a42cf0cb2bec41e39",
+   "native_symbol": "_proc_parent",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_parent (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6fb09c",
+   "original_size": 144,
+   "original_sha256": "a445050736d990c1f6f016096c4b32edad82124947ed03dfdf5e2b7432ae7e45",
+   "native_symbol": "_proc_name",
+   "evidence": "Kext GOT alignment: 7 pointer slot(s) of com.apple.driver.AppleM2ScalerCSCDriver, com.apple.driver.AppleMobileFileIntegrity, com.apple.filesystems.apfs, com.apple.iokit.CoreAnalyticsFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_name (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6fb5bc",
+   "original_size": 20,
+   "original_sha256": "f70b5e56c74e099be7cde880b258305ab537879f9fa7e1df8d31118f624f8aec",
+   "native_symbol": "_proc_task",
+   "evidence": "Kext GOT alignment: 4 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.filesystems.apfs, com.apple.security.AppleImage4, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_task (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6fb900",
+   "original_size": 268,
+   "original_sha256": "c032845d08630a1b25d3ae771fe6543ec45cd17fde04015e6be614678262fe60",
+   "native_symbol": "_proc_getcdhash_with_length",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_getcdhash_with_length (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6fbfd0",
+   "original_size": 308,
+   "original_sha256": "5b44d5bc023b83c88baeb262111818d8652a8ae6b4861b20e538d0d5e1e866a5",
+   "native_symbol": "_proc_getexecutablevnode",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_getexecutablevnode (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6fc104",
+   "original_size": 260,
+   "original_sha256": "7edabb1f862b45eba106fea02a0380cebdcc0191a10695da2044414aec93c020",
+   "native_symbol": "_proc_getexecutablevnode_noblock",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_getexecutablevnode_noblock (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a6ff124",
+   "original_size": 12,
+   "original_sha256": "c8c85f55d1d492f1ad98f1235cf50bb61a1bd4a58d6f2f134a3959bcb9ffd914",
+   "native_symbol": "_proc_is_forcing_hfs_case_sensitivity",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_is_forcing_hfs_case_sensitivity (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a701ab4",
+   "original_size": 8,
+   "original_sha256": "a2e28d6b3f73d0b0251bc7d259573fb064536ce8240cdf9c1eb3c614e9c5fd54",
+   "native_symbol": "_proc_pgrpid",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_pgrpid (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a702064",
+   "original_size": 256,
+   "original_sha256": "80e59f99004cb00f922e94ba33d82bceaba8541ecac6cbc88b8725cab0e454f1",
+   "native_symbol": "_proc_get_syscall_filter_mask",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_get_syscall_filter_mask (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a7023d4",
+   "original_size": 60,
+   "original_sha256": "884c74014538911555cb91d346006b6ee7fbcd11b5961f173e900eb278625132",
+   "native_symbol": "_proc_set_filter_message_flag",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _proc_set_filter_message_flag (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a73705c",
+   "original_size": 124,
+   "original_sha256": "77c256c999f8118adb4731c9503bdf3c4c42880c9a866d342aca174202b807e0",
+   "native_symbol": "_check_trust_cache_runtime_for_uuid",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _check_trust_cache_runtime_for_uuid (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a737764",
+   "original_size": 180,
+   "original_sha256": "1edfeb3868c2fa4b39748a317834ee05d126938270ea4722f88056b4bcddd420",
+   "native_symbol": "_query_trust_cache_with_length",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _query_trust_cache_with_length (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a7378d0",
+   "original_size": 124,
+   "original_sha256": "a68682fb74a4ae500175894584862a6eda479ba81bf38499060339b718758f83",
+   "native_symbol": "_query_trust_cache_for_rem_with_length",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _query_trust_cache_for_rem_with_length (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a737f4c",
+   "original_size": 236,
+   "original_sha256": "296abf4ffe738730ce593b48a1b1189be9d4ee5bb6ef84cc644a95343c33ff57",
+   "native_symbol": "_code_signing_configuration",
+   "evidence": "Kext GOT alignment: 3 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.security.AppleImage4, com.apple.security.Image4 that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _code_signing_configuration (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738100",
+   "original_size": 80,
+   "original_sha256": "087b8359f1e9f58fad3105b1d9ee000ce0375bc18916088abffd1746b2ffce00",
+   "native_symbol": "_enable_developer_mode",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _enable_developer_mode (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738150",
+   "original_size": 80,
+   "original_sha256": "938f91b0cecbe2af310cf1c099d50892b7c0e775d061dd134e8f1d29205aa6ff",
+   "native_symbol": "_disable_developer_mode",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _disable_developer_mode (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a7381a0",
+   "original_size": 24,
+   "original_sha256": "60db4e2c0b1e02f802cb2f020d71b1525561e480530c5015dbe3ad664637628b",
+   "native_symbol": "_developer_mode_state",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _developer_mode_state (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a7381b8",
+   "original_size": 64,
+   "original_sha256": "3f1fb5555d87eb4bd6cabe905c8d71818696cc13119ad8fc69b1b4eaf5852aef",
+   "native_symbol": "_research_mode_state",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _research_mode_state (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a7381f8",
+   "original_size": 64,
+   "original_sha256": "d4c2dfc723aa1286106b1d3ef007d264686a07a6d7bd6d9449b7e395e136facd",
+   "native_symbol": "_extended_research_mode_state",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _extended_research_mode_state (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738238",
+   "original_size": 64,
+   "original_sha256": "9426ddbedfc8724e51ed873f84235ebed01872154c1e5ab752647c07bc2807e0",
+   "native_symbol": "_restricted_execution_mode_enable",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _restricted_execution_mode_enable (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738278",
+   "original_size": 40,
+   "original_sha256": "fe4bb7e84d9bebae59e200ff1638f7efcb9580e72e1af7088306a26526372d0b",
+   "native_symbol": "_restricted_execution_mode_state",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _restricted_execution_mode_state (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a7382a0",
+   "original_size": 72,
+   "original_sha256": "e1666231f6a985355c90d36abca796c142a510da259747c50bde795a364023cb",
+   "native_symbol": "_update_csm_device_state",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _update_csm_device_state (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a7382e8",
+   "original_size": 100,
+   "original_sha256": "7116ba9395ba01f9296f6694c312bed2ddee632ae3bf6682fcb33d467eec43dd",
+   "native_symbol": "_complete_security_boot_mode",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _complete_security_boot_mode (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a73834c",
+   "original_size": 4,
+   "original_sha256": "788f1512f26f87f558ccda89030f23036527961be061f31e047ad5b93b8aafe2",
+   "native_symbol": "_garbage_collect_provisioning_profiles",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _garbage_collect_provisioning_profiles (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738a70",
+   "original_size": 8,
+   "original_sha256": "2967d9f304f0a5b51192ab1e82f8a8f49b0f3b31b26263e9d864dda096b6ee3b",
+   "native_symbol": "_set_compilation_service_cdhash_ext",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _set_compilation_service_cdhash_ext (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738aec",
+   "original_size": 8,
+   "original_sha256": "b58810f0892fcc5c8599bc2b7636773436bac2f30cb5ba97a6eec76dc5fd0489",
+   "native_symbol": "_match_compilation_service_cdhash_ext",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _match_compilation_service_cdhash_ext (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738af4",
+   "original_size": 76,
+   "original_sha256": "add191cb66f7d55f4998eb729f8ea7b2fcfe170b945d1d2bf4d1aa3be27cf3fa",
+   "native_symbol": "_set_local_signing_public_key",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _set_local_signing_public_key (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738b40",
+   "original_size": 84,
+   "original_sha256": "b64af74d5affeb337a9753adb58d15f241376464d846578f4fc9416f85f7d6fc",
+   "native_symbol": "_get_local_signing_public_key",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _get_local_signing_public_key (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738b94",
+   "original_size": 80,
+   "original_sha256": "7fa800b84890f7a14c88e888feec3546730b8a9bc6ce9d87425b664c5efd84a0",
+   "native_symbol": "_unrestrict_local_signing_cdhash_ext",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _unrestrict_local_signing_cdhash_ext (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a738c7c",
+   "original_size": 256,
+   "original_sha256": "b66b98b8e64b6b710680be863019885fc272dd5651fb0fc403bacde7c193ad94",
+   "native_symbol": "_csm_resolve_os_entitlements_from_proc",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _csm_resolve_os_entitlements_from_proc (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a75b4ec",
+   "original_size": 172,
+   "original_sha256": "008ebe68ef3bc1ff4c8ae52f9894aed970fb168e80b373037abbb0cf51cfeb13",
+   "native_symbol": "_csblob_register_profile",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _csblob_register_profile (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a75d148",
+   "original_size": 128,
+   "original_sha256": "0a19c5027e92fc561a060a0c8f02800cd23dbc38048af437665bcbbad8948a62",
+   "native_symbol": "_ubc_upl_commit_range",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ubc_upl_commit_range (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a75d238",
+   "original_size": 4,
+   "original_sha256": "9943a2147a808cadc5c5be6d3b0ccd2e1ae3db9b8e02793e5d3dfc9dcb7a3e5d",
+   "native_symbol": "_ubc_upl_range_needed",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ubc_upl_range_needed (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a75d23c",
+   "original_size": 96,
+   "original_sha256": "b514a484b98de32a17d4526e66e3b722352e743499be3ee02117cd0753df8f46",
+   "native_symbol": "_ubc_is_mapped",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ubc_is_mapped (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a75d29c",
+   "original_size": 88,
+   "original_sha256": "3854aa63326239f21ab9ced7589e05d9d9284374e1ab6b0896e7db966be2ab3a",
+   "native_symbol": "_ubc_is_mapped_writable",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.filesystems.apfs, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ubc_is_mapped_writable (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a75d2f4",
+   "original_size": 88,
+   "original_sha256": "dd6b4e47c49fb51d44654df6db2cc4530107fd948acdba2608ce7a6a1b76a7f8",
+   "native_symbol": "_ubc_was_mapped_writable",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _ubc_was_mapped_writable (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a760db4",
+   "original_size": 20,
+   "original_sha256": "2134a89dcd1a29dbc6d0c60a354c0ebf0f40848d73234eb6a476a6a32bc68b72",
+   "native_symbol": "_cs_blob_reset_cache",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _cs_blob_reset_cache (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a799fa0",
+   "original_size": 304,
+   "original_sha256": "fe5f78578b37f03eeb30bd809676e26112e0534376b87da267d2a889d5c9e768",
+   "native_symbol": "_sock_getsockname",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _sock_getsockname (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a870f78",
+   "original_size": 40,
+   "original_sha256": "cde9f18073098046841fac59413e236b8c7a4f07344c83229a58c4b963abd96a",
+   "native_symbol": "__ZN7OSArray9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE",
+   "evidence": "Kext GOT alignment: 3 pointer slot(s) of com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN7OSArray9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a878314",
+   "original_size": 40,
+   "original_sha256": "494131ee9883f28a61adbb22106408d852904f060b129690abc78980a079c483",
+   "native_symbol": "__ZN12OSDictionary9setObjectEPKcRK11OSSharedPtrIK15OSMetaClassBaseE",
+   "evidence": "Kext GOT alignment: 5 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.filesystems.apfs, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN12OSDictionary9setObjectEPKcRK11OSSharedPtrIK15OSMetaClassBaseE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8a27b8",
+   "original_size": 36,
+   "original_sha256": "ae569f782bcb6a4ebb865e1332aee071c215ae7da0db7ddf03c4b4c4dd7ce66e",
+   "native_symbol": "__ZNK8OSNumber11doubleValueEv",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZNK8OSNumber11doubleValueEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8a855c",
+   "original_size": 32,
+   "original_sha256": "03597a65ddfd5098aa5676919ec7dae0d0624d6c78658e6ce2f4de2b08da6253",
+   "native_symbol": "__ZN5OSSet9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOGPUFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN5OSSet9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8b03b0",
+   "original_size": 156,
+   "original_sha256": "29bf15f4a980ada816e4fe4796068d5ecd36d764f347e7ef7d6a96d46a264dc1",
+   "native_symbol": "__ZN11OSSerialize10setIndexedEb",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN11OSSerialize10setIndexedEb (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8ba2c4",
+   "original_size": 184,
+   "original_sha256": "1ec978e3bb9f43b4dfc7d3079ce129378fa96c079687e941c50ea597766c871e",
+   "native_symbol": "_os_pcpu_ref_init",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _os_pcpu_ref_init (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8ba590",
+   "original_size": 56,
+   "original_sha256": "bd6fac318b32c766fe189512880b79e5ce6508a91052b2502a82e4b715c579d3",
+   "native_symbol": "_os_pcpu_ref_retain_try",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _os_pcpu_ref_retain_try (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8ba644",
+   "original_size": 56,
+   "original_sha256": "0fcc3a0e9dd776f6342f48fc7040a58d8f2f69b33a8cd9fcfc05ff1f34e2eab4",
+   "native_symbol": "_os_pcpu_ref_release",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _os_pcpu_ref_release (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8c8850",
+   "original_size": 288,
+   "original_sha256": "05679b5d7ceade198f3df7d465e190b2ebc51bf63ff8c7fc450ba5cc9a3d0e6f",
+   "native_symbol": "__ZN9IOService12Start_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOHIDFamily, com.apple.iokit.IOStorageFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN9IOService12Start_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8c8970",
+   "original_size": 288,
+   "original_sha256": "5bec6f9098c3bfed1d53471e5dd0c5963961237fabf19dbf70ee6a1992aff928",
+   "native_symbol": "__ZN9IOService11Stop_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOHIDFamily, com.apple.iokit.IOStorageFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN9IOService11Stop_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8c8e88",
+   "original_size": 276,
+   "original_sha256": "fc854d85be1ef5b4deba857551798258e9c35d19f28b33014633354e4d1e4eb1",
+   "native_symbol": "__ZN9IOService20SetProperties_InvokeE5IORPCP15OSMetaClassBasePFiS2_P12OSDictionaryE",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN9IOService20SetProperties_InvokeE5IORPCP15OSMetaClassBasePFiS2_P12OSDictionaryE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a8da478",
+   "original_size": 12,
+   "original_sha256": "e90e38a7d71e3228392a70e1e899e21d27dfb3067ba8bdd4c50ab1fff3817b5e",
+   "native_symbol": "_IOLockAlloc",
+   "evidence": "Kext GOT alignment: 16 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleIISController, com.apple.driver.AppleM2ScalerCSCDriver, com.apple.driver.AppleMobileFileIntegrity, com.apple.driver.IODARTFamily, com.apple.filesystems.apfs, com.apple.iokit.CoreAnalyticsFamily, com.apple.iokit.IOAVFamily, com.apple.iokit.IOCryptoAcceleratorFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOMobileGraphicsFamily, com.apple.iokit.IOReportFamily, com.apple.iokit.IOStorageFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _IOLockAlloc (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a906f04",
+   "original_size": 12,
+   "original_sha256": "199aa6abd48c91cae05e62fa030cfbecf5f29ac0f6f0625eba4744465f210adb",
+   "native_symbol": "__ZN9IOService11getPlatformEv",
+   "evidence": "Kext GOT alignment: 3 pointer slot(s) of com.apple.driver.AppleMobileFileIntegrity, com.apple.filesystems.apfs, com.apple.iokit.IOMobileGraphicsFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN9IOService11getPlatformEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a906f10",
+   "original_size": 12,
+   "original_sha256": "cd343df104e2970676071f44885e9f384717ff11940c02ced157d504a2e84bf0",
+   "native_symbol": "__ZN9IOService15getPMRootDomainEv",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.ApplePMGR that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN9IOService15getPMRootDomainEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a906f1c",
+   "original_size": 12,
+   "original_sha256": "f2fc047210a21123545af7f29bda1642248293959322a90f5da76a1205fe3d1e",
+   "native_symbol": "__ZN9IOService18getResourceServiceEv",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN9IOService18getResourceServiceEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a934cc8",
+   "original_size": 8,
+   "original_sha256": "303da3301898a95e86f40a0e005bc411a134e5d7bc97e044157001606ef01a2a",
+   "native_symbol": "__ZN13IOEventSource7setNextEPS_",
+   "evidence": "Kext GOT alignment: 13 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.iokit.CoreAnalyticsFamily, com.apple.iokit.IOAVFamily, com.apple.iokit.IOHDCPFamily, com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN13IOEventSource7setNextEPS_ (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a935540",
+   "original_size": 32,
+   "original_sha256": "e7cbd86e8fed35973d75255ac067c79162e966b133e27d912a0fd30c53e3f9ed",
+   "native_symbol": "__ZN13IOEventSource19signalWorkAvailableEv",
+   "evidence": "Kext GOT alignment: 4 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.iokit.CoreAnalyticsFamily, com.apple.iokit.IOAVFamily, com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN13IOEventSource19signalWorkAvailableEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a935560",
+   "original_size": 32,
+   "original_sha256": "6dbf50e55a6aa15c0ee226e84ea80b5d335b5a654595b7b4890bb387aad39587",
+   "native_symbol": "__ZN13IOEventSource8openGateEv",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOAVFamily, com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN13IOEventSource8openGateEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a935580",
+   "original_size": 32,
+   "original_sha256": "7a54f0432a09546afadd594113618f4c87da166daedee7dfaf444a7f2cc636f3",
+   "native_symbol": "__ZN13IOEventSource9closeGateEv",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOAVFamily, com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN13IOEventSource9closeGateEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a9355c0",
+   "original_size": 32,
+   "original_sha256": "355f1b20f3b3ea588ff97067192b81cf6908532e9d79af5ec7b6211535557e59",
+   "native_symbol": "__ZN13IOEventSource9sleepGateEPvj",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMPlatform that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN13IOEventSource9sleepGateEPvj (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a9355e0",
+   "original_size": 40,
+   "original_sha256": "9a8439dc1df624171b2d67ef8f776dd9949a363ca0cebc74a2380646525f85c0",
+   "native_symbol": "__ZN13IOEventSource9sleepGateEPvyj",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOAVFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN13IOEventSource9sleepGateEPvyj (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a935608",
+   "original_size": 32,
+   "original_sha256": "f2ce2b72585ae5618ee3a022f3245e6080c225c94fab344170ab98f6a29e5d20",
+   "native_symbol": "__ZN13IOEventSource10wakeupGateEPvb",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.iokit.IOAVFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN13IOEventSource10wakeupGateEPvb (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a953b2c",
+   "original_size": 16,
+   "original_sha256": "79c5aeb8628e8b279b1d5c90ba5d3f938c810a0671b42caea419b3ec7ed52773",
+   "native_symbol": "__ZN18IOMemoryDescriptor10setContextEP8OSObject",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN18IOMemoryDescriptor10setContextEP8OSObject (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a953b3c",
+   "original_size": 56,
+   "original_sha256": "db92cf543a6e4bc532172950c5689c7d4deac695c95da326e50840b0142e51ef",
+   "native_symbol": "__ZN18IOMemoryDescriptor15getDescriptorIDEv",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOGPUFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN18IOMemoryDescriptor15getDescriptorIDEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a95465c",
+   "original_size": 40,
+   "original_sha256": "0d4601a9f23bd479a717defddc3d2bf2056f20f328b84bcc89549a91d201cc32",
+   "native_symbol": "__ZN11IOMemoryMap18getPhysicalAddressEv",
+   "evidence": "Kext GOT alignment: 5 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleM2ScalerCSCDriver, com.apple.driver.ApplePMGR, com.apple.iokit.IOMobileGraphicsFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN11IOMemoryMap18getPhysicalAddressEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a954990",
+   "original_size": 40,
+   "original_sha256": "3259143c0ca68f120240f1c75e788021c550eeba5d71edc8f28c378bdf6038e7",
+   "native_symbol": "__ZN18IOMemoryDescriptor18getPhysicalAddressEv",
+   "evidence": "Kext GOT alignment: 4 pointer slot(s) of com.apple.driver.ApplePMGR, com.apple.driver.IODARTFamily, com.apple.iokit.IOCryptoAcceleratorFamily, com.apple.iokit.IOMobileGraphicsFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN18IOMemoryDescriptor18getPhysicalAddressEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a98da28",
+   "original_size": 420,
+   "original_sha256": "cd122fe2cffbbf546b5778939b44a49fead4d17ff04e12179b76bc80bf507d2b",
+   "native_symbol": "_IOCircularDataQueueEnqueue",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _IOCircularDataQueueEnqueue (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a9917e4",
+   "original_size": 660,
+   "original_sha256": "751b1c63d82771b3ad1ce489d01e55664ed13ed515fe641dcb66887fd08b51fc",
+   "native_symbol": "__ZN10IOReporter16updateAllReportsEP5OSSetP19IOReportChannelListjPvS4_",
+   "evidence": "Kext GOT alignment: 7 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleIISController, com.apple.driver.ApplePMGR, com.apple.iokit.CoreAnalyticsFamily, com.apple.iokit.IOAudio2Family, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN10IOReporter16updateAllReportsEP5OSSetP19IOReportChannelListjPvS4_ (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a991a78",
+   "original_size": 304,
+   "original_sha256": "2835d8c704f3dca96c98108fd087fd64af7cb90d0906f22b957d219f1002502a",
+   "native_symbol": "__ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMPlatform that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_ (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a9e1cb4",
+   "original_size": 64,
+   "original_sha256": "13f87f822c76b3ca43ad74f325c37dea60bc865ae16e2fd2bca05f39f62d6b66",
+   "native_symbol": "_registerPrioritySleepWakeInterest",
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.iokit.IOGPUFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _registerPrioritySleepWakeInterest (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a9eda08",
+   "original_size": 56,
+   "original_sha256": "5a2903b3d1d8ecc84b5e2f9bae206efb2cbccf572be90c524ec6412819ec2d05",
+   "native_symbol": "_SecureDTInitEntryIterator",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMWatchdogTimer that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _SecureDTInitEntryIterator (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a9ede34",
+   "original_size": 32,
+   "original_sha256": "05c316924628816db3c7ac1c8a3e7310afcdba4233adbe412ad9bb295f9b1e77",
+   "native_symbol": "_PE_parse_boot_argn",
+   "evidence": "Kext GOT alignment: 22 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleEffaceableStorage, com.apple.driver.AppleIISController, com.apple.driver.AppleM2ScalerCSCDriver, com.apple.driver.AppleMobileFileIntegrity, com.apple.driver.ApplePMGR, com.apple.driver.IODARTFamily, com.apple.filesystems.apfs, com.apple.iokit.CoreAnalyticsFamily, com.apple.iokit.IOAVFamily, com.apple.iokit.IOCryptoAcceleratorFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHDCPFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOMobileGraphicsFamily, com.apple.iokit.IOSlowAdaptiveClockingFamily, com.apple.iokit.IOStorageFamily, com.apple.iokit.IOSurface, com.apple.kec.corecrypto, com.apple.security.AppleImage4, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _PE_parse_boot_argn (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a9ee530",
+   "original_size": 32,
+   "original_sha256": "ba1953c0f8ac5e47e6c51a0b876cb3aa7db70f24f62b6764f0d6de0e2e2a6028",
+   "native_symbol": "_PE_parse_boot_arg_str",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _PE_parse_boot_arg_str (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00aa3496c",
+   "original_size": 56,
+   "original_sha256": "6aed8e97448b4aebd8c05c27d87c36f4174966aca42fd69adabf5499123a96ea",
+   "native_symbol": "_pmap_claim_reserved_ppl_page",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.kec.corecrypto that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _pmap_claim_reserved_ppl_page (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00aa349a4",
+   "original_size": 56,
+   "original_sha256": "59bf0a4eef7163f77cca655bad0a2e20a574fdf7b8426bd89c72cd5033d13e0b",
+   "native_symbol": "_pmap_free_reserved_ppl_page",
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.kec.corecrypto that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _pmap_free_reserved_ppl_page (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00aa4e100",
+   "original_size": 24,
+   "original_sha256": "bf08b3a943a56274c2d2305b7b81ee5af01fb9305f2d095e8bb7e6ee882a1eb7",
+   "native_symbol": "_SecureDTGetProperty",
+   "evidence": "Kext GOT alignment: 5 pointer slot(s) of com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleMobileFileIntegrity, com.apple.security.AppleImage4, com.apple.security.Image4, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _SecureDTGetProperty (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00aa4e328",
+   "original_size": 664,
+   "original_sha256": "4c69c22f1817619659054fb7fc9aaf8ffba9d737044aac5935c891b871ac1e3b",
+   "native_symbol": "_SecureDTLookupEntry",
+   "evidence": "Kext GOT alignment: 5 pointer slot(s) of com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleMobileFileIntegrity, com.apple.security.AppleImage4, com.apple.security.Image4, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _SecureDTLookupEntry (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  }
+ ],
+ "data": [
+  {
+   "original": "0xfffffff007be17c8",
+   "native_symbol": "_PAGE_SHIFT_CONST",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 12 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleM2ScalerCSCDriver, com.apple.driver.AppleMobileFileIntegrity, com.apple.driver.IODARTFamily, com.apple.filesystems.apfs, com.apple.iokit.IOAVFamily, com.apple.iokit.IOGPUFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOMobileGraphicsFamily, com.apple.iokit.IOStorageFamily, com.apple.iokit.IOSurface, com.apple.kec.corecrypto that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _PAGE_SHIFT_CONST (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff007c4dfa0",
+   "native_symbol": "__ZN12OSCollection9metaClassE",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN12OSCollection9metaClassE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff007c4dfa8",
+   "native_symbol": "__ZN8OSObject9metaClassE",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOHIDFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN8OSObject9metaClassE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff007c4e030",
+   "native_symbol": "__ZN12IOUserClient9metaClassE",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.driver.AppleARMPlatform that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN12IOUserClient9metaClassE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff007c7d1d0",
+   "native_symbol": "__ZN9IOService9metaClassE",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 9 pointer slot(s) of com.apple.driver.AppleARMPlatform, com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.ApplePMGR, com.apple.filesystems.apfs, com.apple.iokit.IOAVFamily, com.apple.iokit.IOHIDFamily, com.apple.iokit.IOMobileGraphicsFamily, com.apple.iokit.IOStorageFamily, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN9IOService9metaClassE (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff00acd5070",
+   "native_symbol": "_vnop_getnamedstream_desc",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vnop_getnamedstream_desc (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff00acd50b0",
+   "native_symbol": "_vnop_makenamedstream_desc",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vnop_makenamedstream_desc (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff00acd50f0",
+   "native_symbol": "_vnop_removenamedstream_desc",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _vnop_removenamedstream_desc (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff00ad01438",
+   "native_symbol": "_audio_active",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _audio_active (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff00ad4db60",
+   "native_symbol": "_rsr_check_vnode",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 1 pointer slot(s) of com.apple.filesystems.apfs that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _rsr_check_vnode (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff00ad58d1c",
+   "native_symbol": "___stack_chk_guard",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.filesystems.apfs, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with ___stack_chk_guard (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  },
+  {
+   "original": "0xfffffff00ad5a5e0",
+   "native_symbol": "_gIOParentMatchKey",
+   "addend": 0,
+   "evidence": "Kext GOT alignment: 3 pointer slot(s) of com.apple.driver.ApplePMGR, com.apple.iokit.IOAVFamily, com.apple.iokit.IOHDCPFamily that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _gIOParentMatchKey (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge."
+  }
+ ],
+ "sites": [
+  {
+   "site": "0xfffffff007ea0060",
+   "native_symbol": "_unixnu_kernel_stack_shift",
+   "evidence": "AppleMobileFileIntegrity's GOT slot for PAGE_SHIFT_CONST. Its only reader is the CoreEntitlements DER iterator's stack check (sp & ((1 << *slot) - 1) < 0x80 returns error 2), which assumes the stack base is aligned to 1 << shift, as on 16 KiB-page Apple kernels where the two lower guard pages are 32 KiB. On the native 4 KiB kernel the stack starts 8 KiB into a 32 KiB-aligned allocation, so the page shift (and 14) give false out-of-stack errors at fixed call depths (OSEntitlements copyDictionary failed with 14 on the exec path). Bound to unixnu_kernel_stack_shift, the allocation alignment shift (15), for which sp & mask stays at least 8 KiB inside any stack. The other ~70 components keep PAGE_SHIFT_CONST for page arithmetic. Ported to iPhone18,1 24A446 by port_sites.py: com.apple.driver.AppleMobileFileIntegrity __DATA_CONST,__got fixup 1 of 28 on both sides, its target the kext-reference counterpart of the iPad target; iPad site 0xfffffe0008136458. Ported to iPhone12,1 24B156: the AMFI GOT slot whose chained target is _PAGE_SHIFT_CONST (0xfffffff007be17c8, named by the GOT bridge); source site 0xfffffe000812db68 in kernelcache 349c4692...."
+  }
+ ]
+}
