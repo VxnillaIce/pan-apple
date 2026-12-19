@@ -10,3 +10,4 @@ pandora-shared-region-size.patch
 pandora-ce-stack-probe.patch
 pandora-wd-diag.patch
 pandora-touch.patch
+pandora-gpu.patch
