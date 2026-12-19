@@ -26,3 +26,4 @@
 2026-12-19T08:44:47Z device b4d16cb (watchdog: sandbox grant for watchdogd)
 2026-12-19T09:10:59Z device 2e2284d (watchdog: PandoraBootStage IOPMUPrimary)
 2026-12-19T09:42:10Z device d5bbb30 (display: 24B156 legacy display ABI)
+2026-12-19T10:53:00Z device c958c3c (diag: dump victim threads on watchdog kill ns 20)
