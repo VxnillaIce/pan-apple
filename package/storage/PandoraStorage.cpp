@@ -52,6 +52,8 @@ extern "C" void pandora_storage_start(void);
 extern "C" void pandora_watchdog_start(void);
 // package/keystore/PandoraKeyStore.cpp (same archive): software AppleKeyStore (no SEP / no passcode).
 extern "C" void pandora_keystore_start(void);
+// package/backlight/PandoraBacklight.cpp (same archive): software AppleARMBacklight for CoreBrightness/BLS.
+extern "C" void pandora_backlight_start(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
 extern "C" int native_verified_block_root_authorized(dev_t device);
 extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
@@ -451,6 +453,7 @@ extern "C" void pandora_storage_start(void)
 {
   pandora_watchdog_start();   // independent of everything below
   pandora_keystore_start();   // independent of everything below
+  pandora_backlight_start();  // independent of everything below
   uint32_t on = 1;
   PE_parse_boot_argn("pandora_storage", &on, sizeof(on));
   if (!on) {

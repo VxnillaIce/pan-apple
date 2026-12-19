@@ -70,7 +70,9 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     watchdog = device / 'package/watchdog/PandoraWatchdog.cpp'
     # Software AppleKeyStore (no SEP / no passcode, registered by pandora_keystore_start).
     keystore = device / 'package/keystore/PandoraKeyStore.cpp'
-    for source in (base, driver, ram, watchdog, keystore):
+    # Software AppleARMBacklight for CoreBrightness/BacklightServices (registered by pandora_backlight_start).
+    backlight = device / 'package/backlight/PandoraBacklight.cpp'
+    for source in (base, driver, ram, watchdog, keystore, backlight):
         output = out / (source.stem + '.o')
         command = build.compile_command(cpp, source, output, includes, [])
         if source == base:
@@ -94,7 +96,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     nm = subprocess.run(['xcrun', 'nm', '-g', archive], text=True, stdout=subprocess.PIPE).stdout
     for symbol in ('_pandora_storage_start', '__GLOBAL__sub_I_PandoraStorage.cpp', '__GLOBAL__sub_I_IOBlockStorageDevice.cpp',
                    '__GLOBAL__sub_I_NativeRamBlock.cpp', '__GLOBAL__sub_I_PandoraWatchdog.cpp', '_pandora_watchdog_start',
-                   '__GLOBAL__sub_I_PandoraKeyStore.cpp', '_pandora_keystore_start', '_native_ram_block_volume_seed',
+                   '__GLOBAL__sub_I_PandoraKeyStore.cpp', '_pandora_keystore_start',
+                   '__GLOBAL__sub_I_PandoraBacklight.cpp', '_pandora_backlight_start', '_native_ram_block_volume_seed',
                    '_native_ufs_store_write', '_sheng_boot_watchdog_policy'):
         if symbol not in nm:
             raise SystemExit(f'{symbol} missing from {archive}')
