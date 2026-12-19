@@ -23,3 +23,4 @@
 2026-12-19T06:39:39Z device 69a665c (storage: pinned userdata images, 24B156 root hashes)
 2026-12-19T07:08:28Z device af2fdb9 (storage: 4096 image extents)
 2026-12-19T08:25:14Z device d0bbf0b (watchdog: IOWatchdog service for watchdogd)
+2026-12-19T08:44:47Z device b4d16cb (watchdog: sandbox grant for watchdogd)
