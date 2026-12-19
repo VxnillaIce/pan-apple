@@ -920,6 +920,20 @@
    "original_sha256": "5e1411beb5aa7e87c6c8face84edef71ae20c727fe14f9f6576e05747ed78d77",
    "native_symbol": "_kern_channel_get_service_class",
    "evidence": "Call-free leaf of 56 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _kern_channel_get_service_class after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It was unpaired."
+  },
+  {
+   "original": "0xfffffff00a2ba7d4",
+   "original_size": 144,
+   "original_sha256": "38200dd1fac88435c7eabb218af1f81af6932bd5f343f1c24ea5316c3c399321",
+   "native_symbol": "_vm_kernel_addrhide",
+   "evidence": "Stubbed import of IOSurface and IOGPUFamily; k272i panicked calling it (IOSurface 0xfffffff009bde848, display on). Signature (vm_offset_t addr, vm_offset_t *out): strips the pointer tag, range-checks against kernel ranges and stores through x1. It sits between the paired _vm_kernel_addrhash (0xfffffff00a2ba7c8) and _vm_kernel_addrperm_external (0xfffffff00a2ba864), the vm_kern.c source order (addrhash_external, addrhide, addrperm_external); native _vm_kernel_addrhide (Mach.exports) also lies between the two natives. Hidden address only feeds trace/log values."
+  },
+  {
+   "original": "0xfffffff00a94e5e4",
+   "original_size": 308,
+   "original_sha256": "4fbebae9fb372d9c6d825377c1ae2910e0e32b4925ce63f064f78e6c7874131d",
+   "native_symbol": "__ZN18IOMemoryDescriptor26ktraceEmitPhysicalSegmentsEv",
+   "evidence": "Stubbed import of IOSurface. Body: kdebug_debugid_enabled(0x05410004 = IODBG_IOMDPA(IOMDPA_MAPPED)) else return 0; kIOReturnBadArgument (0xe00002c2) guards; loop getPhysicalSegment (vtable 0x98) while offset < getLength (vtable 0xb0): the IOMemoryDescriptor::ktraceEmitPhysicalSegments() source. Located between paired IOGeneralMemoryDescriptor::wireVirtual and ::writeBytes."
   }
  ],
  "data": [
