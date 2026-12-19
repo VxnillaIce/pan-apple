@@ -19,7 +19,7 @@ diff --git a/osfmk/arm64/pandora_gpu.c b/osfmk/arm64/pandora_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_gpu.c
-@@ -0,0 +1,1821 @@
+@@ -0,0 +1,1843 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) Adreno 840 bring-up for the iOS 27 kernel (docs/PANDORA_IOS27_PLAN.md, stage 5 G1):
 + * the iOS 16 driver (pan-apple out/bt56/xnu bsd/dev/pandora_gpu.c, xnu-8796 patches 0162-0175), levels 1-12 only,
@@ -1767,6 +1767,28 @@ new file mode 100644
 +	gw(CP_APERTURE_CNTL_HOST, 0);
 +	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
 +	return idle && v == 0x1b000012;
++}
++
++/* ---- from level 13 (bt56): what level 9 already uses ---- */
++
++#define GPU_MAX_CLIENTS   15u       /* 0235: the 4 GiB windows at 4..64 GiB of the 36-bit space; in use: pandora_gpu_clients */
++/*
++ * 0235 (k18 line; the main line's 0332 as a boot-arg): pandora_gpu_clients=N opens up to N client windows (5..15),
++ * default 4 as before. With 4, backboardd, SpringBoard, PosterBoard and the first poster extension take every window,
++ * and every later GPU process is refused ("open refused (GPU not up or no free window)"): the live Astronomy
++ * poster's renderers (Vulkan -3, CAMetalLayer device nil, then libMTLHud's Overlay::Init crash) and Fitness.
++ * Above 4 the GPU context gets 2048 table pages instead of 1024. The 32-bit layout stays at 4 (gpu_window32).
++ */
++static unsigned
++gpu_clients_wanted(void)
++{
++	static int wanted = -1;
++	if (wanted < 0) {
++		int n = 4;
++		(void)PE_parse_boot_argn("pandora_gpu_clients", &n, sizeof(n));
++		wanted = n < 4 ? 4 : (n > (int)GPU_MAX_CLIENTS ? (int)GPU_MAX_CLIENTS : n);
++	}
++	return (unsigned)wanted;
 +}
 +
 +/* ---- the ladder (iOS 16 gpu_thread, levels 13 and up not ported yet) ------------------------ */
