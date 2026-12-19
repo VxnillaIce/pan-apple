@@ -22,3 +22,4 @@
 2026-12-18T19:21:28Z device 406d032 (iOS 27.2.1 24B156: iPhone12,1 system, profile ios-27.2.1-24B156)
 2026-12-19T06:39:39Z device 69a665c (storage: pinned userdata images, 24B156 root hashes)
 2026-12-19T07:08:28Z device af2fdb9 (storage: 4096 image extents)
+2026-12-19T08:25:14Z device d0bbf0b (watchdog: IOWatchdog service for watchdogd)
