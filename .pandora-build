@@ -37,3 +37,4 @@
 2026-12-19T16:11:29Z device bc032cc (read-only DSU probe, 8192 image extents, k272y)
 2026-12-19T17:06:41Z device fc4b055 (fbcon: no blue entry band, k272z2)
 2026-12-19T17:37:15Z device e300cf9 (touch transport, logging only, k273a)
+2026-12-19T18:01:39Z device c453250 (PandoraTouch IOHIDDevice, k273b)
