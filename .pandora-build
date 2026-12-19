@@ -24,3 +24,4 @@
 2026-12-19T07:08:28Z device af2fdb9 (storage: 4096 image extents)
 2026-12-19T08:25:14Z device d0bbf0b (watchdog: IOWatchdog service for watchdogd)
 2026-12-19T08:44:47Z device b4d16cb (watchdog: sandbox grant for watchdogd)
+2026-12-19T09:10:59Z device 2e2284d (watchdog: PandoraBootStage IOPMUPrimary)
