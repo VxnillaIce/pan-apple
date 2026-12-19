@@ -35,3 +35,4 @@
 2026-12-19 device 205f8fe: PandoraButtons (stage 4 step 2, k272w)
 2026-12-19T15:31:07Z device 9b5faae (PandoraButtons registry-tree diagnostic, k272x)
 2026-12-19T16:11:29Z device bc032cc (read-only DSU probe, 8192 image extents, k272y)
+2026-12-19T17:06:41Z device fc4b055 (fbcon: no blue entry band, k272z2)
