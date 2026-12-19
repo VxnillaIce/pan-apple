@@ -30,3 +30,4 @@
 2026-12-19T12:08:00Z device 8bb0eb2 (keystore: PandoraKeyStore software AppleKeyStore)
 2026-12-19T12:38:00Z device 5396d82 (backlight: PandoraBacklight software AppleARMBacklight)
 2026-12-19T13:03:00Z device 86cd244 (storage: wait up to 2s for SystemOS IOMedia)
+2026-12-19T13:45:00Z device 79025a6 (fbcon: auto-stop on first IOMobileFramebuffer frame)
