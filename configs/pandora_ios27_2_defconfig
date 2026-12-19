@@ -1,5 +1,5 @@
 # Xiaomi 17 Pro, iOS 27.2.1 (24B156): the iPhone 11 (iPhone12,1) system, shown as an iPhone 18 Pro in userland.
-# From pandora_ios27_defconfig (27.0.1, b20) with the 24B156 volumes; display off until its ABI is derived for 24B156. CONFIG_XNU_<NAME> becomes XNU_<NAME> for the kernel build script.
+# From pandora_ios27_defconfig (27.0.1, b20) with the 24B156 volumes; display on since 2026-12-19 (24B156 ABI record). CONFIG_XNU_<NAME> becomes XNU_<NAME> for the kernel build script.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_ARMVIRT_PLATFORM=n
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
@@ -36,3 +36,9 @@ CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="C77E9C5B-73F2-4D03-8B4E-14F104A7AD13"
+# Display (UniXNU driver order 3): links build/native-legacy-display/libNativeLegacyDisplay.late.a (scripts/
+# build-pandora-display.py, package/display/legacy-display-24B156.json). NativeLegacyDisplay subclasses the original
+# IOMobileFramebufferLegacy and presents on the boot console framebuffer (PE_current_console); the arm64e
+# offline-component-load-probes and offline-legacy-start patches call native_legacy_display_probe and
+# native_legacy_display_late_probe (boot args offline-legacy-*).
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y

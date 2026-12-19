@@ -24,9 +24,9 @@
 # kernel functions for XnuPrelink's matching, took ~20 of the ~23 build minutes, and device patches barely change it.
 # Prelink uses a pinned copy (pan-apple out/ios27/fileset-reference-pinned, from CI 47968231878); add the entry back to
 # refresh it when the prelink report gets worse (missing/stubbed above 2/25) or after a bringup/SoC patch change.
-# 24B156 (2026-12-19): build-pandora-display.py left out: it supports 23E254 only (package/display/legacy-display-23E254.json);
-# display comes back with a 24B156 ABI record. pandora_ios27_2_defconfig has no CONFIG_XNU_NATIVE_LEGACY_DISPLAY.
-"archives" = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-pandora-storage.py", "build-fileset-release-reference.py --tree . --lto"]
+# 24B156 (2026-12-19): display is back with the 24B156 ABI record package/display/legacy-display-24B156.json (derived from the
+# reviewed 23E254 one, package/display/derive/24B156); pandora_ios27_2_defconfig sets CONFIG_XNU_NATIVE_LEGACY_DISPLAY.
+"archives" = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-pandora-storage.py", "build-pandora-display.py", "build-fileset-release-reference.py --tree . --lto"]
 "config_fragments" = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/ipados.config"]
 "patch_series" = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 

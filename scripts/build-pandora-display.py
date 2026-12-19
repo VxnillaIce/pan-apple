@@ -24,8 +24,9 @@ from kernel_target import ARCH, TRIPLE  # noqa: E402
 
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve()
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '23E254'
-if ARCH != 'arm64e' or BUILD != '23E254' or os.environ.get('UNIXNU_XNU_TARGET', 'ios') != 'ios':
-    raise SystemExit('The Pandora display builder supports arm64e iOS 26.4.1 (23E254) only')
+# Reviewed class ABI records: 23E254 (iOS 26.4.1) and 24B156 (iOS 27.2.1, iPhone12,1; package/display/derive/24B156).
+if ARCH != 'arm64e' or BUILD not in ('23E254', '24B156') or os.environ.get('UNIXNU_XNU_TARGET', 'ios') != 'ios':
+    raise SystemExit('The Pandora display builder supports arm64e iOS 26.4.1 (23E254) and iOS 27.2.1 (24B156) only')
 OUT = ROOT / 'build/native-legacy-display'
 OUT.mkdir(parents=True, exist_ok=True)
 ABI_PATH = DEVICE / f'package/display/legacy-display-{BUILD}.json'
@@ -109,7 +110,7 @@ MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
     ) if MACOS else ''
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Opaque ABI storage for the original iOS 26.4.1 (23E254) class, generated from {ABI_PATH.name}. Each original slot is declared
+// Opaque ABI storage for the original {BUILD} class, generated from {ABI_PATH.name}. Each original slot is declared
 // under a name whose pointer-authentication discriminator is the original slot's diversity (the names below), so original
 // callers authenticate the owned subclass's entries. Only qualified base prototypes may be called from source.
 #pragma once
