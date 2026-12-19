@@ -318,24 +318,28 @@ static PandoraUfsBlock *verified_window_of(IOService *media)
 
 // offline-owner-systemos-mount.patch (XNU_OWNER_CACHE_MOUNT): the APFS volume `uuid` on a verified window, as its
 // dev_t and /dev path, for the kernel's read-only SystemOS mount before launchd.
+// Wait up to 2 s for SystemOS APFS container mount / IOMediaBSDClient publication to complete (k272r raced by ~1 ms).
 extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size)
 {
-  OSDictionary *matching = IOService::serviceMatching("IOMedia");
-  OSIterator *iterator = matching ? IOService::getMatchingServices(matching) : nullptr;
-  OSSafeReleaseNULL(matching);
   int found = 0;
-  IOService *media = nullptr;
-  while (!found && iterator && (media = OSDynamicCast(IOService, iterator->getNextObject()))) {
-    OSString *id = OSDynamicCast(OSString, media->getProperty("UUID"));
-    OSString *bsd = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
-    OSNumber *bmaj = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
-    OSNumber *bmin = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
-    if (!id || !bsd || !bmaj || !bmin || !id->isEqualTo(uuid) || !verified_window_of(media)) continue;
-    *device = makedev(bmaj->unsigned32BitValue(), bmin->unsigned32BitValue());
-    snprintf(path, size, "/dev/%s", bsd->getCStringNoCopy());
-    found = 1;
+  for (int attempt = 0; attempt < 100 && !found; ++attempt) {
+    if (attempt > 0) IOSleep(20);
+    OSDictionary *matching = IOService::serviceMatching("IOMedia");
+    OSIterator *iterator = matching ? IOService::getMatchingServices(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+    IOService *media = nullptr;
+    while (!found && iterator && (media = OSDynamicCast(IOService, iterator->getNextObject()))) {
+      OSString *id = OSDynamicCast(OSString, media->getProperty("UUID"));
+      OSString *bsd = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+      OSNumber *bmaj = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+      OSNumber *bmin = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+      if (!id || !bsd || !bmaj || !bmin || !id->isEqualTo(uuid) || !verified_window_of(media)) continue;
+      *device = makedev(bmaj->unsigned32BitValue(), bmin->unsigned32BitValue());
+      snprintf(path, size, "/dev/%s", bsd->getCStringNoCopy());
+      found = 1;
+    }
+    OSSafeReleaseNULL(iterator);
   }
-  OSSafeReleaseNULL(iterator);
   printf("PANDORA STORAGE: volume %s %s%s\n", uuid, found ? "on a verified window at " : "not found on a verified window",
          found ? path : "");
   return found;
