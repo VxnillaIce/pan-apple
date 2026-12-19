@@ -31,3 +31,4 @@
 2026-12-19T12:38:00Z device 5396d82 (backlight: PandoraBacklight software AppleARMBacklight)
 2026-12-19T13:03:00Z device 86cd244 (storage: wait up to 2s for SystemOS IOMedia)
 2026-12-19T13:45:00Z device 79025a6 (fbcon: auto-stop on first IOMobileFramebuffer frame)
+2026-12-19T13:50:00Z device 38519f8 (fbcon: declare pandora_fbcon_stop in pe_serial.c)
