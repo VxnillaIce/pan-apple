@@ -1,26 +1,27 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// Pandora storage, step 5: the iOS 27 APFS containers inside unixnu (UFS LUN 0 partition sda35), each published as its own
-// IOBlockStorageDevice ("window") for the original IOStorageFamily, so APFS finds the root volume by UUID.
+// Pandora storage: the iOS 27 APFS containers, each a pinned file on userdata (ADT /chosen pandora-images), each published
+// as its own IOBlockStorageDevice ("window") for the original IOStorageFamily, so APFS finds the root volume by UUID.
 //
 // The pattern is UniXNU sheng's source storage (UniXNU-sheng package/SourceStorage.cpp, ShengUfs NativeUfsBlock): the public
 // IOBlockStorageDevice.cpp of IOStorageFamily 337.100.1 is compiled into the kernel with its metaclass renamed and parented
 // on the original prelinked IOBlockStorageDevice class, and its static initializers (and this file's) run only after the
 // original family has loaded, so the original IOBlockStorageDriver matches this device and IOMedia appears above it.
 //
-// The transport is the UFS path of osfmk/arm64/pandora_log.c (pandora_unixnu_read): READ(10) only, bounded to unixnu.
-// Windows (written 2026-12-08, out/ios27/unixnu-write-2026-12-08.log): OS container 043-68786-664 (root volume EC9BF0DA-...)
-// at unixnu block 0, 2533376 blocks; SystemOS container 043-69814-710 at block 4194304, 1503232 blocks. A window is published
-// only when its first block is an APFS container superblock (NXSB, 4 KiB blocks, block count equal to the window), so an
-// empty or different unixnu publishes nothing. All windows are read-only. Boot-arg pandora_storage=0 turns this off and
-// pandora_storage=2 publishes the whole partition instead (step 3, unverified). Nothing here panics: a failure prints a
-// PANDORA STORAGE line and the boot goes on to the root wait as before.
+// The transport is the UFS path of osfmk/arm64/pandora_log.c (pandora_image_read): READ(10) only, bounded to each image's
+// extents. Since iOS 27.2.1 (iPhone12,1 24B156, 2026-12-19; the unixnu partition was removed on 2026-12-10) the images are
+// pinned userdata files whose extents the loader puts in the ADT: OS container 141-08279-223 (root volume A37859E3-...),
+// 2263552 blocks, and SystemOS container 141-10128-235, 1508352 blocks. A window is published only when the image of that
+// name has exactly that size and its first block is an APFS container superblock (NXSB, 4 KiB blocks, block count equal to
+// the window). All windows are read-only. Boot-arg pandora_storage=0 turns this off and pandora_storage=2 publishes every
+// image unverified (diagnostics only; the owner binding refuses it). Nothing here panics: a failure prints a PANDORA
+// STORAGE line and the boot goes on to the root wait as before.
 //
 // Owner-verified root (UniXNU offline-owner-root-binding-audit.patch, XNU_OWNER_ROOT_AUDIT/TRUST): without iBoot there is
 // no signed manifest, so APFS's seal check (FSIOC_KERNEL_ROOTAUTH) fails on Apple's unchanged OS image. bsd_init then
 // accepts the root only if native_verified_block_root_authorized() says so: the root is mounted read-only and its media
 // sits on the OS window here, which checks every read against a SHA-256 of each 64 KiB piece of the image. The table
-// comes in the ADT (/chosen pandora-root-hashes, out/ios27/root-hashes/mk_root_hashes.py); the SHA-256 of the whole table
+// comes in the ADT (/chosen pandora-root-hashes, out/ios27.2.1/root-hashes/mk_root_hashes.py); the SHA-256 of the whole table
 // is compiled in below, so a different table is refused and no window is published. A piece whose hash differs is
 // never returned (I/O error). This is owner verification of an image, not Apple's sealed-volume security.
 #include <IOKit/IOService.h>
@@ -43,8 +44,9 @@ extern "C" void pandora_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlock
 extern "C" void pandora_storage_block_init(void) __asm__("__GLOBAL__sub_I_PandoraStorage.cpp");
 // UniXNU RamBlock (NativeRamBlock.cpp, in this archive): the RAM Data disk, registered with these classes.
 extern "C" void pandora_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
-extern "C" uint64_t pandora_unixnu_blocks(void);
-extern "C" int pandora_unixnu_read(uint64_t lba, uint32_t count, void *out);
+extern "C" unsigned pandora_image_count(void);
+extern "C" int pandora_image_info(unsigned index, char name[16], uint64_t *blocks);
+extern "C" int pandora_image_read(unsigned index, uint64_t lba, uint32_t count, void *out);
 extern "C" void pandora_storage_start(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
 extern "C" int native_verified_block_root_authorized(dev_t device);
@@ -65,23 +67,25 @@ constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kChunkBlocks = 32;   // 128 KiB per transport call
 constexpr uint32_t kPieceBlocks = 16;   // 64 KiB per hashed piece
 constexpr uint32_t kCacheSlots = 32;    // verified pieces kept (2 MiB)
-// SHA-256 of /chosen pandora-root-hashes (7227568 bytes; out/ios26/root-hashes/mk_root_hashes.py over the iOS 26.4.1
-// 23E254 images).
+// SHA-256 of /chosen pandora-root-hashes (7543984 bytes; out/ios27.2.1/root-hashes/mk_root_hashes.py over the iOS 27.2.1
+// 24B156 iPhone12,1 images).
 constexpr uint8_t kTableDigest[32] = {
-  0x52, 0xa8, 0xe9, 0x0b, 0x73, 0x2e, 0xe6, 0x1e, 0x2e, 0x8c, 0x0b, 0xf9, 0x52, 0x2c, 0x7c, 0x62,
-  0xd0, 0x84, 0x22, 0x70, 0xb2, 0x57, 0x15, 0xe5, 0x6b, 0xc0, 0xd9, 0x82, 0xab, 0x80, 0x4b, 0x68,
+  0x15, 0x0a, 0x43, 0xe1, 0x1e, 0xaa, 0x84, 0x20, 0xa6, 0x02, 0x0e, 0x99, 0x5b, 0xbc, 0xbe, 0x48,
+  0xb0, 0x84, 0xdd, 0x81, 0x79, 0xc4, 0x74, 0xf3, 0xf0, 0x14, 0x66, 0x52, 0xc0, 0x1b, 0x60, 0x25,
 };
 struct Window { const char *name; uint64_t first, blocks; };
+// first is 0: each window is a whole image file (it stays in the table and in the identity digest).
 constexpr Window kWindows[] = {
-  { "OS", 0, 2336256 },             // 23E254 043-02324-354, 9569304576 bytes
-  { "SystemOS", 4194304, 1277440 }, // 23E254 043-01729-371, 5232394240 bytes
+  { "OS", 0, 2263552 },             // 24B156 141-08279-223, 9271508992 bytes
+  { "SystemOS", 0, 1508352 },       // 24B156 141-10128-235, 6178209792 bytes
 };
 }
 
 class PandoraUfsBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(PandoraUfsBlock)
   uint64_t first = 0, blocks = 0;
-  const char *product = "unixnu";
+  unsigned image = 0;                // index in pandora-images
+  const char *product = "image";
   const uint8_t *hashes = nullptr;   // one SHA-256 per 64 KiB piece, or null (unverified, pandora_storage=2)
   uint8_t *cache = nullptr;
   uint64_t cacheTag[kCacheSlots];
@@ -91,7 +95,7 @@ class PandoraUfsBlock : public IOBlockStorageDevice {
   IOLock *lock = nullptr;
   bool online = false;
 public:
-  bool configure(uint64_t base, uint64_t count, const char *name, const uint8_t *table);
+  bool configure(unsigned index, uint64_t count, const char *name, const uint8_t *table);
   bool isVerified() const { return hashes != nullptr; }
   // SHA-384 identity of this window's verified content (see native_verified_block_manifest_sha384).
   void identity(const char *uuid, uint8_t digest[48]) const;
@@ -103,7 +107,7 @@ public:
   char *getVendorString() override { return const_cast<char *>("Pandora"); }
   char *getProductString() override { return const_cast<char *>(product); }
   char *getRevisionString() override { return const_cast<char *>("1.0"); }
-  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("window in UFS partition unixnu, read-only"); }
+  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("pinned userdata image, read-only"); }
   IOReturn reportBlockSize(UInt64 *value) override { *value = kBlock; return kIOReturnSuccess; }
   IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock(UInt64 *value) override { *value = blocks - 1; return kIOReturnSuccess; }
@@ -123,9 +127,10 @@ public:
 };
 OSDefineMetaClassAndStructors(PandoraUfsBlock, IOBlockStorageDevice)
 
-bool PandoraUfsBlock::configure(uint64_t base, uint64_t count, const char *name, const uint8_t *table)
+bool PandoraUfsBlock::configure(unsigned index, uint64_t count, const char *name, const uint8_t *table)
 {
-  first = base;
+  image = index;
+  first = 0;
   blocks = count;
   product = name;
   hashes = table;
@@ -204,7 +209,7 @@ IOReturn PandoraUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   }
   for (uint64_t i = 0; !hashes && i < count && result == kIOReturnSuccess;) {
     const uint32_t n = static_cast<uint32_t>(count - i < kChunkBlocks ? count - i : kChunkBlocks);
-    if (pandora_unixnu_read(first + block + i, n, bounce) != 0) {
+    if (pandora_image_read(image, block + i, n, bounce) != 0) {
       result = kIOReturnIOError;
       break;
     }
@@ -230,7 +235,7 @@ IOReturn PandoraUfsBlock::readPiece(uint64_t piece, const uint8_t **data)
     cacheTag[slot] = ~0ULL;
     for (uint32_t done = 0; done < kPieceBlocks; done += kChunkBlocks < kPieceBlocks ? kChunkBlocks : kPieceBlocks) {
       const uint32_t n = kChunkBlocks < kPieceBlocks ? kChunkBlocks : kPieceBlocks;
-      if (pandora_unixnu_read(first + piece * kPieceBlocks + done, n, where + static_cast<uint64_t>(done) * kBlock) != 0) {
+      if (pandora_image_read(image, piece * kPieceBlocks + done, n, where + static_cast<uint64_t>(done) * kBlock) != 0) {
         return kIOReturnIOError;
       }
     }
@@ -446,9 +451,9 @@ extern "C" void pandora_storage_start(void)
     printf("PANDORA STORAGE: off (pandora_storage=0)\n");
     return;
   }
-  const uint64_t blocks = pandora_unixnu_blocks();
-  if (!blocks) {
-    printf("PANDORA STORAGE: unixnu not available (UFS log path or unixnu probe not up)\n");
+  const unsigned images = pandora_image_count();
+  if (!images) {
+    printf("PANDORA STORAGE: no pinned images (UFS log path not up, or no valid /chosen pandora-images)\n");
     return;
   }
   OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
@@ -511,19 +516,36 @@ extern "C" void pandora_storage_start(void)
     table = static_cast<const uint8_t *>(prop);
     printf("PANDORA STORAGE: root hash table verified (%u bytes)\n", tableSize);
   }
-  Window whole = { "unixnu", 0, blocks };
-  const Window *list = on == 2 ? &whole : kWindows;
-  const unsigned count = on == 2 ? 1 : sizeof(kWindows) / sizeof(kWindows[0]);
+  // pandora_storage=2: every image as it is, unverified. Otherwise the windows of kWindows, each the image of its name.
+  static char names[4][16];
+  Window all[4];
+  unsigned allCount = 0;
+  for (unsigned i = 0; on == 2 && i < images && i < 4; i++) {
+    uint64_t n = 0;
+    if (pandora_image_info(i, names[i], &n) == 0) all[allCount++] = { names[i], 0, n };
+  }
+  const Window *list = on == 2 ? all : kWindows;
+  const unsigned count = on == 2 ? allCount : sizeof(kWindows) / sizeof(kWindows[0]);
   uint8_t *sb = static_cast<uint8_t *>(IOMallocAligned(kBlock, kBlock));
   unsigned published = 0;
   for (unsigned w = 0; sb && w < count; w++) {
     const Window &win = list[w];
-    if (win.first + win.blocks > blocks || !win.blocks) {
-      printf("PANDORA STORAGE: window %s outside unixnu\n", win.name);
+    unsigned index = images;
+    for (unsigned i = 0; i < images; i++) {
+      char name[16];
+      uint64_t n = 0;
+      if (pandora_image_info(i, name, &n) == 0 && __builtin_strncmp(name, win.name, 16) == 0) {
+        index = i;
+        if (n != win.blocks) index = images + 1;
+        break;
+      }
+    }
+    if (index >= images || !win.blocks) {
+      printf("PANDORA STORAGE: window %s: %s\n", win.name, index == images ? "no image of that name" : "image size differs");
       continue;
     }
     if (on != 2) {
-      if (pandora_unixnu_read(win.first, 1, sb) != 0) {
+      if (pandora_image_read(index, 0, 1, sb) != 0) {
         printf("PANDORA STORAGE: window %s: superblock read failed\n", win.name);
         continue;
       }
@@ -545,7 +567,7 @@ extern "C" void pandora_storage_start(void)
     }
     PandoraUfsBlock *disk = new PandoraUfsBlock;
     const char *step = !disk ? "alloc" : !disk->init(nullptr) ? "init" :
-                       !disk->configure(win.first, win.blocks, win.name, hashes) ? "configure" :
+                       !disk->configure(index, win.blocks, win.name, hashes) ? "configure" :
                        !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
     if (step) {
       printf("PANDORA STORAGE: window %s %s failed\n", win.name, step);
@@ -557,7 +579,7 @@ extern "C" void pandora_storage_start(void)
     snprintf(diskName, sizeof(diskName), "pandora-%s", win.name);
     disk->setName(diskName);
     published++;
-    printf("PANDORA STORAGE: %s published at unixnu block %llu, %llu blocks of 4 KiB, read-only%s\n", win.name, win.first,
+    printf("PANDORA STORAGE: %s published from pinned image %u, %llu blocks of 4 KiB, read-only%s\n", win.name, index,
            win.blocks, hashes ? ", every read SHA-256 checked" : "");
   }
   if (sb) IOFreeAligned(sb, kBlock);

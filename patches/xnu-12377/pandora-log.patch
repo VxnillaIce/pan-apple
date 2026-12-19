@@ -99,7 +99,7 @@ diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_log.c
-@@ -0,0 +1,837 @@
+@@ -0,0 +1,912 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) persistent console log for the iOS 27 kernel.
 + *
@@ -119,7 +119,8 @@ new file mode 100644
 + *   flushes and then resets with PSCI SYSTEM_RESET, as the iOS 16 kernel does.
 + *
 + * Writes: the only data command ever sent is WRITE(10) to blocks inside the log file's extents (pl_inside), plus
-+ * SYNCHRONIZE CACHE. The other commands are TEST UNIT READY and READ(10) of the GPT. Disabled with pandora_log=0.
++ * SYNCHRONIZE CACHE. The other commands are TEST UNIT READY, READ(10) of the GPT and READ(10) of the pinned system
++ * images (/chosen pandora-images, pandora_image_read). Disabled with pandora_log=0.
 + */
 +#include <mach/mach_types.h>
 +#include <kern/kern_types.h>
@@ -584,75 +585,153 @@ new file mode 100644
 +}
 +
 +/*
-+ * Storage step 2 (read-only): find the unixnu partition (dual-system partition, sda35) in the GPT and read its first
-+ * and last blocks. READ(10) only; userdata's bounds in pu are restored afterwards. Boot-arg pandora_unixnu=0 skips it.
++ * Pandora storage transport (device package PandoraStorage.cpp). Since iOS 27.2.1 (2026-12-19) the system images are
++ * pinned files on userdata, as the log is (the unixnu partition was removed on 2026-12-10). ADT /chosen
++ * "pandora-images": per image a 32-byte header {char name[16] (NUL-terminated); u64 blocks; u64 extent count}, then that
++ * many u64 triples {file block, partition block, blocks} in 4 KiB units, userdata-relative, file blocks contiguous from
++ * 0 (tools/mkadt_pandora.py root_extent_props from pinfile's JSON). Every extent lies inside userdata and overlaps
++ * neither another extent of an image nor the log file's; otherwise no image is offered. Images are read with READ(10)
++ * only: ufs_scsi() lets WRITE(10) reach the log file's extents and nothing else.
 + */
-+/* unixnu's place on LUN 0 once the probe has read it (0 blocks until then); the disk layer reads only inside it. */
-+static uint64_t pl_unixnu_first, pl_unixnu_blocks;
++#define PI_MAX_IMAGES   4
++#define PI_MAX_EXTENTS  256
++static struct { char name[16]; uint64_t blocks; unsigned first, count; } pi_img[PI_MAX_IMAGES];
++static struct { uint64_t file, part, count; } pi_ext[PI_MAX_EXTENTS];
++static unsigned pi_images, pi_next;
 +
++static bool
++pi_overlaps(uint64_t part, uint64_t count)
++{
++	for (unsigned j = 0; j < pl_next; j++) {
++		if (part < pl_ext[j].part + pl_ext[j].count && pl_ext[j].part < part + count) {
++			return true;
++		}
++	}
++	for (unsigned j = 0; j < pi_next; j++) {
++		if (part < pi_ext[j].part + pi_ext[j].count && pi_ext[j].part < part + count) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Called with the host held, after userdata's bounds and the log file's extents are known. */
 +static void
-+pl_unixnu_probe(void)
++pl_load_images(void)
 +{
-+	uint64_t data_first = pu.part_first, data_blocks = pu.part_blocks;
-+	const uint8_t *b = (const uint8_t *)(pu.dma + DMA_BOUNCE);
-+	int error = ufs_gpt_lookup("unixnu");
-+	uint64_t first = pu.part_first, blocks = pu.part_blocks;
-+	pu.part_first = data_first;
-+	pu.part_blocks = data_blocks;
-+	if (error) {
-+		printf("PANDORA UFS: unixnu: GPT lookup failed (%d)\n", error);
++	DTEntry chosen;
++	uint8_t const *p = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-images", (void const **)&p, &size) != kSuccess) {
++		printf("PANDORA UFS: no pandora-images in /chosen\n");
 +		return;
 +	}
-+	printf("PANDORA UFS: unixnu at block 0x%llx, %llu blocks (%llu MiB); userdata ends at 0x%llx\n",
-+	    first, blocks, blocks * UFS_BLOCK >> 20, data_first + data_blocks);
-+	if (first < data_first + data_blocks) {
-+		printf("PANDORA UFS: unixnu overlaps userdata, not reading it\n");
++	const char *why = NULL;
++	unsigned at = 0;
++	while (at < size && !why) {
++		uint64_t blocks, n, pos = 0;
++		if (pi_images == PI_MAX_IMAGES || size - at < 32) {
++			why = "too many images or a short header";
++			break;
++		}
++		memcpy(&blocks, p + at + 16, 8);
++		memcpy(&n, p + at + 24, 8);
++		if (strnlen((const char *)p + at, 16) == 16 || !blocks || !n || n > PI_MAX_EXTENTS - pi_next ||
++		    (size - at - 32) / 24 < n) {
++			why = "bad image header";
++			break;
++		}
++		unsigned first = pi_next;
++		for (uint64_t i = 0; i < n && pos < blocks; i++) {
++			uint64_t e[3];
++			memcpy(e, p + at + 32 + 24 * i, sizeof(e));
++			if (e[0] != pos || e[2] == 0 || e[1] >= pu.part_blocks || e[2] > pu.part_blocks - e[1]) {
++				why = "extent outside userdata or not contiguous";
++				break;
++			}
++			uint64_t count = MIN(e[2], blocks - pos);
++			if (pi_overlaps(e[1], count)) {
++				why = "extents overlap";
++				break;
++			}
++			pi_ext[pi_next].file = e[0];
++			pi_ext[pi_next].part = e[1];
++			pi_ext[pi_next].count = count;
++			pi_next++;
++			pos += count;
++		}
++		if (!why && pos != blocks) {
++			why = "extents do not cover the image";
++		}
++		if (!why) {
++			memcpy(pi_img[pi_images].name, p + at, 16);
++			pi_img[pi_images].blocks = blocks;
++			pi_img[pi_images].first = first;
++			pi_img[pi_images].count = pi_next - first;
++			pi_images++;
++		}
++		at += 32 + 24 * (unsigned)n;
++	}
++	if (why) {
++		printf("PANDORA UFS: pandora-images refused at byte %u: %s; no image offered\n", at, why);
++		pi_images = 0;
++		pi_next = 0;
 +		return;
 +	}
-+	for (int i = 0; i < 2; i++) {
-+		uint64_t lba = i == 0 ? first : first + blocks - 1;
-+		error = ufs_rw_blocks(lba, 1, false);
-+		if (error) {
-+			printf("PANDORA UFS: unixnu read of block 0x%llx failed (%d)\n", lba, error);
-+			return;
-+		}
-+		bool zero = true;
-+		for (uint32_t j = 0; j < UFS_BLOCK && zero; j++) {
-+			zero = b[j] == 0;
-+		}
-+		printf("PANDORA UFS: unixnu block 0x%llx: %02x%02x%02x%02x %02x%02x%02x%02x .. +32 %02x%02x%02x%02x%s%s\n", lba,
-+		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[32], b[33], b[34], b[35],
-+		    memcmp(b + 32, "NXSB", 4) == 0 ? " (APFS container)" : "", zero ? " (all zero)" : "");
++	for (unsigned i = 0; i < pi_images; i++) {
++		printf("PANDORA UFS: image %s: %llu blocks (%llu MiB) in %u extents, read-only\n", pi_img[i].name,
++		    pi_img[i].blocks, pi_img[i].blocks * UFS_BLOCK >> 20, pi_img[i].count);
 +	}
-+	pl_unixnu_first = first;
-+	pl_unixnu_blocks = blocks;
 +}
 +
-+/*
-+ * The disk layer's transport (Pandora storage, device package PandoraStorage.cpp): unixnu's size in 4 KiB blocks, 0
-+ * when the UFS path or the probe did not come up.
-+ */
-+uint64_t pandora_unixnu_blocks(void);
-+uint64_t
-+pandora_unixnu_blocks(void)
++/* The disk layer's view: how many images, and each one's name and size in 4 KiB blocks. */
++unsigned pandora_image_count(void);
++unsigned
++pandora_image_count(void)
 +{
-+	return pl_ready ? pl_unixnu_blocks : 0;
++	return pl_ready ? pi_images : 0;
 +}
 +
-+/* Read count 4 KiB blocks from block lba of unixnu into out. READ(10) only, never outside unixnu. */
-+int pandora_unixnu_read(uint64_t lba, uint32_t count, void *out);
++int pandora_image_info(unsigned index, char name[16], uint64_t *blocks);
 +int
-+pandora_unixnu_read(uint64_t lba, uint32_t count, void *out)
++pandora_image_info(unsigned index, char name[16], uint64_t *blocks)
 +{
-+	if (!pl_ready || !pl_unixnu_blocks || !out || count == 0 || lba >= pl_unixnu_blocks || count > pl_unixnu_blocks - lba) {
++	if (!pl_ready || index >= pi_images || !name || !blocks) {
++		return EINVAL;
++	}
++	memcpy(name, pi_img[index].name, 16);
++	*blocks = pi_img[index].blocks;
++	return 0;
++}
++
++/* Read count 4 KiB blocks from block lba of image index into out. READ(10) only, never outside the image's extents. */
++int pandora_image_read(unsigned index, uint64_t lba, uint32_t count, void *out);
++int
++pandora_image_read(unsigned index, uint64_t lba, uint32_t count, void *out)
++{
++	if (!pl_ready || index >= pi_images || !out || count == 0 || lba >= pi_img[index].blocks ||
++	    count > pi_img[index].blocks - lba) {
 +		return EINVAL;
 +	}
 +	const uint32_t chunk_max = BOUNCE_SIZE / UFS_BLOCK;
 +	int error = 0;
 +	lck_mtx_lock(&pandora_log_lock);
 +	for (uint32_t done = 0; done < count && !error;) {
-+		uint32_t n = MIN(chunk_max, count - done);
-+		error = ufs_rw_blocks(pl_unixnu_first + lba + done, n, false);
++		uint64_t blk = lba + done, device = 0, run = 0;
++		for (unsigned i = pi_img[index].first; i < pi_img[index].first + pi_img[index].count; i++) {
++			if (blk >= pi_ext[i].file && blk - pi_ext[i].file < pi_ext[i].count) {
++				device = pu.part_first + pi_ext[i].part + (blk - pi_ext[i].file);
++				run = pi_ext[i].count - (blk - pi_ext[i].file);
++				break;
++			}
++		}
++		if (!run) {
++			error = EIO;
++			break;
++		}
++		uint32_t n = (uint32_t)MIN(MIN((uint64_t)chunk_max, (uint64_t)(count - done)), run);
++		error = ufs_rw_blocks(device, n, false);
 +		if (!error) {
 +			memcpy((uint8_t *)out + (uint64_t)done * UFS_BLOCK, (const void *)(pu.dma + DMA_BOUNCE), (size_t)n * UFS_BLOCK);
 +			done += n;
@@ -918,11 +997,7 @@ new file mode 100644
 +	}
 +	if (!error) {
 +		pl_ready = true;
-+		uint32_t probe = 1;
-+		PE_parse_boot_argn("pandora_unixnu", &probe, sizeof(probe));
-+		if (probe) {
-+			pl_unixnu_probe();
-+		}
++		pl_load_images();
 +	}
 +	lck_mtx_unlock(&pandora_log_lock);
 +	if (error) {
