@@ -68,7 +68,9 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     ram = device / 'package/storage/RamBlock/NativeRamBlock.cpp'
     # The IOWatchdog service for watchdogd (subclass of the prelinked IOWatchdog, registered by pandora_watchdog_start).
     watchdog = device / 'package/watchdog/PandoraWatchdog.cpp'
-    for source in (base, driver, ram, watchdog):
+    # Software AppleKeyStore (no SEP / no passcode, registered by pandora_keystore_start).
+    keystore = device / 'package/keystore/PandoraKeyStore.cpp'
+    for source in (base, driver, ram, watchdog, keystore):
         output = out / (source.stem + '.o')
         command = build.compile_command(cpp, source, output, includes, [])
         if source == base:
@@ -91,7 +93,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     shutil.copyfile(archive, slot)
     nm = subprocess.run(['xcrun', 'nm', '-g', archive], text=True, stdout=subprocess.PIPE).stdout
     for symbol in ('_pandora_storage_start', '__GLOBAL__sub_I_PandoraStorage.cpp', '__GLOBAL__sub_I_IOBlockStorageDevice.cpp',
-                   '__GLOBAL__sub_I_NativeRamBlock.cpp', '__GLOBAL__sub_I_PandoraWatchdog.cpp', '_pandora_watchdog_start', '_native_ram_block_volume_seed',
+                   '__GLOBAL__sub_I_NativeRamBlock.cpp', '__GLOBAL__sub_I_PandoraWatchdog.cpp', '_pandora_watchdog_start',
+                   '__GLOBAL__sub_I_PandoraKeyStore.cpp', '_pandora_keystore_start', '_native_ram_block_volume_seed',
                    '_native_ufs_store_write', '_sheng_boot_watchdog_policy'):
         if symbol not in nm:
             raise SystemExit(f'{symbol} missing from {archive}')
