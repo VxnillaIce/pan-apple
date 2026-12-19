@@ -56,6 +56,8 @@ extern "C" void pandora_keystore_start(void);
 extern "C" void pandora_backlight_start(void);
 // Power and volume keys: IOHIDDevice for the original IOHIDFamily (package/input/PandoraButtons.cpp).
 extern "C" void pandora_buttons_start(void);
+// Main screen touch transport (osfmk/arm64/pandora_touch.c, patches/xnu-12377/pandora-touch.patch): its own polling thread.
+extern "C" void pandora_touch_init(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
 extern "C" int native_verified_block_root_authorized(dev_t device);
 extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
@@ -538,6 +540,7 @@ extern "C" void pandora_storage_start(void)
   pandora_keystore_start();   // independent of everything below
   pandora_backlight_start();  // independent of everything below
   pandora_buttons_start();    // independent of everything below
+  pandora_touch_init();       // independent of everything below
   uint32_t on = 1;
   PE_parse_boot_argn("pandora_storage", &on, sizeof(on));
   if (!on) {
