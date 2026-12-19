@@ -1867,7 +1867,7 @@ diff --git a/osfmk/arm64/pandora_scm.c b/osfmk/arm64/pandora_scm.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_scm.c
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,482 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850): Qualcomm secure-world calls and the pinned firmware pack for the iOS 27 kernel.
 + * From the iOS 16 kernel (pan-apple out/bt56/xnu bsd/dev/pandora_adsp.c), unchanged in what reaches TrustZone:
@@ -2126,6 +2126,25 @@ new file mode 100644
 +	return pandora_fw_read(f->pack_off + off, dst, len);
 +}
 +
++/* Aligned 32-bit stores only: the carveout window is Device memory (k274a), where memcpy/bzero fault. */
++static void
++io_copy32(vm_offset_t dst, const uint32_t *src, uint64_t bytes)
++{
++	volatile uint32_t *d = (volatile uint32_t *)dst;
++	for (uint64_t i = 0; i < bytes / 4; i++) {
++		d[i] = src[i];
++	}
++}
++
++static void
++io_zero32(vm_offset_t dst, uint64_t bytes)
++{
++	volatile uint32_t *d = (volatile uint32_t *)dst;
++	for (uint64_t i = 0; i < bytes / 4; i++) {
++		d[i] = 0;
++	}
++}
++
 +struct elf32_phdr {
 +	uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
 +};
@@ -2267,16 +2286,32 @@ new file mode 100644
 +			continue;
 +		}
 +		uint64_t off = (uint64_t)ph[i].p_paddr - reloc_base;
-+		if ((int64_t)off < 0 || off + ph[i].p_memsz > mem_size || ph[i].p_filesz > ph[i].p_memsz) {
-+			printf("PANDORA SCM: %s segment %u outside the carveout\n", name, i);
++		uint64_t file4 = ((uint64_t)ph[i].p_filesz + 3) & ~3ull, mem4 = ((uint64_t)ph[i].p_memsz + 3) & ~3ull;
++		if ((int64_t)off < 0 || (off & 3) || off + mem4 > mem_size || ph[i].p_filesz > ph[i].p_memsz) {
++			printf("PANDORA SCM: %s segment %u outside the carveout or not word aligned\n", name, i);
 +			err = EINVAL;
 +			break;
 +		}
-+		if (ph[i].p_filesz && (err = mdt_segment(base, part, &mdt, &ph[i], i, (void *)(mem + off)))) {
-+			break;
++		/* k274a: the carveout mapping (VM_WIMG_WCOMB) is Device memory on this kernel; memcpy's unaligned tail store
++		 * took an alignment fault there (ESR 0x96000061). The segment goes through normal memory and reaches the
++		 * carveout in aligned 32-bit stores only; its last word is zero-padded, the rest up to p_memsz is zeroed. */
++		if (ph[i].p_filesz) {
++			uint32_t *seg = kalloc_data((vm_size_t)file4, Z_WAITOK | Z_ZERO);
++			if (!seg) {
++				err = ENOMEM;
++				break;
++			}
++			err = mdt_segment(base, part, &mdt, &ph[i], i, seg);
++			if (!err) {
++				io_copy32(mem + off, seg, file4);
++			}
++			kfree_data(seg, (vm_size_t)file4);
++			if (err) {
++				break;
++			}
 +		}
-+		if (ph[i].p_memsz > ph[i].p_filesz) {
-+			bzero((void *)(mem + off + ph[i].p_filesz), ph[i].p_memsz - ph[i].p_filesz);
++		if (mem4 > file4) {
++			io_zero32(mem + off + file4, mem4 - file4);
 +		}
 +		total += ph[i].p_filesz;
 +	}
