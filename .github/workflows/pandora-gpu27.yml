@@ -36,7 +36,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Check out the GPU submodules
-        run: git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
+        run: |
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
+          # Pandora's own change to the plugin (iOS 27.2.1 24B156 is not 24A446): skip the 24A446 QuartzCore addresses.
+          git -C drivers/AdrenoMetal apply --check ../../patches/pandora/adrenometal-quartzcore-24a446-only.patch
+          git -C drivers/AdrenoMetal apply ../../patches/pandora/adrenometal-quartzcore-24a446-only.patch
+          git -C drivers/AdrenoMetal diff --stat
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"

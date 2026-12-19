@@ -2,3 +2,4 @@
 2026-12-19T21:36:51Z GPU userspace ios27: + glslc/spirv-val (run 50541803747: Turnip built 18133528 B, plugin step lacked glslc)
 2026-12-19T22:22:19Z GPU userspace ios27: + drivers/GopFramebuffer (run 50542814836: bridge built, plugin lacked NativeGOPWire.h)
 2026-12-19T22:43:49Z GPU userspace ios27: Rust without machine outliner (run 50547347874: rust-pac-rewrite refused br x23 in _OUTLINED_FUNCTION_38)
+2026-12-19T23:45:43Z GPU userspace ios27: plugin without the 24A446 QuartzCore block on 24B156 (k276a backboardd fault at 0x1e9021680+slide)

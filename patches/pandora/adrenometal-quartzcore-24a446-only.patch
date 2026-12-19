@@ -1,0 +1,20 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index eb6395a..9ce6613 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -639,7 +639,14 @@ static id deviceForPort(unsigned port) {
+         setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+ #if !TARGET_OS_OSX
+         // The stored option values and the framebuffer branch are addresses of iPadOS 27's QuartzCore (24A446).
+-        if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {
++        // Pandora (iOS 27.2.1 24B156, another dyld cache): those addresses are wrong there (the writes failed, 0x6EF1-3, and the
++        // 30 s reader faulted at 0x1e9021680 + slide, killing backboardd), so the block runs on 24A446 only; elsewhere 0x6EF0 and
++        // the environment options above stay.
++        char osBuild[32] = {};
++        size_t osBuildSize = sizeof osBuild - 1;
++        const bool quartzCore24A446 = sysctlbyname("kern.osversion", osBuild, &osBuildSize, nullptr, 0) == 0 && !strcmp(osBuild, "24A446");
++        if (!quartzCore24A446) gpu->mark(0x6EF0);
++        if (void *start = quartzCore24A446 ? dlsym(RTLD_DEFAULT, "CARenderServerStart") : nullptr) {
+             const uintptr_t slide = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer) - 0x1846dce88;
+             const float one = 1.0f, never = 1e30f;
+             gpu->mark(writeTask(0x1e7021014 + slide, &one, sizeof one) ? 0x6E01 : 0x6EF1);
