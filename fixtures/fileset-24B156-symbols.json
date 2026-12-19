@@ -857,6 +857,20 @@
    "original_sha256": "4c69c22f1817619659054fb7fc9aaf8ffba9d737044aac5935c891b871ac1e3b",
    "native_symbol": "_SecureDTLookupEntry",
    "evidence": "Kext GOT alignment: 5 pointer slot(s) of com.apple.driver.AppleARMWatchdogTimer, com.apple.driver.AppleMobileFileIntegrity, com.apple.security.AppleImage4, com.apple.security.Image4, com.apple.security.sandbox that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with _SecureDTLookupEntry (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
+  },
+  {
+   "original": "0xfffffff00a209668",
+   "original_size": 308,
+   "original_sha256": "616c77284d9ffc1ebf61f7e615223950e32fe05b911a24e39199024657d3361a",
+   "native_symbol": "_lck_rw_gate_try_close",
+   "evidence": "24B156 lays out the rw and mutex gate KPIs as two parallel blocks: destroy (324 B), free (360 B, calls kfree_type), try_close (308 B), close (296 B), each with gate_verify_tag_panic inlined. The mutex block binds 0xfffffff00a20aab8 to the reviewed _lck_mtx_gate_try_close; this is the rw twin (308 bytes). The matcher had paired it by reference order with the static gate_try_close(gate), which takes the gate as its first argument: APFS then passed its rw lock as the gate (boot k272b: \"Gate used is invalid ... flags 6b736964\"). Reviewed in 24A446 as 0xfffffe000abdbad0."
+  },
+  {
+   "original": "0xfffffff00a20979c",
+   "original_size": 296,
+   "original_sha256": "acc64f7b33b0cd3c760456285e5c175517696f00ce8eaa316242ca8cf58ef1a2",
+   "native_symbol": "_lck_rw_gate_close",
+   "evidence": "24B156 lays out the rw and mutex gate KPIs as two parallel blocks: destroy (324 B), free (360 B, calls kfree_type), try_close (308 B), close (296 B), each with gate_verify_tag_panic inlined. The mutex block binds 0xfffffff00a20abec to the reviewed _lck_mtx_gate_close; this is the rw twin (296 bytes). The matcher had paired it by reference order with the static gate_close(gate), which takes the gate as its first argument: APFS then passed its rw lock as the gate (boot k272b: \"Gate used is invalid ... flags 6b736964\"). Reviewed in 24A446 as 0xfffffe000abdbc04."
   }
  ],
  "data": [
