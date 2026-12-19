@@ -19,6 +19,7 @@
 // refused until the GPU driver's level 14 has run (pandora_gpu=14 or more). No interrupt yet: fence waits poll.
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
