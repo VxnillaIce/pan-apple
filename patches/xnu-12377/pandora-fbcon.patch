@@ -22,7 +22,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -120,6 +120,215 @@
+@@ -120,6 +120,216 @@
  {
  	fns->next = gPESF;
  	gPESF = fns;
@@ -54,6 +54,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 +static uint32_t fbcon_line_len;
 +static volatile bool fbcon_stopped;
 +
++void pandora_fbcon_stop(void);
 +void
 +pandora_fbcon_stop(void)
 +{
@@ -238,7 +239,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
  }
  
  /**
-@@ -899,6 +1108,14 @@
+@@ -899,6 +1109,14 @@
  		return gPESF != NULL;
  	}
  
@@ -256,7 +257,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
 --- a/pexpert/pexpert/arm/protos.h
 +++ b/pexpert/pexpert/arm/protos.h
-@@ -47,7 +47,9 @@
+@@ -47,7 +47,8 @@
  	SERIAL_APPLE_UART=0x1,
  	SERIAL_DOCKCHANNEL=0x2,
  	SERIAL_PL011_UART=0x4,
@@ -266,4 +267,3 @@ diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
  } serial_device_t;
  
  kern_return_t serial_irq_enable(serial_device_t device);
-+void pandora_fbcon_stop(void);
