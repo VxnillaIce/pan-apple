@@ -1,0 +1,10 @@
+IOHIDEventTypes.h and IOHIDEventFieldDefs.h: Apple open-source IOHIDFamily headers (APSL 2.0, see each file), as carried
+by pan-apple's iOS 16 kernel (xnu/patches/0058-sweet-hid-event-services.patch, iokit/Kernel/arm/hid/), unchanged.
+
+The pinned IOHIDFamily-2238.120.5 checkout (HID_REVISION) does not contain them: current releases ship them only in
+Apple's SDKs, and the CI SDK's Kernel.framework does not have IOKit/hid/IOHIDEventTypes.h. IOHIDEvent.h (included by
+IOHIDEventDriver.h, for PandoraTouchDriver.cpp) needs them. build-pandora-storage.py lays them out as IOKit/hid/ only
+where the pinned tree has no file of that name. PandoraTouchDriver.cpp static_asserts the digitizer constants it uses
+against PaganiInput's (kIOHIDEventTypeDigitizer 11, X 0xb0000, Y 0xb0001, Index 0xb0005, EventMask 0xb0007,
+Touch 0xb0009, kIOHIDDigitizerEventTouch 2, kIOHIDDigitizerEventFromEdgeTip 0x800); the binary ABI it relies on is
+checked against 24B156 by gen-hid-event-driver-24B156.py and bind_hid.

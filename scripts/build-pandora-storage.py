@@ -215,6 +215,12 @@ def main():
         destination.mkdir(parents=True, exist_ok=True)
         for path in sorted(source_dir.glob('*.h')):
             shutil.copyfile(path, destination / path.name)
+    # IOHIDEventTypes.h / IOHIDEventFieldDefs.h: not in the pinned IOHIDFamily (SDK-only now); APSL copies, see
+    # package/input/hid-compat/SOURCE. Only where the pinned tree has no file of that name.
+    for path in sorted((device / 'package/input/hid-compat').glob('*.h')):
+        destination = out / 'headers/include/IOKit/hid' / path.name
+        if not destination.exists():
+            shutil.copyfile(path, destination)
     sdk_kernel = Path(header_report['sdk']) / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
     require(sdk_kernel.is_dir(), f'{sdk_kernel} missing')
 
