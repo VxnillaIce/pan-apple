@@ -9,7 +9,8 @@ __mod_init_func and made global, so pandora_storage_start runs them after the or
 The output takes the archive slot that CONFIG_XNU_NATIVE_UFS links (build/sheng-ufs/libShengUfs.a).
 
 Input (UniXNU stage 4): package/input/PandoraButtons.cpp and PandoraTouch.cpp derive from the original prelinked
-IOHIDDevice (one shared set of bindings for both). Each is compiled
+IOHIDDevice, PandoraTouchDriver.cpp from the original IOHIDEventDriver (hid-event-driver-24B156.json; one shared set of
+bindings for all three). Each is compiled
 against the public IOHIDDevice.h of the pinned IOHIDFamily-2238.120.5 (whose 39 IOHIDDevice virtuals carry the original
 24B156 diversities) and linked like the display backend: every IOHIDDevice symbol it imports is bound to the original slot
 it fills (package/input/hid-device-24B156.json), functions through `bti c; b original` stubs, gMetaClass and the vtable as
@@ -27,7 +28,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 STORAGE_REVISION = '7edb88fbae296fb7c8ce2f64e115e116e566d51c'   # IOStorageFamily-337.100.1
 HID_REVISION = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'       # IOHIDFamily-2238.120.5
-HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice',
+            '__ZN16IOHIDEventDriver10gMetaClassE', '__ZTV16IOHIDEventDriver'}
 
 
 def helper(name, path):
@@ -111,19 +113,33 @@ def object_vtable(raw, found, sections, name, count):
     return [entries.get(va + 16 + i * 8) for i in range(count)], va + 16 + count * 8 in entries
 
 
-def bind_hid(classes, record, out, triple, sdk):
-    """Original IOHIDDevice bindings of the owned subclasses, each {class name: its object}; one shared set of bindings.
-    Returns the binding objects and the report."""
-    slots = [(int(t, 16), int(d, 16)) for t, d in record['slots']]
-    slide = int(record['collection_slide'], 16)
-    pure = {i for i, (t, _) in enumerate(slots) if t == slots[180][0]}
-    require(len(slots) == 207 and pure == {180}, 'Original 207-slot IOHIDDevice with one abstract slot (180)')
-    bindings = {n: int(v, 16) + slide for n, v in record['bindings'].items()}
-    by_diversity = {}
-    for i, (_, d) in enumerate(slots):
-        by_diversity.setdefault(d, []).append(i)
-    per_class = {}
-    for cls, obj in classes.items():
+# Original HID base classes the owned subclasses derive from: slot count, abstract slots, the mangled class names whose
+# methods are original (bound to the 24B156 slot targets) and the IOService slots (native below them).
+HID_BASES = {
+    'IOHIDDevice': dict(slots=207, pure={180}, original=('11IOHIDDevice',)),
+    'IOHIDEventDriver': dict(slots=220, pure=set(), original=('16IOHIDEventDriver', '17IOHIDEventService')),
+}
+HID_IOSERVICE_SLOTS = 168
+
+
+def bind_hid(classes, records, out, triple, sdk):
+    """Original HID bindings of the owned subclasses, {class name: (its object, base class)} with records {base: ABI
+    record}; one shared set of bindings. Returns the binding objects and the report."""
+    bindings, per_class = {}, {}
+    for base, record in records.items():
+        for name, value in record['bindings'].items():
+            va = int(value, 16) + int(record['collection_slide'], 16)
+            require(bindings.setdefault(name, va) == va, f'{name}: one original address')
+    for cls, (obj, base) in classes.items():
+        spec, record = HID_BASES[base], records[base]
+        slots = [(int(t, 16), int(d, 16)) for t, d in record['slots']]
+        slide = int(record['collection_slide'], 16)
+        abstract = {i for i, (t, _) in enumerate(slots) if any(t == slots[j][0] for j in spec['pure'])}
+        require(len(slots) == spec['slots'] and abstract == spec['pure'],
+                f'Original {spec["slots"]}-slot {base} with abstract slots {sorted(spec["pure"])}')
+        by_diversity = {}
+        for i, (_, d) in enumerate(slots):
+            by_diversity.setdefault(d, []).append(i)
         mangled = f'{len(cls)}{cls}'
         raw = obj.read_bytes()
         found, sections = object_symbols(raw)
@@ -131,29 +147,30 @@ def bind_hid(classes, record, out, triple, sdk):
         require(vtables == [f'__ZTV{mangled}'], f'{obj.name}: one owned vtable: {vtables}')
         entries, longer = object_vtable(raw, found, sections, vtables[0], len(slots))
         require(all(entries) and not longer, f'{cls}: exact owned {len(slots)}-entry vtable')
+        is_original = lambda name: any(c in name for c in spec['original'])  # noqa: E731
         owned, original, native = [], [], []
         for i, (name, word) in enumerate(entries):
             require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
                     f'{cls} slot {i} ({name}) signed with IA, address diversity and the original diversity {slots[i][1]:#x}')
             if name.startswith((f'__ZN{mangled}', f'__ZNK{mangled}')):
                 owned.append(i)
-            elif '11IOHIDDevice' in name:
-                require(i not in pure, f'{cls} slot {i}: no original abstract target')
+            elif is_original(name):
+                require(i not in abstract, f'{cls} slot {i}: no original abstract target')
                 require(bindings.setdefault(name, slots[i][0] + slide) == slots[i][0] + slide, f'{name}: one original address')
                 original.append(i)
             else:
-                require(i < 168, f'{cls} slot {i} ({name}): only IOService slots are native')
+                require(i < HID_IOSERVICE_SLOTS, f'{cls} slot {i} ({name}): only IOService slots are native')
                 native.append(i)
-        require(pure <= set(owned), f'{cls}: the abstract newReportDescriptor is implemented')
-        for name in sorted({n for n, _, k in found if k == 1 and '11IOHIDDevice' in n} - set(bindings)):
-            matches = [i for i in by_diversity.get(discriminator(name[1:]), []) if i >= 168]
-            require(len(matches) == 1 and matches[0] not in pure, f'{name}: one concrete original IOHIDDevice slot')
+        require(abstract <= set(owned), f'{cls}: every abstract {base} slot is implemented')
+        imports = {n for n, _, k in found if k == 1 and is_original(n)}
+        for name in sorted(imports - set(bindings)):
+            matches = [i for i in by_diversity.get(discriminator(name[1:]), []) if i >= HID_IOSERVICE_SLOTS]
+            require(len(matches) == 1 and matches[0] not in abstract, f'{name}: one concrete original {base} slot')
             bindings[name] = slots[matches[0]][0] + slide
-        undefined = {n for n, _, k in found if k == 1 and '11IOHIDDevice' in n}
-        require(undefined <= set(bindings), f'{cls}: every original IOHIDDevice import is bound: ' +
-                ', '.join(sorted(undefined - set(bindings))))
-        per_class[cls] = dict(owned_slots=owned, original_slots=original, native_slots=native)
-        print(f'{cls}: {len(owned)} owned, {len(original)} original, {len(native)} native slots')
+        require(imports <= set(bindings), f'{cls}: every original {base} import is bound: ' +
+                ', '.join(sorted(imports - set(bindings))))
+        per_class[cls] = dict(base=base, owned_slots=owned, original_slots=original, native_slots=native)
+        print(f'{cls} ({base}): {len(owned)} owned, {len(original)} original, {len(native)} native slots')
     text, addresses = '.text\n.p2align 2\n', ''
     for name, va in sorted(bindings.items()):
         if name in HID_DATA:
@@ -167,9 +184,11 @@ def bind_hid(classes, record, out, triple, sdk):
         subprocess.run(['xcrun', 'clang', '-target', triple, '-isysroot', sdk, '-c', out / (stem + '.S'),
                         '-o', out / (stem + '.o')], check=True)
         objects.append(out / (stem + '.o'))
+    kernelcaches = {r['kernelcache_sha256'] for r in records.values()}
+    require(len(kernelcaches) == 1, 'All HID records come from one kernelcache')
     report = dict(bindings={n: hex(v) for n, v in sorted(bindings.items())}, classes=per_class,
-                  kernelcache_sha256=record['kernelcache_sha256'])
-    print(f'{len(bindings)} original IOHIDDevice bindings for {", ".join(classes)}')
+                  kernelcache_sha256=kernelcaches.pop())
+    print(f'{len(bindings)} original HID bindings for {", ".join(classes)}')
     return objects, report
 
 
@@ -189,7 +208,9 @@ def main():
     # Kernel.framework supplies the generated HIDDriverKit declarations after XNU's own headers.
     hid = tree / 'refer/IOHIDFamily'
     headers.pinned_source(hid, HID_REVISION)
-    for source_dir, relative in ((hid / 'IOHIDFamily', 'IOKit/hid'), (hid / 'IOHIDSystem/IOKit/hidsystem', 'IOKit/hidsystem')):
+    # IOHIDEventDriver.h includes <IOKit/hidevent/IOHIDEventService.h> (and that, "IOHIDUtility.h"): the same sources there.
+    for source_dir, relative in ((hid / 'IOHIDFamily', 'IOKit/hid'), (hid / 'IOHIDFamily', 'IOKit/hidevent'),
+                                 (hid / 'IOHIDSystem/IOKit/hidsystem', 'IOKit/hidsystem')):
         destination = out / 'headers/include' / relative
         destination.mkdir(parents=True, exist_ok=True)
         for path in sorted(source_dir.glob('*.h')):
@@ -229,9 +250,11 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     buttons = device / 'package/input/PandoraButtons.cpp'
     # The main screen's fingers as an IOHIDDevice (registered by pandora_touch_hid_start; transport pandora-touch.patch).
     touch = device / 'package/input/PandoraTouch.cpp'
-    for source in (base, driver, ram, watchdog, keystore, backlight, buttons, touch):
+    # Apple's IOHIDEventDriver plus the edge-origin mark for the touch device (registered by pandora_touch_hid_start).
+    touch_driver = device / 'package/input/PandoraTouchDriver.cpp'
+    for source in (base, driver, ram, watchdog, keystore, backlight, buttons, touch, touch_driver):
         output = out / (source.stem + '.o')
-        extra = ['-idirafter', str(sdk_kernel)] if source in (buttons, touch) else []
+        extra = ['-idirafter', str(sdk_kernel)] if source in (buttons, touch, touch_driver) else []
         command = build.compile_command(cpp, source, output, includes, extra)
         if source == base:
             command.append('-Wno-error')
@@ -245,13 +268,18 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                         f'--globalize-symbol=__GLOBAL__sub_I_{source.name}', output, late], check=True)
         objects.append(late)
         inputs[str(source)] = hashlib.sha256(source.read_bytes()).hexdigest()
-    record_path = device / 'package/input/hid-device-24B156.json'
-    hid_objects, hid_report = bind_hid({'PandoraButtons': out / 'PandoraButtons.o', 'PandoraTouch': out / 'PandoraTouch.o'},
-                                       json.loads(record_path.read_text()), out, target.TRIPLE,
+    record_paths = {'IOHIDDevice': device / 'package/input/hid-device-24B156.json',
+                    'IOHIDEventDriver': device / 'package/input/hid-event-driver-24B156.json'}
+    hid_objects, hid_report = bind_hid({'PandoraButtons': (out / 'PandoraButtons.o', 'IOHIDDevice'),
+                                        'PandoraTouch': (out / 'PandoraTouch.o', 'IOHIDDevice'),
+                                        'PandoraTouchDriver': (out / 'PandoraTouchDriver.o', 'IOHIDEventDriver')},
+                                       {base: json.loads(path.read_text()) for base, path in record_paths.items()},
+                                       out, target.TRIPLE,
                                        subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'],
                                                                text=True).strip())
     objects += hid_objects
-    inputs[str(record_path)] = hashlib.sha256(record_path.read_bytes()).hexdigest()
+    for path in record_paths.values():
+        inputs[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
     archive = out / 'libPandoraStorage.a'
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
@@ -265,6 +293,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                    '__GLOBAL__sub_I_PandoraBacklight.cpp', '_pandora_backlight_start', '_native_ram_block_volume_seed',
                    '__GLOBAL__sub_I_PandoraButtons.cpp', '_pandora_buttons_start',
                    '__GLOBAL__sub_I_PandoraTouch.cpp', '_pandora_touch_hid_start',
+                   '__GLOBAL__sub_I_PandoraTouchDriver.cpp', '_pandora_touch_driver_register',
                    '_native_ufs_store_write', '_sheng_boot_watchdog_policy'):
         if symbol not in nm:
             raise SystemExit(f'{symbol} missing from {archive}')

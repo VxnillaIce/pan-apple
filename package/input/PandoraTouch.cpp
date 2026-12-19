@@ -16,7 +16,9 @@
 //     DisplayIntegrated and DigitizerCollectionDispatch, narrowed to this Product and Transport.
 //   - Screen: the loader reports a centred 1206 x 2622 rectangle of the panel (build-image.py --screen, k272z), so a panel
 //     pixel maps to x - 7, y - 17 there, then to 0..32767.
-// Not here yet: edge-origin marks (PaganiInput's dispatch override, iOS 16 patch 0071) for the system swipes from the edges.
+// Edge-origin marks (system swipes from the edges): the personality names PandoraTouchDriver (PandoraTouchDriver.cpp),
+// a subclass of the original IOHIDEventDriver that adds kIOHIDDigitizerEventFromEdgeTip; Apple's IOHIDEventDriver if it
+// could not be registered (or pandora_touch_edge=0).
 //
 // Boot-arg pandora_touch_hid: 0 publishes nothing (the transport then only logs fingers). Default 1.
 
@@ -38,6 +40,7 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "Public IOHIDDevice layout must match
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pandora_touch_class_init(void) __asm__("__GLOBAL__sub_I_PandoraTouch.cpp");
 extern "C" void pandora_touch_hid_start(void);
+extern "C" bool pandora_touch_driver_register(void);  // PandoraTouchDriver.cpp
 // osfmk/arm64/pandora_touch.c
 extern "C" void (*volatile pandora_touch_sink)(int finger, int down, int x, int y);
 
@@ -58,9 +61,10 @@ const uint8_t touchDescriptor[] = {5, 0x0d, 9, 4, 0xa1, 1, 0x85, 3,
 #undef FINGER
 
 // PaganiInput HidEvents.h personality, matched to this device only.
+// IOClass %s: PandoraTouchDriver or IOHIDEventDriver.
 const char personalityXml[] =
     "<array><dict>"
-    "<key>IOClass</key><string>IOHIDEventDriver</string>"
+    "<key>IOClass</key><string>%s</string>"
     "<key>IOProviderClass</key><string>IOHIDInterface</string>"
     "<key>CFBundleIdentifier</key><string>com.apple.iokit.IOHIDFamily</string>"
     "<key>HIDDefaultBehavior</key><string></string>"
@@ -76,8 +80,10 @@ const char personalityXml[] =
     "<key>DigitizerCollectionDispatch</key><true/>"
     "</dict></array>";
 
-bool installPersonality() {
-  OSObject *object = OSUnserializeXML(personalityXml);
+bool installPersonality(const char *driver) {
+  char xml[sizeof personalityXml + 32];
+  snprintf(xml, sizeof xml, personalityXml, driver);
+  OSObject *object = OSUnserializeXML(xml);
   OSArray *personalities = OSDynamicCast(OSArray, object);
   const bool ok = personalities && gIOCatalogue && gIOCatalogue->addDrivers(personalities, false);
   OSSafeReleaseNULL(object);
@@ -235,10 +241,12 @@ extern "C" void pandora_touch_hid_start(void)
     printf("PANDORA TOUCH HID: class registration failed 0x%x\n", status);
     return;
   }
-  if (!installPersonality()) {
-    printf("PANDORA TOUCH HID: IOHIDEventDriver personality not added\n");
+  const char *driver = pandora_touch_driver_register() ? "PandoraTouchDriver" : "IOHIDEventDriver";
+  if (!installPersonality(driver)) {
+    printf("PANDORA TOUCH HID: %s personality not added\n", driver);
     return;
   }
+  printf("PANDORA TOUCH HID: personality %s\n", driver);
   IOService *provider = IOService::getResourceService();
   PandoraTouch *touch = OSTypeAlloc(PandoraTouch);
   const char *step = !provider ? "provider" : !touch ? "alloc" : !touch->init() ? "init" :
