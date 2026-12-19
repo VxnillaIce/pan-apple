@@ -455,6 +455,83 @@ static void start_data_disk(IOService *provider)
   printf("PANDORA STORAGE: Data disk started (RAM, volatile)\n");
 }
 
+// DSU read probe (2026-12-20, plan "DSU storage like ios-hyper", step 3): the Android DSU system_gsi file holds the 64 GB
+// persistent Data container (out/ios27.2.1/dsu, container 911043D2, volume C77E9C5B "Data"). The loader passes its
+// extents as pandora-images "DSU"; here it is only read, never published or written: the container superblock is
+// checked and the SHA-256 of each of the four nonzero pieces (manifest.json s0-s3) and the read rate are logged.
+// Boot-arg pandora_dsu=0 skips it.
+extern "C" void clock_get_uptime(uint64_t *result);
+extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+namespace {
+constexpr uint64_t kDsuBlocks = 15625000;   // 64,000,000,000 bytes
+struct DsuPiece { uint64_t lba; uint32_t blocks; };
+constexpr DsuPiece kDsuPieces[] = {          // manifest.json: offset / 4096, length / 4096
+  { 0, 297 }, { 27953, 37 }, { 29422, 7320 }, { 15597568, 59 },
+};
+void hex32(const uint8_t *d, char out[65])
+{
+  static const char digits[] = "0123456789abcdef";
+  for (unsigned i = 0; i < 32; i++) { out[2 * i] = digits[d[i] >> 4]; out[2 * i + 1] = digits[d[i] & 15]; }
+  out[64] = 0;
+}
+void probe_dsu(unsigned images)
+{
+  uint32_t on = 1;
+  PE_parse_boot_argn("pandora_dsu", &on, sizeof(on));
+  if (!on) { printf("PANDORA DSU: off (pandora_dsu=0)\n"); return; }
+  unsigned index = images;
+  uint64_t blocks = 0;
+  for (unsigned i = 0; i < images; i++) {
+    char name[16];
+    uint64_t n = 0;
+    if (pandora_image_info(i, name, &n) == 0 && __builtin_strncmp(name, "DSU", 16) == 0) { index = i; blocks = n; break; }
+  }
+  if (index == images) { printf("PANDORA DSU: no image DSU in pandora-images\n"); return; }
+  if (blocks != kDsuBlocks) { printf("PANDORA DSU: image %u has %llu blocks, expected %llu: not read\n", index, blocks, kDsuBlocks); return; }
+  constexpr uint32_t kChunk = 512;           // 2 MiB per read call
+  uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kChunk * kBlock, kBlock));
+  if (!buf) { printf("PANDORA DSU: no buffer\n"); return; }
+  if (pandora_image_read(index, 0, 1, buf) != 0) {
+    printf("PANDORA DSU: superblock read failed\n");
+    IOFreeAligned(buf, kChunk * kBlock);
+    return;
+  }
+  uint32_t magic, bsize;
+  uint64_t nblocks;
+  __builtin_memcpy(&magic, buf + 32, 4);
+  __builtin_memcpy(&bsize, buf + 36, 4);
+  __builtin_memcpy(&nblocks, buf + 40, 8);
+  const uint8_t *u = buf + 72;
+  printf("PANDORA DSU: image %u, %llu blocks; superblock magic %08x block size %u blocks %llu container "
+         "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X\n", index, blocks, magic, bsize, nblocks,
+         u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+  uint64_t t0, t1, total = 0;
+  clock_get_uptime(&t0);
+  for (unsigned p = 0; p < sizeof(kDsuPieces) / sizeof(kDsuPieces[0]); p++) {
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    int error = 0;
+    for (uint32_t done = 0; done < kDsuPieces[p].blocks && !error;) {
+      const uint32_t n = kDsuPieces[p].blocks - done < kChunk ? kDsuPieces[p].blocks - done : kChunk;
+      error = pandora_image_read(index, kDsuPieces[p].lba + done, n, buf);
+      if (!error) { SHA256_Update(&ctx, buf, n * kBlock); done += n; total += n; }
+    }
+    uint8_t digest[32];
+    char text[65];
+    SHA256_Final(digest, &ctx);
+    hex32(digest, text);
+    if (error) printf("PANDORA DSU: s%u (block %llu, %u blocks) read error %d\n", p, kDsuPieces[p].lba, kDsuPieces[p].blocks, error);
+    else printf("PANDORA DSU: s%u (block %llu, %u blocks) sha256 %s\n", p, kDsuPieces[p].lba, kDsuPieces[p].blocks, text);
+  }
+  clock_get_uptime(&t1);
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(t1 - t0, &ns);
+  printf("PANDORA DSU: read %llu KiB in %llu us (%llu KiB/s), read-only, not published\n", total * 4, ns / 1000,
+         ns ? total * 4 * 1000000000ULL / ns : 0);
+  IOFreeAligned(buf, kChunk * kBlock);
+}
+}
+
 extern "C" void pandora_storage_start(void)
 {
   pandora_watchdog_start();   // independent of everything below
@@ -599,6 +676,7 @@ extern "C" void pandora_storage_start(void)
            win.blocks, hashes ? ", every read SHA-256 checked" : "");
   }
   if (sb) IOFreeAligned(sb, kBlock);
+  probe_dsu(images);
   start_data_disk(provider);
   provider->release();
   printf("PANDORA STORAGE: %u of %u windows published\n", published, count);

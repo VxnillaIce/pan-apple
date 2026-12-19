@@ -594,7 +594,7 @@ new file mode 100644
 + * only: ufs_scsi() lets WRITE(10) reach the log file's extents and nothing else.
 + */
 +#define PI_MAX_IMAGES   4
-+#define PI_MAX_EXTENTS  4096    /* F2FS pins in 2 MiB segments: the 24B156 OS image took 1894 extents */
++#define PI_MAX_EXTENTS  8192    /* F2FS pins in 2 MiB segments: OS 1894, SystemOS 475, the 64 GB DSU 4017 extents */
 +static struct { char name[16]; uint64_t blocks; unsigned first, count; } pi_img[PI_MAX_IMAGES];
 +static struct { uint64_t file, part, count; } pi_ext[PI_MAX_EXTENTS];
 +static unsigned pi_images, pi_next;
