@@ -19,14 +19,15 @@ diff --git a/osfmk/arm64/pandora_gpu.c b/osfmk/arm64/pandora_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_gpu.c
-@@ -0,0 +1,1843 @@
+@@ -0,0 +1,3599 @@
 +/*
-+ * Pandora (Xiaomi 17 Pro, SM8850) Adreno 840 bring-up for the iOS 27 kernel (docs/PANDORA_IOS27_PLAN.md, stage 5 G1):
-+ * the iOS 16 driver (pan-apple out/bt56/xnu bsd/dev/pandora_gpu.c, xnu-8796 patches 0162-0175), levels 1-12 only,
-+ * unchanged in its hardware steps. Differences: osfmk headers; kvtophys and KMA_DATA_SHARED; the firmware pack and the
-+ * SCM / PAS calls come from osfmk/arm64/pandora_scm.c (the GPUFW pandora image); levels 13 and up (pool, submit, user
-+ * interface, interrupt, DCVS, watch) are not here yet. Boot-arg pandora_gpu=N runs levels 1..N (at most 12); 0 or
-+ * absent does nothing. Started from the device package (pandora_storage_start), as the touch transport.
++ * Pandora (Xiaomi 17 Pro, SM8850) Adreno 840 driver for the iOS 27 kernel (docs/PANDORA_IOS27_PLAN.md, stage 5):
++ * the iOS 16 driver (pan-apple out/bt56/xnu bsd/dev/pandora_gpu.c at its last state), unchanged in its hardware steps.
++ * Differences: osfmk headers; kvtophys and KMA_DATA_SHARED; the firmware pack and the SCM / PAS calls come from
++ * osfmk/arm64/pandora_scm.c (the GPUFW pandora image); the iOS 16 GIC and USB diagnostics are gone; an imported
++ * buffer is unpinned through pandora_gpu_release_ref_hook (set by the device package). G1 (k274b) ran levels 1-12;
++ * G2a adds 13-15 (pool, framed submit, user-interface backend, rest of hw_init), DCVS and the hang watch. Boot-arg
++ * pandora_gpu=N runs levels 1..N; 0 or absent does nothing. Started from the device package (pandora_storage_start).
 + *
 + * iOS 16 description:
 + * PANDORA Adreno 840 bring-up (docs/GPU_PLAN.md, docs/GPU_PORT_MAP.md), boot-arg pandora_gpu=N.
@@ -191,6 +192,7 @@ new file mode 100644
 +#include "adreno/ArmSmmu4KMmio.h"
 +
 +extern kern_return_t thread_terminate(thread_t);
++extern void proc_selfname(char *buf, int size);   /* bsd/kern/kern_proc.c */
 +extern int pandora_fw_read(uint64_t off, void *dst, uint64_t len);   /* osfmk/arm64/pandora_scm.c */
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern void pandora_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3,
@@ -1769,9 +1771,522 @@ new file mode 100644
 +	return idle && v == 0x1b000012;
 +}
 +
-+/* ---- from level 13 (bt56): what level 9 already uses ---- */
++/* ---- level 13: buffer pool, later GPU mappings, a framed submission --------------------------- */
 +
++/* Map [iova, iova + bytes) to pa in a live context's tables, 4K leaves in the ArmSmmu4K format
++ * (normal non-cacheable, outer shareable, as NativeAdreno maps user buffers), table pages taken
++ * from the rest of the context's pool, then TLBIALL for the bank. Refuses pages already mapped. */
++static bool
++smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
++    unsigned perm);
++static void smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes);
++
++static bool
++smmu_map(struct smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t bytes, unsigned perm)
++{
++	return smmu_map_pages(c, iova, pa, NULL, bytes, perm);
++}
++
++/* PAGES, when given, holds the physical address of each 4K page (an imported buffer, patch 0187);
++ * otherwise the range is PA onwards. A failure takes back the leaves this call wrote. */
++static bool
++smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
++    unsigned perm)
++{
++	uint64_t pool = c->tables.root_physical, attr = (1u << 11) | (1u << 10) | 3 | (2u << 8);
++	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
++	if (((iova | pa | bytes) & 0xfff) || !bytes || iova + bytes > (1ull << in) || !(perm & ArmSmmu4KRead)) {
++		return false;
++	}
++	if (!(perm & ArmSmmu4KExecute)) {
++		attr |= 3ull << 53;
++	}
++	attr |= 1u << 6;                        /* unprivileged, as Build's default */
++	if (!(perm & ArmSmmu4KWrite)) {
++		attr |= 1u << 7;
++	}
++	for (uint64_t off = 0; off < bytes; off += 0x1000) {
++		uint64_t va = iova + off, page = pages ? pages[off >> 12] : pa + off;
++		uint64_t *t = (uint64_t *)c->tva;      /* root page */
++		bool ok = (page & 0xfff) == 0;
++		for (unsigned level = start; level < 3 && ok; level++) {
++			unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++			uint64_t *e = &t[(va >> shift) & ((1u << width) - 1)];
++			if (!*e) {
++				if (c->tnext >= c->tpages) {
++					printf("PANDORA GPU: SMMU table pool full at iova %#llx\n", va);
++					ok = false;
++					break;
++				}
++				*e = (pool + 0x1000ull * c->tnext++) | 3;
++				clean_dcache64((addr64_t)(pool + ((vm_offset_t)e - c->tva)), 8, TRUE);
++			}
++			t = (uint64_t *)(c->tva + ((*e & 0xfffffffff000ull) - pool));
++		}
++		uint64_t *leaf = ok ? &t[(va >> 12) & 511] : NULL;
++		if (leaf && *leaf) {
++			printf("PANDORA GPU: iova %#llx already mapped (%#llx)\n", va, *leaf);
++			ok = false;
++		}
++		if (!ok) {
++			if (off) {
++				smmu_unmap(c, iova, off);
++			}
++			return false;
++		}
++		*leaf = page | attr;
++		clean_dcache64((addr64_t)(pool + ((vm_offset_t)leaf - c->tva)), 8, TRUE);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	ArmSmmu4KProgramResult r;
++	ArmSmmu4KStatus st = ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
++	if (st != ArmSmmu4KSuccess) {
++		printf("PANDORA GPU: TLB invalidate for bank %u: status %d\n", c->bank, st);
++		return false;
++	}
++	return true;
++}
++
++/* The buffer pool: physically contiguous, 1 GiB asked (myron: big, before anything else runs),
++ * halved down to 16 MiB as NativeAdreno's GpuContext does when the allocator refuses. */
++#define GPU_POOL_WANT     (1024ull << 20)
++#define GPU_POOL_MIN      (16ull << 20)
++static vm_offset_t gpu_pool_va;
++static uint64_t gpu_pool_pa, gpu_pool_bytes;
++static bool gpu_pool_carved;    /* RAM the loader kept from XNU (ADT pandora-gpu-pool), mapped write-combined */
++#define GPU_POOL_EXTENTS  512u
++static uint64_t gpu_ext_off[GPU_POOL_EXTENTS], gpu_ext_len[GPU_POOL_EXTENTS];
++static unsigned gpu_next;
++
++/*
++ * Clean (and with INVAL also invalidate) the CPU caches over pool bytes [off, off + len). Nothing
++ * to do for the carved pool: its only kernel mapping is write-combined (no cache lines), and its
++ * pages are outside the physical aperture that the by-address cache operations go through.
++ */
++static void
++gpu_pool_sync(uint64_t off, uint64_t len, bool inval)
++{
++	if (gpu_pool_carved) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++	} else if (inval) {
++		flush_dcache64((addr64_t)(gpu_pool_pa + off), (unsigned)len, TRUE);
++	} else {
++		clean_dcache64((addr64_t)(gpu_pool_pa + off), (unsigned)len, TRUE);
++	}
++}
++
++/* A kernel view of pool bytes [off, off + len): the kernel-memory pool's own mapping, or for the
++ * carved pool a write-combined window mapped now; give it back with gpu_pool_unmap. */
++#define GPU_POOL_WINDOW   (4ull << 20)
++static vm_offset_t
++gpu_pool_map(uint64_t off, uint64_t len)
++{
++	if (!gpu_pool_carved) {
++		return gpu_pool_va + (vm_offset_t)off;
++	}
++	/* The removable kind: ml_io_map_wcomb's io_submap entries are permanent and merge with their
++	 * neighbours, so ml_io_unmap on them panics (pgpu3 log, vm_map_delete of a permanent entry). */
++	uint64_t lead = off & 0xfff;
++	vm_offset_t va = ml_io_map_unmappable((vm_offset_t)(gpu_pool_pa + off - lead),
++	    (vm_size_t)((lead + len + 0xfff) & ~0xfffull), VM_WIMG_WCOMB);
++	return va ? va + (vm_offset_t)lead : 0;
++}
++
++static void
++gpu_pool_unmap(vm_offset_t va, uint64_t off, uint64_t len)
++{
++	if (gpu_pool_carved && va) {
++		uint64_t lead = off & 0xfff;
++		ml_io_unmap(va - (vm_offset_t)lead, (vm_size_t)((lead + len + 0xfff) & ~0xfffull));
++	}
++}
++
++/* Zero pool bytes [off, off + len), a window at a time for the carved pool. */
++static void
++gpu_pool_zero(uint64_t off, uint64_t len)
++{
++	for (uint64_t at = 0; at < len; at += GPU_POOL_WINDOW) {
++		uint64_t n = MIN(GPU_POOL_WINDOW, len - at);
++		vm_offset_t va = gpu_pool_map(off + at, n);
++		if (va) {
++			bzero((void *)va, (size_t)n);
++			gpu_pool_unmap(va, off + at, n);
++		}
++	}
++	gpu_pool_sync(off, len, true);
++}
++
++static void
++gpu_pool_ready(uint64_t bytes)
++{
++	gpu_pool_bytes = bytes;
++	gpu_ext_off[0] = 0;
++	gpu_ext_len[0] = bytes;
++	gpu_next = 1;
++	printf("PANDORA GPU: buffer pool at pa %#llx, %llu MiB%s\n", gpu_pool_pa, bytes >> 20,
++	    gpu_pool_carved ? " (carved by the loader, write-combined)" : "");
++}
++
++/*
++ * The pool. Preferably the RAM the loader carved off (mkadt_pandora.py --gpu-pool): pages XNU
++ * never manages, so the user client's physical-address views of them are plain (IOKit warns
++ * about such views of managed pages). Otherwise kernel memory, as before.
++ */
++static bool
++gpu_pool_reserve(void)
++{
++	DTEntry chosen;
++	const uint64_t *carve;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "pandora-gpu-pool", (void const **)&carve, &size) == kSuccess &&
++	    size == 16 && carve[1]) {
++		/* Not mapped as a whole: io_map has no 1 GiB of kernel addresses and panics
++		 * (pgpu2 log, kmem_alloc 1073741824 failed); gpu_pool_map maps windows instead. */
++		gpu_pool_pa = carve[0];
++		gpu_pool_carved = true;
++		gpu_pool_ready(carve[1]);
++		return true;
++	}
++	for (uint64_t want = GPU_POOL_WANT; want >= GPU_POOL_MIN; want /= 2) {
++		uint64_t t0 = mach_absolute_time(), ns;
++		gpu_pool_va = gpu_contig(want, &gpu_pool_pa);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		printf("PANDORA GPU: buffer pool %llu MiB: %s (%llu ms)\n", want >> 20,
++		    gpu_pool_va ? "reserved" : "refused", ns / 1000000);
++		if (gpu_pool_va) {
++			gpu_pool_ready(want);
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Best fit over a sorted list of free extents (pool offsets), merged on release, as
++ * NativeAdrenoMemory does; ALIGN is a power of two, applied to the physical address. Returns the
++ * pool offset or ~0. */
++static uint64_t
++gpu_pool_alloc(uint64_t bytes, uint64_t align)
++{
++	unsigned best = GPU_POOL_EXTENTS;
++	uint64_t best_at = 0;
++	for (unsigned i = 0; i < gpu_next; i++) {
++		uint64_t at = ((gpu_pool_pa + gpu_ext_off[i] + align - 1) & ~(align - 1)) - gpu_pool_pa;
++		if (at + bytes <= gpu_ext_off[i] + gpu_ext_len[i] &&
++		    (best == GPU_POOL_EXTENTS || gpu_ext_len[i] < gpu_ext_len[best])) {
++			best = i;
++			best_at = at;
++		}
++	}
++	if (best == GPU_POOL_EXTENTS) {
++		return ~0ull;
++	}
++	uint64_t off = gpu_ext_off[best], end = off + gpu_ext_len[best];
++	bool front = best_at > off, back = best_at + bytes < end;
++	if (front && back && gpu_next == GPU_POOL_EXTENTS) {
++		return ~0ull;
++	}
++	if (front) {
++		gpu_ext_len[best] = best_at - off;
++	}
++	if (back) {
++		unsigned at = front ? best + 1 : best;
++		if (front) {
++			memmove(&gpu_ext_off[at + 1], &gpu_ext_off[at], (gpu_next - at) * sizeof(uint64_t));
++			memmove(&gpu_ext_len[at + 1], &gpu_ext_len[at], (gpu_next - at) * sizeof(uint64_t));
++			gpu_next++;
++		}
++		gpu_ext_off[at] = best_at + bytes;
++		gpu_ext_len[at] = end - (best_at + bytes);
++	}
++	if (!front && !back) {
++		memmove(&gpu_ext_off[best], &gpu_ext_off[best + 1], (gpu_next - best - 1) * sizeof(uint64_t));
++		memmove(&gpu_ext_len[best], &gpu_ext_len[best + 1], (gpu_next - best - 1) * sizeof(uint64_t));
++		gpu_next--;
++	}
++	return best_at;
++}
++
++static void
++gpu_pool_free(uint64_t off, uint64_t bytes)
++{
++	unsigned i = 0;
++	while (i < gpu_next && gpu_ext_off[i] < off) {
++		i++;
++	}
++	bool prev = i > 0 && gpu_ext_off[i - 1] + gpu_ext_len[i - 1] == off;
++	bool next = i < gpu_next && off + bytes == gpu_ext_off[i];
++	if (prev && next) {
++		gpu_ext_len[i - 1] += bytes + gpu_ext_len[i];
++		memmove(&gpu_ext_off[i], &gpu_ext_off[i + 1], (gpu_next - i - 1) * sizeof(uint64_t));
++		memmove(&gpu_ext_len[i], &gpu_ext_len[i + 1], (gpu_next - i - 1) * sizeof(uint64_t));
++		gpu_next--;
++	} else if (prev) {
++		gpu_ext_len[i - 1] += bytes;
++	} else if (next) {
++		gpu_ext_off[i] = off;
++		gpu_ext_len[i] += bytes;
++	} else if (gpu_next < GPU_POOL_EXTENTS) {
++		memmove(&gpu_ext_off[i + 1], &gpu_ext_off[i], (gpu_next - i) * sizeof(uint64_t));
++		memmove(&gpu_ext_len[i + 1], &gpu_ext_len[i], (gpu_next - i) * sizeof(uint64_t));
++		gpu_ext_off[i] = off;
++		gpu_ext_len[i] = bytes;
++		gpu_next++;
++	} else {
++		printf("PANDORA GPU: pool extent list full: %#llx bytes at %#llx lost\n", bytes, off);
++	}
++}
++
++/* For level 13: a buffer from the pool, with its physical address. */
++static vm_offset_t
++gpu_pool_take(uint64_t bytes, uint64_t *pa)
++{
++	uint64_t off = gpu_pool_alloc(bytes, 0x1000);
++	if (off == ~0ull) {
++		return 0;
++	}
++	*pa = gpu_pool_pa + off;
++	return gpu_pool_map(off, bytes);        /* kept for the rest of the boot */
++}
++
++static uint32_t
++pkt4(uint32_t reg, uint32_t cnt)
++{
++	return 0x40000000u | cnt | (pm4_parity(cnt) << 7) | ((reg & 0x3ffffu) << 8) | (pm4_parity(reg) << 27);
++}
++
++/* A8XX registers for the submission frame (gen8_reg.h; a6xx.xml CP_SCRATCH_GLOBAL at 0x82a). */
++#define RBBM_PERFCTR_SRAM_INIT_CMD        0x449u
++#define RBBM_SLICE_PERFCTR_SRAM_INIT_CMD  0x5e8u
++#define RBBM_PERFCTR_SRAM_INIT_STATUS     0x19fu
++#define CP_SCRATCH_GLOBAL2                0x82cu
++/* msm_rbmemptrs in the scratch page: rptr +0, fence +4, bv_rptr +8, bv_fence +12; the CP's
++ * read-pointer copies already sit at scratch + 0x100 and + 0x108 (level 10). */
++#define MEMPTRS_OFF       0x100u
++
++static uint32_t gpu_seqno;
++
++/* The last submissions, by fence (0193, gpu_hang_dump). */
++#define GPU_HIST 16u
++struct gpu_hist {
++	uint32_t seq, thread, n, first, dw0, dwn;
++	int client;
++	uint64_t ib0, ibn;
++};
++static struct gpu_hist gpu_hist[GPU_HIST];
++
++static void
++ring_put_n(uint32_t op, const uint32_t *p, uint32_t n)
++{
++	ring_put(pkt7(op, n));
++	for (uint32_t i = 0; i < n; i++) {
++		ring_put(p[i]);
++	}
++}
++
++/* One submission as a7xx_submit (Linux) and NativeAdrenoRing frame it: BR, the context entry of
++ * a6xx_set_pagetable on the first one, cache flush and invalidate, THREAD (BR 1 or BOTH 3) and
++ * IFPC off, the IB, then the fence: scratch, CCU invalidates, BV timestamp, BR waits for it,
++ * ring timestamp, BOTH, IFPC on. Returns the sequence number. */
++static uint32_t
++gpu_submit(const uint64_t *ib, const uint32_t *dwords, unsigned n, uint32_t thread, bool reset)
++{
++	const uint64_t mem = gpu_bufs[2].iova + MEMPTRS_OFF, fence = mem + 4, bv = mem + 12;
++	const uint32_t seq = ++gpu_seqno;
++	uint32_t v;
++	v = 0x80000001u; ring_put_n(0x17, &v, 1);               /* CP_THREAD_CONTROL SYNC|BR */
++	if (reset) {
++		const uint32_t wait[4] = { 0, (uint32_t)fence, (uint32_t)(fence >> 32), seq - 1 };
++		ring_put_n(0x14, wait, 4);                       /* CP_WAIT_TIMESTAMP */
++		v = 0x80000003u; ring_put_n(0x17, &v, 1);
++		v = 0xf; ring_put_n(0x1f, &v, 1);                /* CP_RESET_CONTEXT_STATE */
++		v = 0x80000003u; ring_put_n(0x17, &v, 1);
++		v = 0x26; ring_put_n(0x46, &v, 1);               /* LRZ_FLUSH_INVALIDATE */
++		v = 0x80000001u; ring_put_n(0x17, &v, 1);
++		ring_put(pkt4(RBBM_PERFCTR_SRAM_INIT_CMD, 1));
++		ring_put(1);
++		ring_put(pkt4(RBBM_SLICE_PERFCTR_SRAM_INIT_CMD, 1));
++		ring_put(1);
++		v = 0x31; ring_put_n(0x46, &v, 1);               /* CACHE_INVALIDATE */
++		const uint32_t sram[6] = { 3, RBBM_PERFCTR_SRAM_INIT_STATUS, 0, 1, 1, 0 };
++		ring_put_n(0x3c, sram, 6);                       /* CP_WAIT_REG_MEM, WRITE_EQ */
++	}
++	v = 0x32; ring_put_n(0x46, &v, 1);                       /* CACHE_FLUSH7 */
++	v = 0x33; ring_put_n(0x46, &v, 1);                       /* CACHE_INVALIDATE7 */
++	ring_put_n(0x26, NULL, 0);                               /* CP_WAIT_FOR_IDLE */
++	ring_put_n(0x17, &thread, 1);
++	v = 0x101; ring_put_n(0x65, &v, 1);                      /* CP_SET_MARKER: IFPC off */
++	for (unsigned i = 0; i < n; i++) {
++		const uint32_t ibp[3] = { (uint32_t)ib[i], (uint32_t)(ib[i] >> 32), dwords[i] };
++		ring_put_n(0x3f, ibp, 3);                        /* CP_INDIRECT_BUFFER */
++	}
++	ring_put(pkt4(CP_SCRATCH_GLOBAL2, 1));
++	ring_put(seq);
++	v = 1; ring_put_n(0x17, &v, 1);
++	v = 0x18; ring_put_n(0x46, &v, 1);                       /* CCU_INVALIDATE_DEPTH */
++	v = 0x19; ring_put_n(0x46, &v, 1);                       /* CCU_INVALIDATE_COLOR */
++	v = 2; ring_put_n(0x17, &v, 1);
++	const uint32_t bvw[4] = { 0x31u | (1u << 27), (uint32_t)bv, (uint32_t)(bv >> 32), seq };
++	ring_put_n(0x46, bvw, 4);                                /* BV timestamp */
++	v = 1; ring_put_n(0x17, &v, 1);
++	const uint32_t bvwait[4] = { 0, (uint32_t)bv, (uint32_t)(bv >> 32), seq };
++	ring_put_n(0x14, bvwait, 4);
++	const uint32_t fw[4] = { 0x31u | (1u << 27) | (1u << 31), (uint32_t)fence, (uint32_t)(fence >> 32), seq };
++	ring_put_n(0x46, fw, 4);                                 /* ring timestamp, IRQ */
++	v = 3; ring_put_n(0x17, &v, 1);
++	v = 0x100; ring_put_n(0x65, &v, 1);                      /* IFPC on */
++	ring_kick();
++	return seq;
++}
++
++/* Until the ring timestamp reaches seq, at most ms; logs both timestamps and CP_SCRATCH_GLOBAL(2). */
++static bool
++gpu_wait_fence(uint32_t seq, unsigned ms)
++{
++	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++	uint32_t f = 0;
++	for (unsigned t = 0; t < ms * 10; t++) {
++		flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++		f = mem[1];
++		if ((int32_t)(f - seq) >= 0) {
++			break;
++		}
++		delay(100);
++	}
++	bool ok = (int32_t)(f - seq) >= 0;
++	printf("PANDORA GPU: fence %u %s: ring timestamp %u, bv timestamp %u, scratch_global2 %u\n", seq,
++	    ok ? "reached" : "NOT reached", f, mem[3], gr(CP_SCRATCH_GLOBAL2));
++	(void)ring_idle(10);
++	return ok;
++}
++
++#define GPU_TEST_IOVA     0x1f000000ull     /* below the user windows of level 14 */
++
++static bool
++gpu_level13(void)
++{
++	bool ok;
++	if (!gpu_pool_bytes) {
++		printf("PANDORA GPU: no buffer pool\n");
++		return false;
++	}
++	/* A 64 KiB buffer: the IB at +0, its target at +0x8000, mapped at the first user address. */
++	uint64_t bo_pa;
++	vm_offset_t bo = gpu_pool_take(0x10000, &bo_pa);
++	gpu_step("SMMU: map a pool buffer at 0x20000000");
++	if (!bo || !smmu_map(&gpu_smmu, GPU_TEST_IOVA, bo_pa, 0x10000, ArmSmmu4KRead | ArmSmmu4KWrite)) {
++		printf("PANDORA GPU: test buffer not mapped\n");
++		return false;
++	}
++	printf("PANDORA GPU: test buffer pa %#llx at iova %#llx; table pages used %u of %u\n", bo_pa,
++	    GPU_TEST_IOVA, gpu_smmu.tnext, gpu_smmu.tpages);
++
++	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
++	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
++	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
++	if (!ok) {
++		printf("PANDORA GPU: OOB GPU_SET NOT ACKED\n");
++		return false;
++	}
++	/* Two submissions: the first with the context entry and the IB on BR, the second with the
++	 * IB on BOTH as a7xx_submit runs user IBs. Each IB writes its own word. */
++	static const uint32_t threads[2] = { 1, 3 };
++	bool all = true;
++	for (unsigned k = 0; k < 2 && all; k++) {
++		uint32_t *ib = (uint32_t *)(bo + 0x100 * k);
++		const uint64_t target = GPU_TEST_IOVA + 0x8000 + 4 * k;
++		ib[0] = pkt7(0x3d, 3);          /* CP_MEM_WRITE */
++		ib[1] = (uint32_t)target;
++		ib[2] = (uint32_t)(target >> 32);
++		ib[3] = 0x13130000u + k;
++		gpu_pool_sync(bo_pa - gpu_pool_pa + 0x100 * k, 16, false);
++		char what[64];
++		snprintf(what, sizeof(what), "CP: framed submission %u (IB on %s)", k + 1, k ? "BOTH" : "BR");
++		gpu_step(what);
++		const uint64_t ibva = GPU_TEST_IOVA + 0x100 * k;
++		const uint32_t ibdw = 4;
++		uint32_t seq = gpu_submit(&ibva, &ibdw, 1, threads[k], k == 0);
++		bool f = gpu_wait_fence(seq, 1000);
++		gpu_pool_sync(bo_pa - gpu_pool_pa + 0x8000, 64, true);
++		uint32_t w = ((const volatile uint32_t *)(bo + 0x8000))[k];
++		printf("PANDORA GPU: submission %u: buffer word %u = %08x (want %08x)\n", seq, k, w, 0x13130000u + k);
++		all = f && w == 0x13130000u + k;
++	}
++	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
++	return all;
++}
++
++/* ---- level 14: buffer objects and submissions for the user client ------------------------------ */
++
++/*
++ * What iokit/Kernel/arm/PandoraAdrenoGpu.cpp (NativeAdreno's user ABI) stands on: buffers from the
++ * pool with handles, GPU mappings at addresses the client picks inside its window, CPU views
++ * by token, framed submissions and fence waits. One lock for everything, as NativeAdreno's
++ * global lock; OOB GPU_SET is held from level 14 on, so the GPU never powers down under us.
++ * Windows as NativeAdrenoPublish lays them out: 1 GiB at 0x20000000, then three of 0xaaa9000.
++ */
++LCK_GRP_DECLARE(gpu_lck_grp, "pandora_gpu");
++LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
++
++#define GPU_MAX_BOS       16384u
 +#define GPU_MAX_CLIENTS   15u       /* 0235: the 4 GiB windows at 4..64 GiB of the 36-bit space; in use: pandora_gpu_clients */
++#define GPU_MAX_IBS       128u      /* NativeAdrenoAbiMaxBuffers (tools/turnip/abi_128.py, 0194) */
++struct gpu_bo {
++	bool used;
++	int client;
++	uint32_t gen, perm, leases;
++	uint64_t off, bytes, iova;      /* iova 0 = not mapped */
++	uint64_t *pages;                /* an imported buffer's 4K pages (BoImport, patch 0187), else NULL */
++	void *ref;                      /* its pinning descriptor, given back by pandora_gpu_release_ref */
++	bool readonly;                  /* imported pages the caller may only read: the GPU maps them read-only */
++	uint32_t meta_len;
++	char meta[64];
++};
++static struct gpu_bo gpu_bos[GPU_MAX_BOS];
++
++/* iokit/Kernel/arm/PandoraAdrenoGpu.cpp: unpin an imported buffer's pages. */
++/* The device package (PandoraAdreno.cpp) sets this before its first BoImport: unpin an imported buffer. */
++extern void (*volatile pandora_gpu_release_ref_hook)(void *ref);
++void (*volatile pandora_gpu_release_ref_hook)(void *ref);
++
++/* Under the lock: unmap and give back a buffer, from the pool or imported. */
++static void
++gpu_bo_release(struct gpu_bo *b)
++{
++	if (b->iova) {
++		smmu_unmap(&gpu_smmu, b->iova, b->bytes);
++	}
++	if (b->pages) {
++		kfree_data(b->pages, (vm_size_t)(b->bytes >> 12) * sizeof(uint64_t));
++		if (pandora_gpu_release_ref_hook) {
++			pandora_gpu_release_ref_hook(b->ref);
++		}
++	} else {
++		gpu_pool_free(b->off, b->bytes);
++	}
++	b->pages = NULL;
++	b->ref = NULL;
++	b->used = false;
++}
++static struct {
++	bool used, reset;
++	uint64_t va_start, va_size;
++	char name[24];                  /* the opening process (patch 0189: the watch log) */
++	uint32_t allocs, imports, maps, submits, frees, fence;
++} gpu_clients[GPU_MAX_CLIENTS];
++/*
++ * 0219: client windows. With the GPU context's input at 36 bits (GPU_INPUT_BITS) each client gets 4 GiB from
++ * 4 GiB * (client + 1), as msm gives each process a private 4 GiB at 0x1_0000_0000
++ * (adreno_private_address_space_size); one shared table here, so the windows sit side by side. r2g: in the 32-bit
++ * layout below backboardd had a 178 MiB window (vktest had opened first and taken the 1 GiB one) and ran out of it:
++ * CoreAnimation's frame buffers were refused (OutOfMemory) and those frames went to the screen undrawn. The 32-bit
++ * layout (NativeAdrenoPublish's) stays for an SMMU that cannot take 36 bits.
++ */
++static const uint64_t gpu_window32[GPU_MAX_CLIENTS][2] = {
++	{ 0x20000000ull, 0x40000000ull }, { 0x60000000ull, 0xaaa9000ull },
++	{ 0x6aaa9000ull, 0xaaa9000ull }, { 0x75552000ull, 0xaaa9000ull },
++};
++
 +/*
 + * 0235 (k18 line; the main line's 0332 as a boot-arg): pandora_gpu_clients=N opens up to N client windows (5..15),
 + * default 4 as before. With 4, backboardd, SpringBoard, PosterBoard and the first poster extension take every window,
@@ -1791,7 +2306,1204 @@ new file mode 100644
 +	return (unsigned)wanted;
 +}
 +
-+/* ---- the ladder (iOS 16 gpu_thread, levels 13 and up not ported yet) ------------------------ */
++static void
++gpu_window_of(unsigned client, uint64_t *start, uint64_t *size)
++{
++	if (gpu_smmu.tcfg.input_bits >= 36) {
++		*start = (uint64_t)(client + 1) << 32;
++		*size = 1ull << 32;
++	} else {
++		*start = gpu_window32[client][0];
++		*size = gpu_window32[client][1];
++	}
++}
++static bool gpu_ready;
++static uint32_t gpu_bo_gen;
++static uint32_t gpu_chip_id = 0x44050a01u;
++
++uint32_t pandora_gpu_chip_id(void);
++uint32_t
++pandora_gpu_chip_id(void)
++{
++	return gpu_chip_id;
++}
++
++/* Clear the leaves of [iova, iova + bytes) and TLBIALL; table pages stay. */
++static void
++smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
++{
++	uint64_t pool = c->tables.root_physical;
++	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
++	for (uint64_t off = 0; off < bytes; off += 0x1000) {
++		uint64_t va = iova + off, *t = (uint64_t *)c->tva;
++		for (unsigned level = start; level < 3 && t; level++) {
++			unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
++			uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
++			t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
++		}
++		if (t) {
++			uint64_t *leaf = &t[(va >> 12) & 511];
++			*leaf = 0;
++			clean_dcache64((addr64_t)(pool + ((vm_offset_t)leaf - c->tva)), 8, TRUE);
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	ArmSmmu4KProgramResult r;
++	(void)ArmSmmu4KInvalidateAllOwnedContext(&smmu_io, c->bank, &c->ctx, 1000, &r);
++}
++
++static struct gpu_bo *
++gpu_bo_get(int client, uint64_t handle)
++{
++	uint32_t idx = (uint32_t)handle - 1, gen = (uint32_t)(handle >> 32);
++	if (idx >= GPU_MAX_BOS || !gpu_bos[idx].used || gpu_bos[idx].client != client || gpu_bos[idx].gen != gen) {
++		return NULL;
++	}
++	return &gpu_bos[idx];
++}
++
++static bool
++gpu_fence_done(uint32_t seq)
++{
++	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++	return (int32_t)(mem[1] - seq) >= 0;
++}
++
++/* The last fence issued, 0 while the GPU is not up (iokit/Kernel/arm/SweetFramebuffer.cpp, 0192). */
++uint32_t pandora_gpu_issued(void);
++uint32_t
++pandora_gpu_issued(void)
++{
++	return gpu_ready ? gpu_seqno : 0;
++}
++
++/*
++ * Patch 0216: the GPU's interrupt. Every submission ends with a ring timestamp event that has its IRQ bit
++ * set (gpu_submit), and hw_init leaves CP_CACHE_FLUSH_TS in RBBM_INT_0_MASK (A8XX_INT_MASK), so the GPU
++ * raises its line (DT kgsl_3d0_irq, SPI 300 = INTID 332, level) when a fence lands, as Linux a8xx and KGSL
++ * expect. iokit/Kernel/arm/PandoraAdrenoGpu.cpp takes the line from /arm-io/gpu through the GIC controller
++ * (SweetGIC.cpp) with a filter that calls pandora_gpu_irq: read RBBM_INT_0_STATUS, write it to
++ * RBBM_INT_CLEAR_CMD (Linux a8xx_irq), wake the fence waiters. Waiters sleep on gpu_fence_chan instead of
++ * polling every 100 us; they also wake every 2 ms and look again, and a fence found done then without its
++ * interrupt is counted ("missed"). The line is enabled once the GPU is up (level 14) and the controller has
++ * registered it; boot-arg pandora_gpu_irq=0 keeps the polling. 64 interrupts in a row with nothing in the
++ * status turn it off again (the line would otherwise fire forever) and the waiters poll.
++ */
++static int gpu_fence_chan;
++static bool gpu_irq_on;                          /* waiters sleep on gpu_fence_chan */
++static int gpu_irq_state;                        /* 0 none, 1 starting, 2 on, 3 off (refused or given up) */
++static void (*gpu_irq_enable)(void);             /* PandoraAdrenoGpu.cpp: enable the event source */
++static uint64_t gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_wait_sleeps, gpu_wait_missed;
++static uint32_t gpu_irq_other, gpu_irq_empty_run;
++
++/* In the GPU's interrupt filter (primary interrupt context): 0, or 1 to turn the line off. */
++int pandora_gpu_irq(void);
++int
++pandora_gpu_irq(void)
++{
++	const uint32_t st = gr(RBBM_INT_0_STATUS);
++	gpu_irq_count++;
++	if (st == 0) {
++		gpu_irq_empty++;
++		if (++gpu_irq_empty_run >= 64) {
++			__atomic_store_n(&gpu_irq_on, false, __ATOMIC_RELEASE);
++			gpu_irq_state = 3;
++			thread_wakeup((event_t)&gpu_fence_chan);
++			return 1;
++		}
++		return 0;
++	}
++	gpu_irq_empty_run = 0;
++	gw(RBBM_INT_CLEAR_CMD, st);
++	if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
++		gpu_irq_fences++;
++		thread_wakeup((event_t)&gpu_fence_chan);
++	}
++	gpu_irq_other |= st & ~RBBM_INT_CP_CACHE_FLUSH_TS;
++	return 0;
++}
++
++/* Once both the GPU (level 14) and the event source (PandoraAdrenoGpu::start) are there. */
++static void
++gpu_irq_start(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("pandora_gpu_irq", &on, sizeof(on));
++	if (!gpu_ready || !gpu_irq_enable || !on) {
++		return;
++	}
++	int expect = 0;
++	if (!__atomic_compare_exchange_n(&gpu_irq_state, &expect, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	const uint32_t stale = gr(RBBM_INT_0_STATUS);
++	gw(RBBM_INT_CLEAR_CMD, stale);
++	gpu_irq_enable();
++	__atomic_store_n(&gpu_irq_on, true, __ATOMIC_RELEASE);
++	gpu_irq_state = 2;
++	printf("PANDORA GPU: interrupt on (stale status %08x cleared): fence waits sleep until the GPU's interrupt\n", stale);
++}
++
++/* PandoraAdrenoGpu.cpp: its event source exists (still disabled); ENABLE turns the line on. */
++void pandora_gpu_irq_attach(void (*enable)(void));
++void
++pandora_gpu_irq_attach(void (*enable)(void))
++{
++	gpu_irq_enable = enable;
++	gpu_irq_start();
++}
++
++/* Without the lock: until fence seq or the timeout (0 = look once). 0, ETIMEDOUT, EINVAL. */
++int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
++int
++pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns)
++{
++	uint32_t seq = (uint32_t)fence;
++	if (fence >> 32 || (int32_t)(seq - gpu_seqno) > 0) {
++		return EINVAL;
++	}
++	if (!__atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE)) {
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		while (!gpu_fence_done(seq)) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			if (ns >= timeout_ns) {
++				return ETIMEDOUT;
++			}
++			delay(100);
++		}
++		return 0;
++	}
++	uint64_t now = mach_absolute_time(), span, slice;
++	nanoseconds_to_absolutetime(MIN(timeout_ns, 60ull * NSEC_PER_SEC), &span);
++	nanoseconds_to_absolutetime(2 * NSEC_PER_MSEC, &slice);
++	const uint64_t end = now + span;
++	while (!gpu_fence_done(seq)) {
++		now = mach_absolute_time();
++		if (now >= end) {
++			return ETIMEDOUT;
++		}
++		(void)assert_wait_deadline((event_t)&gpu_fence_chan, THREAD_UNINT, MIN(end, now + slice));
++		if (gpu_fence_done(seq)) {
++			(void)clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		gpu_wait_sleeps++;
++		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && gpu_fence_done(seq)) {
++			gpu_wait_missed++;
++		}
++		if (!__atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE)) {   /* turned off meanwhile: poll the rest */
++			uint64_t left = 0;
++			now = mach_absolute_time();
++			absolutetime_to_nanoseconds(end > now ? end - now : 0, &left);
++			return pandora_gpu_wait(fence, left);
++		}
++	}
++	return 0;
++}
++
++/* A client and its window; -1 while the GPU is not up or all windows are taken. */
++int pandora_gpu_open(void);
++int
++pandora_gpu_open(void)
++{
++	int c = -1;
++	const unsigned clients = gpu_smmu.tcfg.input_bits >= 36 ? gpu_clients_wanted() : 4;
++	lck_mtx_lock(&gpu_lock);
++	for (unsigned i = 0; gpu_ready && i < clients && c < 0; i++) {
++		if (!gpu_clients[i].used) {
++			gpu_clients[i].used = true;
++			gpu_clients[i].reset = true;
++			gpu_window_of(i, &gpu_clients[i].va_start, &gpu_clients[i].va_size);
++			gpu_clients[i].allocs = gpu_clients[i].imports = gpu_clients[i].maps = 0;
++			gpu_clients[i].submits = gpu_clients[i].frees = gpu_clients[i].fence = 0;
++			proc_selfname(gpu_clients[i].name, sizeof(gpu_clients[i].name));
++			c = (int)i;
++		}
++	}
++	lck_mtx_unlock(&gpu_lock);
++	if (c >= 0) {
++		printf("PANDORA GPU: client %d (%s) window %#llx+%#llx\n", c, gpu_clients[c].name, gpu_clients[c].va_start,
++		    gpu_clients[c].va_size);
++	} else if (gpu_ready) {
++		char name[24];
++		proc_selfname(name, sizeof(name));
++		printf("PANDORA GPU: %s refused, all %u client windows taken\n", name, clients);
++	}
++	return c;
++}
++
++void pandora_gpu_window(int client, uint64_t *start, uint64_t *size);
++void
++pandora_gpu_window(int client, uint64_t *start, uint64_t *size)
++{
++	*start = gpu_clients[client].va_start;
++	*size = gpu_clients[client].va_size;
++}
++
++/* After the client's work (at most 2 s, as NativeAdrenoPublish waits), every buffer it owns goes. */
++void pandora_gpu_close(int client);
++void
++pandora_gpu_close(int client)
++{
++	(void)pandora_gpu_wait(gpu_seqno, 2000000000ull);
++	lck_mtx_lock(&gpu_lock);
++	unsigned n = 0;
++	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
++		struct gpu_bo *b = &gpu_bos[i];
++		if (b->used && b->client == client) {
++			gpu_bo_release(b);
++			n++;
++		}
++	}
++	gpu_clients[client].used = false;
++	lck_mtx_unlock(&gpu_lock);
++	printf("PANDORA GPU: client %d closed, %u buffers freed\n", client, n);
++}
++
++int pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle);
++int
++pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle)
++{
++	if (!bytes || (bytes & 0xfff) || bytes > (256ull << 20) || align_log2 < 12 || align_log2 > 24) {
++		return EINVAL;
++	}
++	int err = ENOMEM;
++	bool slot_found = false;
++	lck_mtx_lock(&gpu_lock);
++	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
++		struct gpu_bo *b = &gpu_bos[i];
++		if (b->used) {
++			continue;
++		}
++		slot_found = true;
++		uint64_t off = gpu_pool_alloc(bytes, 1ull << align_log2);
++		if (off != ~0ull) {
++			/* Zeroed, and out of the CPU caches when the kernel's view is cacheable: the
++			 * client maps it write-combined and the GPU reads it non-cacheably. */
++			gpu_pool_zero(off, bytes);
++			*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen, .off = off, .bytes = bytes };
++			*handle = ((uint64_t)b->gen << 32) | (i + 1);
++			err = 0;
++			gpu_clients[client].allocs++;
++		}
++		break;
++	}
++	lck_mtx_unlock(&gpu_lock);
++	if (err == ENOMEM) {
++		printf("PANDORA GPU: BoAlloc failed: %s, client %d, bytes %llu, align_log2 %u, slots %u\n",
++		    slot_found ? "pool allocation" : "buffer table full", client,
++		    (unsigned long long)bytes, align_log2, GPU_MAX_BOS);
++	}
++	return err;
++}
++
++/* PERM bit 0 read (required), bit 1 write; the address must lie inside the client's window. */
++int pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm);
++int
++pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
++{
++	int err = 0;
++	lck_mtx_lock(&gpu_lock);
++	struct gpu_bo *b = gpu_bo_get(client, handle);
++	uint64_t ws = gpu_clients[client].va_start, we = ws + gpu_clients[client].va_size;
++	if (!b || (iova & 0xfff) || !(perm & 1) || (perm & ~3u) || iova < ws || iova + b->bytes > we) {
++		err = EINVAL;
++	} else if (b->iova) {
++		err = EBUSY;
++	} else if (!smmu_map_pages(&gpu_smmu, iova, gpu_pool_pa + b->off, b->pages, b->bytes,
++	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0))) {
++		err = EEXIST;
++	} else {
++		b->iova = iova;
++		b->perm = perm;
++		gpu_clients[client].maps++;
++	}
++	lck_mtx_unlock(&gpu_lock);
++	return err;
++}
++
++/* Refused while CPU views remain; waits for every submission so far, then unmaps and frees. */
++int pandora_gpu_bo_free(int client, uint64_t handle);
++int
++pandora_gpu_bo_free(int client, uint64_t handle)
++{
++	if (pandora_gpu_wait(gpu_seqno, 2000000000ull)) {
++		return EBUSY;
++	}
++	int err = 0;
++	lck_mtx_lock(&gpu_lock);
++	struct gpu_bo *b = gpu_bo_get(client, handle);
++	if (!b) {
++		err = EINVAL;
++	} else if (b->leases) {
++		err = EBUSY;
++	} else {
++		gpu_bo_release(b);
++		gpu_clients[client].frees++;
++	}
++	lck_mtx_unlock(&gpu_lock);
++	return err;
++}
++
++/* CPU views: DELTA +1 takes a lease and returns the token (entry + 1), -1 gives one back; the
++ * token's physical range for clientMemoryForType. */
++int pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, uint64_t *bytes,
++    uint32_t *leases);
++int
++pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, uint64_t *bytes,
++    uint32_t *leases)
++{
++	int err = 0;
++	lck_mtx_lock(&gpu_lock);
++	struct gpu_bo *b = gpu_bo_get(client, handle);
++	if (!b || b->pages || (delta < 0 && !b->leases)) {     /* an imported buffer has no CPU view token */
++		err = EINVAL;
++	} else {
++		b->leases += delta;
++		*token = (uint32_t)(b - gpu_bos) + 1;
++		*bytes = b->bytes;
++		*leases = b->leases;
++	}
++	lck_mtx_unlock(&gpu_lock);
++	return err;
++}
++
++/*
++ * BoImport: a buffer over the caller's own pinned pages (an IOSurface's), PAGES[N] physical, REF
++ * the descriptor that pins them. It keeps the caller's CPU mapping and cache mode; the GPU maps
++ * it non-cacheable, and every submission of the client cleans and invalidates those pages first.
++ * READONLY: the caller's mapping is read-only (bb9: a surface backboardd only reads); the GPU
++ * mapping then has no write permission whatever BoMap asks.
++ */
++int pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly,
++    uint64_t *handle);
++int
++pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly,
++    uint64_t *handle)
++{
++	if (!n || n > (256u << 20) >> 12) {
++		return EINVAL;
++	}
++	uint64_t *copy = kalloc_data(n * sizeof(uint64_t), Z_WAITOK);
++	if (!copy) {
++		return ENOMEM;
++	}
++	memcpy(copy, pages, n * sizeof(uint64_t));
++	int err = ENOMEM;
++	lck_mtx_lock(&gpu_lock);
++	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
++		struct gpu_bo *b = &gpu_bos[i];
++		if (!b->used) {
++			*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen,
++				              .bytes = (uint64_t)n << 12, .pages = copy, .ref = ref,
++				              .readonly = readonly };
++			*handle = ((uint64_t)b->gen << 32) | (i + 1);
++			err = 0;
++			gpu_clients[client].imports++;
++			break;
++		}
++	}
++	lck_mtx_unlock(&gpu_lock);
++	if (err) {
++		kfree_data(copy, n * sizeof(uint64_t));
++	}
++	return err;
++}
++
++int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
++int
++pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes)
++{
++	int err = EINVAL;
++	lck_mtx_lock(&gpu_lock);
++	if (token >= 1 && token <= GPU_MAX_BOS) {
++		struct gpu_bo *b = &gpu_bos[token - 1];
++		if (b->used && b->client == client && b->leases) {
++			*pa = gpu_pool_pa + b->off;
++			*bytes = b->bytes;
++			err = 0;
++		}
++	}
++	lck_mtx_unlock(&gpu_lock);
++	return err;
++}
++
++int pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
++int
++pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len)
++{
++	int err = 0;
++	lck_mtx_lock(&gpu_lock);
++	struct gpu_bo *b = gpu_bo_get(client, handle);
++	if (!b || (set && *len > sizeof(b->meta))) {
++		err = EINVAL;
++	} else if (set) {
++		memcpy(b->meta, text, *len);
++		b->meta_len = *len;
++	} else {
++		memcpy(text, b->meta, b->meta_len);
++		*len = b->meta_len;
++	}
++	lck_mtx_unlock(&gpu_lock);
++	return err;
++}
++
++/* Each IB inside one of the client's readable mapped buffers, at most 0xfffff dwords. The IBs
++ * run on BOTH when the first one starts with its own CP_THREAD_CONTROL (Turnip's tu_init_hw,
++ * 0x70970001), else on BR: the myron driver found the A840 hangs with all jobs on BR and with
++ * continuation jobs on BOTH. */
++/* 0195: boot-arg pandora_gpu_flushall=1 brings back the flush of every imported page per submission. */
++static bool
++gpu_flush_all(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		on = 0;
++		(void)PE_parse_boot_argn("pandora_gpu_flushall", &on, sizeof(on));
++	}
++	return on != 0;
++}
++
++/* 0195: time in pandora_gpu_submit (lookups, ring room, flush, framing), a line per 500 submissions. */
++static uint64_t gpu_stat_submits, gpu_stat_ns, gpu_stat_max_ns, gpu_stat_flushed, gpu_stat_ibs;
++
++/* 0198: the frequency governor's wait channel; a submission after 50 ms without one sets the kick and
++ * wakes it (gpu_dcvs_thread boosts, as msm_devfreq_active does). */
++static int gpu_dcvs_chan;
++static uint32_t gpu_dcvs_kick;
++static uint64_t gpu_last_submit_abs;
++
++int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
++int
++pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence)
++{
++	if (!n || n > GPU_MAX_IBS) {
++		return EINVAL;
++	}
++	const uint64_t t0 = mach_absolute_time();
++	/* Off the kernel stack: 128 IBs (0194). */
++	uint64_t *ib = kalloc_data(n * sizeof(uint64_t), Z_WAITOK);
++	uint32_t *dw = kalloc_data(n * sizeof(uint32_t), Z_WAITOK), first = 0;
++	if (!ib || !dw) {
++		kfree_data(ib, n * sizeof(uint64_t));
++		kfree_data(dw, n * sizeof(uint32_t));
++		return ENOMEM;
++	}
++	int err = 0;
++	lck_mtx_lock(&gpu_lock);
++	for (unsigned i = 0; i < n && !err; i++) {
++		err = EINVAL;
++		if ((iova[i] & 3) || !bytes[i] || (bytes[i] & 3) || bytes[i] / 4 > 0xfffff) {
++			break;
++		}
++		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
++			struct gpu_bo *b = &gpu_bos[j];
++			if (b->used && b->client == client && b->iova && (b->perm & 1) && iova[i] >= b->iova &&
++			    iova[i] + bytes[i] <= b->iova + b->bytes) {
++				if (i == 0 && !b->pages) {
++					uint64_t pa = gpu_pool_pa + b->off + (iova[i] - b->iova);
++					gpu_pool_sync(pa - gpu_pool_pa, 4, true);
++					vm_offset_t fv = gpu_pool_map(pa - gpu_pool_pa, 4);
++					first = fv ? *(const volatile uint32_t *)fv : 0;
++					gpu_pool_unmap(fv, pa - gpu_pool_pa, 4);
++				}
++				ib[i] = iova[i];
++				dw[i] = (uint32_t)(bytes[i] / 4);
++				err = 0;
++				break;
++			}
++		}
++	}
++	/* Room in the ring for the frame (at most ~110 dwords) and the IB packets. */
++	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
++	for (unsigned t = 0; !err; t++) {
++		uint32_t rptr = gr(CP_RB_RPTR);
++		if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
++			break;
++		}
++		if (t == 10000) {
++			err = EBUSY;
++		}
++		delay(100);
++	}
++	if (!err && gpu_flush_all()) {
++		/* The client's imported buffers out of the CPU caches: their pages are the caller's
++		 * cacheable memory, the GPU reads and writes them non-cacheably. 0195: only with
++		 * pandora_gpu_flushall=1. NativeMetal already cleans and invalidates the surfaces each
++		 * command buffer uses at commit and at completion (sys_dcache_flush, flushSurfaces); this
++		 * loop went over every surface backboardd ever imported on every submission (bb21: 83
++		 * surfaces, 27 ms from commit to completion for a 98-draw frame). */
++		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
++			struct gpu_bo *b = &gpu_bos[j];
++			if (b->used && b->client == client && b->pages && b->iova) {
++				for (uint64_t k = 0; k < b->bytes >> 12; k++) {
++					flush_dcache64((addr64_t)b->pages[k], 0x1000, TRUE);
++				}
++				gpu_stat_flushed += b->bytes;
++			}
++		}
++	}
++	if (!err) {
++		uint32_t thread = first == 0x70970001u ? 3 : 1;
++		*fence = gpu_submit(ib, dw, n, thread, gpu_clients[client].reset);
++		struct gpu_hist *h = &gpu_hist[(uint32_t)*fence % GPU_HIST];
++		*h = (struct gpu_hist){ .seq = (uint32_t)*fence, .client = client, .thread = thread, .n = n,
++			                .first = first, .ib0 = ib[0], .dw0 = dw[0], .ibn = ib[n - 1], .dwn = dw[n - 1] };
++		gpu_clients[client].submits++;
++		gpu_clients[client].fence = (uint32_t)*fence;
++		gpu_clients[client].reset = false;
++		uint64_t gap;
++		absolutetime_to_nanoseconds(t0 - gpu_last_submit_abs, &gap);
++		if (gpu_last_submit_abs && gap >= 50ull * NSEC_PER_MSEC) {
++			__atomic_store_n(&gpu_dcvs_kick, 1, __ATOMIC_RELAXED);
++			thread_wakeup(&gpu_dcvs_chan);
++		}
++		gpu_last_submit_abs = t0;
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		gpu_stat_ns += ns;
++		gpu_stat_max_ns = MAX(gpu_stat_max_ns, ns);
++		gpu_stat_ibs += n;
++		if (++gpu_stat_submits % 500 == 0) {
++			printf("PANDORA GPU SUBMIT: %llu submissions, avg %llu us, max %llu us, %llu IBs each, "
++			    "flushed %llu MiB each (flushall %d)\n", gpu_stat_submits, gpu_stat_ns / 500 / 1000,
++			    gpu_stat_max_ns / 1000, gpu_stat_ibs / 500, gpu_stat_flushed / 500 >> 20, gpu_flush_all());
++			gpu_stat_ns = gpu_stat_max_ns = gpu_stat_flushed = gpu_stat_ibs = 0;
++		}
++	}
++	lck_mtx_unlock(&gpu_lock);
++	kfree_data(ib, n * sizeof(uint64_t));
++	kfree_data(dw, n * sizeof(uint32_t));
++	return err;
++}
++
++/* CP_ALWAYS_ON_COUNTER (A8XX 0x8e7, as the myron chip table has it). */
++uint64_t pandora_gpu_timestamp(void);
++uint64_t
++pandora_gpu_timestamp(void)
++{
++	lck_mtx_lock(&gpu_lock);
++	uint32_t hi = gr(0x8e8), lo = gr(0x8e7), hi2 = gr(0x8e8);
++	if (hi2 != hi) {
++		lo = gr(0x8e7);
++	}
++	lck_mtx_unlock(&gpu_lock);
++	return ((uint64_t)hi2 << 32) | lo;
++}
++
++/* ---- level 15: the rest of a8xx hw_init, the state rendering needs ---------------------------- */
++
++/*
++ * Linux a8xx_gpu.c hw_init after what levels 10-11 already do, in its order: GPU busy counter
++ * mask, GMEM range (64 MiB), UCHE trap and write-through bases, perf counters, UBWC
++ * (a8xx_set_ubwc_config for kaanapali: UBWC 6.0, highest bank bit 16, swizzle levels 2+3),
++ * bicubic weights, UCHE_CLIENT_PF, the A840 non-context list (a6xx_catalog.c a840_nonctxt_regs),
++ * interface hang detection, CP register protection (a840_protect_regs), GMEM save/restore,
++ * per-pipe CP interrupt and fault masks, the global masks, GMEM_PROTECT (after the zap, as
++ * Linux), and hardware clock gating left off (GBIF_CX_CONFIG bit 0 cleared, Linux's
++ * a8xx_set_hwcg(false)). Not done: the GMU power counters and the IFPC power-up list (no IFPC).
++ * Offsets from a6xx.xml (domain A6XX, A8XX variants), each checked against gen8_reg.h.
++ */
++#define CP_APERTURE_PIPE(p)   ((uint32_t)(p) << 12)    /* PIPEID 12..15, slice 0 */
++#define PIPE_NONE 0u
++#define PIPE_BR   1u
++#define PIPE_BV   2u
++
++struct gpu_pipe_reg {
++	uint32_t off, val, pipes;       /* pipes: BIT(PIPE_NONE) | BIT(PIPE_BR) | BIT(PIPE_BV) */
++};
++
++static const struct gpu_pipe_reg a840_nonctxt[] = {
++	{ 0x00814, 0x00000101, 0x1 },   /* CP_SMMU_STREAM_ID_LPAC */
++	{ 0x08702, 0x00000800, 0x6 },   /* GRAS_DBG_ECO_CNTL */
++	{ 0x08600, 0x00200000, 0x6 },   /* GRAS_TSEFE_DBG_ECO_CNTL */
++	{ 0x09e0a, 0x00000001, 0x6 },   /* PC_AUTO_VERTEX_STRIDE */
++	{ 0x09e0d, 0x10010000, 0x6 },   /* PC_VIS_STREAM_CNTL */
++	{ 0x09e64, 0x00000002, 0x6 },   /* PC_CONTEXT_SWITCH_STABILIZE_CNTL_1 */
++	{ 0x09e50, 0x00000003, 0x6 },   /* PC_CHICKEN_BITS_1 */
++	{ 0x09f20, 0x00000200, 0x6 },   /* PC_CHICKEN_BITS_2 */
++	{ 0x09e22, 0x00500000, 0x6 },   /* PC_CHICKEN_BITS_3 */
++	{ 0x09e23, 0x00500050, 0x6 },   /* PC_CHICKEN_BITS_4 */
++	{ 0x08e01, 0x00000020, 0x6 },   /* RB_RBP_CNTL: dead draw merge off */
++	{ 0x08e07, 0x00000068, 0x2 },   /* RB_CCU_CNTL */
++	{ 0x08e06, 0x00002200, 0x2 },   /* RB_CCU_DBG_ECO_CNTL */
++	{ 0x08e09, 0x12000000, 0x2 },   /* RB_GC_GMEM_PROTECT */
++	{ 0x08f01, 0x00000007, 0x2 },   /* RB_RESOLVE_PREFETCH_CNTL */
++	{ 0x08f02, 0x00004000, 0x2 },   /* RB_CMP_DBG_ECO_CNTL */
++	{ 0x00440, 0x00000001, 0x1 },   /* RBBM_NC_MODE_CNTL */
++	{ 0x005ec, 0x00000001, 0x1 },   /* RBBM_SLICE_NC_MODE_CNTL */
++	{ 0x0007d, 0x70809060, 0x1 },   /* RBBM_POWER_UP_RESET_SW_OVERRIDE */
++	{ 0x0007e, 0x30000000, 0x1 },   /* RBBM_POWER_UP_RESET_SW_BV_OVERRIDE */
++	{ 0x00010, 0x00000030, 0x1 },   /* RBBM_WAIT_IDLE_CLOCKS_CNTL */
++	{ 0x00011, 0x00000030, 0x1 },   /* RBBM_WAIT_IDLE_CLOCKS_CNTL2 */
++	{ 0x0002f, 0x0fffffff, 0x1 },   /* RBBM_INTERFACE_HANG_INT_CNTL */
++	{ 0x00008, 0x22122212, 0x1 },   /* RBBM_GBIF_CLIENT_QOS_CNTL */
++	{ 0x0009d, 0x00000040, 0x1 },   /* RBBM_CGC_P2S_CNTL */
++	{ 0x0ae03, 0x05000000, 0x1 },   /* SP_CHICKEN_BITS */
++	{ 0x0ae05, 0x00000008, 0x1 },   /* SP_SS_CHICKEN_BITS_0 */
++	{ 0x0ae09, 0x00c21800, 0x1 },   /* SP_CHICKEN_BITS_2 */
++	{ 0x0ae0a, 0x00300000, 0x1 },   /* SP_CHICKEN_BITS_3 */
++	{ 0x0ae0b, 0x00000002, 0x1 },   /* SP_CHICKEN_BITS_4 */
++	{ 0x0ae0f, 0x0000003f, 0x1 },   /* SP_PERFCTR_SHADER_MASK */
++	{ 0x0ae6c, 0x00004000, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL */
++	{ 0x0ae73, 0x00020000, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL_1 */
++	{ 0x0ae74, 0x01000000, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL_2 */
++	{ 0x0ae76, 0x00000080, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL_3 */
++	{ 0x0ae6b, 0x00000080, 0x1 },   /* SP_HLSQ_TIMEOUT_THRESHOLD_DP */
++	{ 0x0ae6d, 0x0001ff00, 0x1 },   /* SP_READ_SEL */
++	{ 0x0b600, 0x10100000, 0x1 },   /* TPL1_DBG_ECO_CNTL */
++	{ 0x0b602, 0x04000720, 0x1 },   /* TPL1_DBG_ECO_CNTL1 */
++	{ 0x00e01, 0x80080000, 0x1 },   /* UCHE_MODE_CNTL */
++	{ 0x00f01, 0x00001000, 0x1 },   /* UCHE_CCHE_MODE_CNTL */
++	{ 0x00f02, 0x00000800, 0x1 },   /* UCHE_CCHE_CACHE_WAYS */
++	{ 0x00e12, 0x010240e0, 0x1 },   /* UCHE_GBIF_GX_CONFIG */
++	{ 0x00e10, 0x00000020, 0x1 },   /* UCHE_VARB_IDLE_TIMEOUT */
++	{ 0x0a600, 0x00008000, 0x6 },   /* VFD_DBG_ECO_CNTL */
++	{ 0x0a639, 0x00500050, 0x6 },   /* VFD_CB_BV_THRESHOLD */
++	{ 0x0a63a, 0x00600060, 0x6 },   /* VFD_CB_BR_THRESHOLD */
++	{ 0x0a63b, 0x00200020, 0x6 },   /* VFD_CB_BUSY_REQ_CNT */
++	{ 0x0a63c, 0x00000020, 0x6 },   /* VFD_CB_LP_REQ_CNT */
++	{ 0x09741, 0x00000001, 0x6 },   /* VPC_FLATSHADE_MODE_CNTL */
++};
++
++/* A6XX_PROTECT_RDONLY / _NORDWR (a6xx_gpu.h): length - 1 in bits 18..31, register in 0..17. */
++#define PROT_RO(r, l)  ((((uint32_t)(l) & 0x3fff) << 18) | ((uint32_t)(r) & 0x3ffff))
++#define PROT_NA(r, l)  ((1u << 31) | PROT_RO(r, l))
++static const uint32_t a840_protect[] = {
++	PROT_RO(0x00008, 0x039b), PROT_RO(0x003b4, 0x008b), PROT_NA(0x00440, 0x001f),
++	PROT_RO(0x00580, 0x005f), PROT_NA(0x005e0, 0x011f), PROT_RO(0x0074a, 0x0005),
++	PROT_RO(0x00759, 0x001b), PROT_NA(0x00775, 0x000a), PROT_RO(0x00789, 0x0000),
++	PROT_RO(0x0078c, 0x0013), PROT_NA(0x00800, 0x0029), PROT_NA(0x00837, 0x00af),
++	PROT_RO(0x008e7, 0x00c9), PROT_NA(0x008ec, 0x00c3), PROT_NA(0x009b1, 0x0250),
++	PROT_NA(0x00c07, 0x0008), PROT_RO(0x00ce0, 0x0001), PROT_RO(0x00df0, 0x0000),
++	PROT_NA(0x00df1, 0x0000), PROT_NA(0x00e01, 0x0000), PROT_NA(0x00e03, 0x1fff),
++	PROT_NA(0x03c00, 0x00c5), PROT_RO(0x03cc6, 0x0039), PROT_NA(0x03d00, 0x1fff),
++	PROT_NA(0x08600, 0x01ff), PROT_NA(0x08e00, 0x00ff), PROT_RO(0x08f00, 0x0000),
++	PROT_NA(0x08f01, 0x01be), PROT_NA(0x09600, 0x01ff), PROT_RO(0x0981a, 0x02e5),
++	PROT_NA(0x09e00, 0x01ff), PROT_NA(0x0a600, 0x01ff), PROT_NA(0x0a82e, 0x0000),
++	PROT_NA(0x0ae00, 0x0000), PROT_NA(0x0ae02, 0x0004), PROT_NA(0x0ae08, 0x0006),
++	PROT_NA(0x0ae10, 0x00bf), PROT_RO(0x0aed0, 0x002f), PROT_NA(0x0af00, 0x027f),
++	PROT_NA(0x0b600, 0x1fff), PROT_NA(0x0dc00, 0x1fff), PROT_RO(0x0fc00, 0x1fff),
++	PROT_NA(0x18400, 0x003f), PROT_RO(0x18440, 0x013f), PROT_NA(0x18580, 0x1fff),
++	PROT_NA(0x1b400, 0x1fff), PROT_NA(0x1f400, 0x0477), PROT_RO(0x1f878, 0x0507),
++	PROT_NA(0x1f930, 0x0329), PROT_NA(0x1fd80, 0x1fff), PROT_NA(0x27800, 0x007f),
++	PROT_RO(0x27880, 0x0385), PROT_NA(0x27882, 0x0009), PROT_NA(0x27c06, 0x0000),
++};
++
++static const uint32_t a8xx_bicubic[20] = {
++	0x00000000, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0, 0x00000000, 0x3fd093e8, 0x3f4133dc,
++	0x3ea1dfdb, 0x3e0283e0, 0x0000ac2b, 0x0000f01d, 0x00114412, 0x0021980a, 0x0051ec05, 0x0000380e,
++	0x3ff09001, 0x3fc10bfa, 0x3f9193f7, 0x3f7227f7,
++};
++
++static void
++gw64(uint32_t dw, uint64_t v)
++{
++	gw(dw, (uint32_t)v);
++	gw(dw + 1, (uint32_t)(v >> 32));
++}
++
++static void
++gw_pipe(uint32_t pipe, uint32_t dw, uint32_t v)
++{
++	gw(CP_APERTURE_CNTL_HOST, CP_APERTURE_PIPE(pipe));
++	gw(dw, v);
++}
++
++static uint32_t
++gr_pipe(uint32_t pipe, uint32_t dw)
++{
++	gw(CP_APERTURE_CNTL_HOST, CP_APERTURE_PIPE(pipe));
++	return gr(dw);
++}
++
++/* Under OOB GPU_SET, CP idle, out of secure mode (levels 10-11). */
++static void
++gpu_level15(void)
++{
++	const uint64_t gmem_min = 64ull << 20, trap = 0x1fffffffff000ull;
++	gpu_step("hw_init rest: GMEM range, UCHE trap, UBWC, non-context list, protection, masks");
++	gw(CP_APERTURE_CNTL_HOST, 0);
++	gw(0x19e, 0xffffffff);                  /* RBBM_PERFCTR_GPU_BUSY_MASKED */
++	gw64(0xf08, gmem_min);                  /* UCHE_CCHE_GC_GMEM_RANGE_MIN */
++	gw64(0xae10, gmem_min);                 /* SP_HLSQ_GC_GMEM_RANGE_MIN */
++	gw64(0xe08, trap);                      /* UCHE_TRAP_BASE */
++	gw64(0xe06, trap);                      /* UCHE_WRITE_THRU_BASE */
++	gw64(0xf06, trap);                      /* UCHE_CCHE_TRAP_BASE */
++	gw64(0xf04, trap);                      /* UCHE_CCHE_WRITE_THRU_BASE */
++	gw(0x460, 1);                           /* RBBM_PERFCTR_CNTL */
++	gw(0x500, 1);                           /* RBBM_SLICE_PERFCTR_CNTL */
++	gw(0x8d0, 1);                           /* CP_PERFCTR_CP_SEL(0): CP0 counts cycles */
++
++	/* UBWC 6.0, hbb 16 - 13 = 3 (hi 0, lo 3), swizzle levels 2 and 3 on, version tag 5,
++	 * yuvnotcomptofc, rgb565 predicator, amsbc; uavflagprd_inv 2; ubwc_mode 0. */
++	gw_pipe(PIPE_BV, 0x8700, 0x60);         /* GRAS_NC_MODE_CNTL */
++	gw_pipe(PIPE_BR, 0x8700, 0x60);
++	gw_pipe(PIPE_BR, 0x8e08, 0x46);         /* RB_CCU_NC_MODE_CNTL */
++	gw_pipe(PIPE_BR, 0x8f00, 0x28046);      /* RB_CMP_NC_MODE_CNTL */
++	gw(CP_APERTURE_CNTL_HOST, 0);
++	gw(0xae02, 0x26);                       /* SP_NC_MODE_CNTL */
++	gw(0xb604, 0x06);                       /* TPL1_NC_MODE_CNTL */
++
++	for (unsigned i = 0; i < 20; i++) {
++		gw(0xb606 + i, a8xx_bicubic[i]);   /* TPL1_BICUBIC_WEIGHTS_TABLE(i) */
++	}
++	gw(0xe11, (1u << 7) | 1);               /* UCHE_CLIENT_PF */
++
++	for (uint32_t pipe = PIPE_NONE; pipe <= PIPE_BV; pipe++) {
++		gw(CP_APERTURE_CNTL_HOST, CP_APERTURE_PIPE(pipe));
++		for (unsigned i = 0; i < sizeof(a840_nonctxt) / sizeof(a840_nonctxt[0]); i++) {
++			if (a840_nonctxt[i].pipes & (1u << pipe)) {
++				gw(a840_nonctxt[i].off, a840_nonctxt[i].val);
++			}
++		}
++	}
++	gw(CP_APERTURE_CNTL_HOST, 0);
++
++	gw(0x2f, (1u << 30) | 0xcfffff);        /* RBBM_INTERFACE_HANG_INT_CNTL */
++	gw(0x58f, 1u << 30);                    /* RBBM_SLICE_INTERFACE_HANG_INT_CNTL */
++
++	/* a8xx_set_cp_protect: protection on, fault on violation, last span to the end. */
++	const uint32_t cntl = 0xffff000b, n = sizeof(a840_protect) / sizeof(a840_protect[0]);
++	gw_pipe(PIPE_BR, 0x84e, cntl);          /* CP_PROTECT_CNTL_PIPE */
++	gw_pipe(PIPE_BV, 0x84e, cntl);
++	gw(CP_APERTURE_CNTL_HOST, 0);
++	for (unsigned i = 0; i < n; i++) {
++		gw(0x850 + i, a840_protect[i]);     /* CP_PROTECT_GLOBAL(i) */
++	}
++	gw_pipe(PIPE_BR, 0x8af, a840_protect[n - 1]);  /* CP_PROTECT_PIPE(15) */
++	gw_pipe(PIPE_BV, 0x8af, a840_protect[n - 1]);
++
++	gw_pipe(PIPE_BR, 0x8e50, 1);            /* RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE */
++	static const uint32_t pipes[] = { 1, 2, 4, 5, 6, 7 };
++	for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
++		gw_pipe(pipes[i], 0x8b8, 0x7e83f7f);   /* CP_INTERRUPT_STATUS_MASK_PIPE */
++		gw_pipe(pipes[i], 0x8b4, 0x77f);       /* CP_HW_FAULT_STATUS_MASK_PIPE */
++	}
++	gw(CP_APERTURE_CNTL_HOST, 0);
++	gw(0x8b6, 0x7f007f);                    /* CP_INTERRUPT_STATUS_MASK_GLOBAL */
++	gw(0x62, 0x33d283c2);                   /* RBBM_INT_0_MASK (A8XX_INT_MASK) */
++
++	gw_pipe(PIPE_BR, 0x8e09, 0x12000000);   /* RB_GC_GMEM_PROTECT, after the zap */
++	gw(CP_APERTURE_CNTL_HOST, 0);
++	gw(0x3c00, gr(0x3c00) & ~1u);           /* GBIF_CX_CONFIG: clock gating stays off */
++
++	/* Read back, one aperture at a time (argument order is unspecified in C). */
++	uint32_t br_gras = gr_pipe(PIPE_BR, 0x8700), br_ccu = gr(0x8e08), br_cmp = gr(0x8f00);
++	uint32_t br_prot = gr(0x84e), br_gmemp = gr(0x8e09);
++	uint32_t bv_prot = gr_pipe(PIPE_BV, 0x84e);
++	gw(CP_APERTURE_CNTL_HOST, 0);
++	printf("PANDORA GPU: hw_init rest: gmem min %08x%08x trap %08x%08x ubwc gras %x ccu %x cmp %x sp %x tpl1 %x\n",
++	    gr(0xf09), gr(0xf08), gr(0xe09), gr(0xe08), br_gras, br_ccu, br_cmp, gr(0xae02), gr(0xb604));
++	printf("PANDORA GPU: hw_init rest: protect cntl br %08x bv %08x global[0] %08x [%u] %08x gmem_protect %08x "
++	    "int masks %08x %08x uche_mode %08x gbif_cx %08x\n", br_prot, bv_prot, gr(0x850), n - 1, gr(0x850 + n - 1),
++	    br_gmemp, gr(0x62), gr(0x8b6), gr(0xe01), gr(0x3c00));
++}
++
++/* Level 14: hold OOB GPU_SET, open the user interface, and use it once from the kernel the way
++ * the user client will: a buffer, mapped at the window start, an IB in it, submit, wait, free.
++ * With level 15 asked for, the rest of hw_init comes first, before any client can open. */
++static bool
++gpu_level14(bool rest)
++{
++	bool ok;
++	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
++	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
++	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
++	if (!ok) {
++		printf("PANDORA GPU: OOB GPU_SET NOT ACKED\n");
++		return false;
++	}
++	if (rest) {
++		gpu_level15();
++	}
++	/* a8xx_gpu_get_slice_info: the chip id user space sees carries the enabled slice count in
++	 * bits 4..7 (CX_MISC_SLICE_ENABLE_FINAL, max_slices 3 for A840); Mesa's table has 0x44050a31. */
++	uint32_t slices = gpu_rd(gpu_gmu, 0x03d9e000u + 0x87u * 4 - GMU_PA) & 7u;
++	gpu_chip_id = 0x44050a01u | ((uint32_t)__builtin_popcount(slices) << 4);
++	printf("PANDORA GPU: slice mask %x, chip id %08x\n", slices, gpu_chip_id);
++	gpu_ready = true;
++	gpu_irq_start();   /* 0216: when PandoraAdrenoGpu already registered the line */
++	gpu_step("user interface: kernel self-test through it");
++	int c = pandora_gpu_open();
++	uint64_t h = 0, ws = 0, wsz = 0, fence = 0;
++	int err = c < 0 ? ENXIO : pandora_gpu_bo_alloc(c, 0x10000, 12, &h);
++	if (!err) {
++		pandora_gpu_window(c, &ws, &wsz);
++		err = pandora_gpu_bo_map(c, h, ws, 3);
++	}
++	printf("PANDORA GPU: self-test client %d window %#llx+%#llx buffer %#llx -> %d\n", c, ws, wsz, h, err);
++	bool good = false;
++	if (!err) {
++		const uint64_t boff = gpu_bos[(uint32_t)h - 1].off;
++		vm_offset_t va = gpu_pool_map(boff, 0x10000);
++		uint32_t *ib = (uint32_t *)va;
++		ib[0] = pkt7(0x3d, 3);
++		ib[1] = (uint32_t)(ws + 0x8000);
++		ib[2] = (uint32_t)((ws + 0x8000) >> 32);
++		ib[3] = 0x14141414;
++		gpu_pool_sync(gpu_bos[(uint32_t)h - 1].off, 16, false);
++		const uint64_t ibva = ws, ibbytes = 16;
++		err = pandora_gpu_submit(c, &ibva, &ibbytes, 1, &fence);
++		int w = err ? err : pandora_gpu_wait(fence, 1000000000ull);
++		gpu_pool_sync(gpu_bos[(uint32_t)h - 1].off + 0x8000, 64, true);
++		uint32_t v = *(const volatile uint32_t *)(va + 0x8000);
++		good = !err && !w && v == 0x14141414;
++		gpu_pool_unmap(va, boff, 0x10000);
++		printf("PANDORA GPU: self-test submit -> %d fence %llu wait -> %d, word %08x; timestamp %llu\n",
++		    err, fence, w, v, pandora_gpu_timestamp());
++		(void)ring_idle(10);
++	}
++	if (c >= 0) {
++		int f = h ? pandora_gpu_bo_free(c, h) : 0;
++		printf("PANDORA GPU: self-test free -> %d\n", f);
++		pandora_gpu_close(c);
++	}
++	return good;
++}
++
++/*
++ * Patch 0193: the last GPU_HIST submissions (pandora_gpu_submit), and a dump of the CP when the
++ * ring timestamp stops short of the last fence issued (bb19: backboardd froze, its waits timed
++ * out until the end, and the log ring had no room left for what the GPU was doing).
++ */
++/* 0194: the dwords of an IB around where the CP fetches (INIT - REM dwords in; it fetches ahead
++ * of what it runs), from the pool buffer that holds it. Under the lock. */
++static void
++gpu_hang_ib(const char *tag, uint64_t base, uint32_t init, uint32_t rem)
++{
++	if (!base || rem > init) {
++		return;
++	}
++	const uint32_t at = init - rem, from = at > 40 ? at - 40 : 0, to = MIN(init, at + 8);
++	for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
++		const struct gpu_bo *b = &gpu_bos[j];
++		if (!b->used || !b->iova || b->pages || base < b->iova || base + (uint64_t)to * 4 > b->iova + b->bytes) {
++			continue;
++		}
++		const uint64_t off = b->off + (base - b->iova) + (uint64_t)from * 4, len = (uint64_t)(to - from) * 4;
++		gpu_pool_sync(off, len, true);
++		vm_offset_t va = gpu_pool_map(off, len);
++		if (!va) {
++			return;
++		}
++		for (uint32_t i = from; i < to; i += 8) {
++			char line[128];
++			int n = snprintf(line, sizeof(line), "PANDORA GPU HANG: %s +%u:", tag, i);
++			for (uint32_t k = i; k < MIN(to, i + 8) && n > 0 && n < (int)sizeof(line); k++) {
++				n += snprintf(line + n, sizeof(line) - n, "%s%08x", k == at ? " >" : " ",
++				    ((const volatile uint32_t *)va)[k - from]);
++			}
++			printf("%s\n", line);
++		}
++		gpu_pool_unmap(va, off, len);
++		return;
++	}
++	printf("PANDORA GPU HANG: %s %llx not in a pool buffer\n", tag, (unsigned long long)base);
++}
++
++static void
++gpu_hang_dump(uint32_t ring)
++{
++	printf("PANDORA GPU HANG: ring timestamp %u, issued %u, rbbm %08x int0 %08x cp int %08x "
++	    "rptr %u rptr bv %u wptr %u\n", ring, gpu_seqno, gr(RBBM_STATUS_A8XX), gr(RBBM_INT_0_STATUS),
++	    gr(CP_INTERRUPT_STATUS_GLOBAL), gr(CP_RB_RPTR), gr(CP_RB_RPTR_BV), ring_wptr);
++	for (uint32_t pipe = 1; pipe <= 2; pipe++) {
++		gw(CP_APERTURE_CNTL_HOST, CP_APERTURE_PIPE(pipe));
++		printf("PANDORA GPU HANG: %s IB1 base %08x%08x rem %08x init %08x hw fault %08x int %08x sqe %08x\n",
++		    pipe == 1 ? "BR" : "BV", gr(CP_IB1_BASE_PIPE + 1), gr(CP_IB1_BASE_PIPE),
++		    gr(CP_IB1_REM_SIZE_PIPE), gr(CP_IB1_INIT_SIZE_PIPE), gr(CP_HW_FAULT_STATUS_PIPE),
++		    gr(CP_INTERRUPT_STATUS_PIPE), gr(CP_SQE_STATUS_PIPE));
++		/* 0194: IB2 and IB3 (a6xx.xml A8XX: CP_IB2_BASE 0x904, REM 0x906, INIT 0x907, CP_IB3_BASE 0x908),
++		 * then the commands each level fetches. */
++		const uint64_t ib1 = ((uint64_t)gr(CP_IB1_BASE_PIPE + 1) << 32) | gr(CP_IB1_BASE_PIPE);
++		const uint64_t ib2 = ((uint64_t)gr(CP_IB2_BASE_PIPE + 1) << 32) | gr(CP_IB2_BASE_PIPE);
++		const uint64_t ib3 = ((uint64_t)gr(CP_IB3_BASE_PIPE + 1) << 32) | gr(CP_IB3_BASE_PIPE);
++		const uint32_t r1 = gr(CP_IB1_REM_SIZE_PIPE), i1 = gr(CP_IB1_INIT_SIZE_PIPE);
++		const uint32_t r2 = gr(CP_IB2_REM_SIZE_PIPE), i2 = gr(CP_IB2_INIT_SIZE_PIPE);
++		const char *name = pipe == 1 ? "BR" : "BV";
++		printf("PANDORA GPU HANG: %s IB2 base %llx rem %08x init %08x IB3 base %llx\n", name,
++		    (unsigned long long)ib2, r2, i2, (unsigned long long)ib3);
++		char tag[16];
++		snprintf(tag, sizeof(tag), "%s IB1", name);
++		gpu_hang_ib(tag, ib1, i1, r1);
++		snprintf(tag, sizeof(tag), "%s IB2", name);
++		gpu_hang_ib(tag, ib2, i2, r2);
++	}
++	gw(CP_APERTURE_CNTL_HOST, 0);
++	for (uint32_t k = 0; k < GPU_HIST; k++) {
++		const struct gpu_hist *h = &gpu_hist[(gpu_seqno + 1 + k) % GPU_HIST];
++		if (h->seq) {
++			printf("PANDORA GPU HANG: fence %u%s client %d thread %u ibs %u first %08x ib0 %llx+%u ibn %llx+%u\n",
++			    h->seq, (int32_t)(h->seq - ring) > 0 ? " (pending)" : "", h->client, h->thread, h->n,
++			    h->first, (unsigned long long)h->ib0, h->dw0, (unsigned long long)h->ibn, h->dwn);
++		}
++	}
++}
++
++/*
++ * Patch 0189, with pandora_gpu_metal=1: every 5 s for 10 minutes (0190), what each client has done
++ * (allocations, imports, mappings, frees, submissions, its last fence), the ring timestamp, and
++ * any GPU SMMU context fault (FSR, FAR, FSYNR0 of bank 0; cleared once logged); a line only when
++ * something changed. Which process renders through the GPU, and whether the GPU faults on it.
++ */
++static void
++gpu_watch(void)
++{
++	char last[GPU_MAX_CLIENTS][160] = {};
++	uint32_t last_ring = ~0u, last_fsr = 0, dumped = ~0u, last_issued = 0;
++	for (unsigned t = 0; ; t++) {   /* 0193: as long as the system runs (lines only on change) */
++		gpu_sleep(5000);
++		lck_mtx_lock(&gpu_lock);
++		/* 0219: how much of each window is mapped, and of the pool taken (allocations; imports are the caller's pages). */
++		uint64_t mapped[GPU_MAX_CLIENTS] = {}, pooled = 0;
++		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
++			const struct gpu_bo *b = &gpu_bos[j];
++			if (b->used && b->client >= 0 && b->client < (int)GPU_MAX_CLIENTS) {
++				mapped[b->client] += b->iova ? b->bytes : 0;
++				pooled += b->pages ? 0 : b->bytes;
++			}
++		}
++		for (unsigned i = 0; i < GPU_MAX_CLIENTS; i++) {
++			char now[160];
++			if (!gpu_clients[i].used) {
++				snprintf(now, sizeof(now), "-");
++			} else {
++				snprintf(now, sizeof(now), "%s alloc %u import %u map %u free %u submit %u fence %u; "
++				    "mapped %llu of %llu MiB, pool %llu of %llu MiB",
++				    gpu_clients[i].name, gpu_clients[i].allocs, gpu_clients[i].imports, gpu_clients[i].maps,
++				    gpu_clients[i].frees, gpu_clients[i].submits, gpu_clients[i].fence, mapped[i] >> 20,
++				    gpu_clients[i].va_size >> 20, pooled >> 20, gpu_pool_bytes >> 20);
++			}
++			if (strcmp(now, last[i]) != 0) {
++				printf("PANDORA GPU WATCH: %u s client %u: %s\n", (t + 1) * 5, i, now);
++				strlcpy(last[i], now, sizeof(last[i]));
++			}
++		}
++		const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++		flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++		uint32_t ring = mem[1], fsr = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x58);
++		if (ring != last_ring || fsr != last_fsr) {
++			printf("PANDORA GPU WATCH: %u s ring timestamp %u (issued %u) rbbm %08x cp int %08x rptr %u wptr %u\n",
++			    (t + 1) * 5, ring, gpu_seqno, gr(RBBM_STATUS_A8XX), gr(CP_INTERRUPT_STATUS_GLOBAL),
++			    gr(CP_RB_RPTR), ring_wptr);
++			last_ring = ring;
++		} else if ((int32_t)(last_issued - ring) > 0 && ring != dumped) {
++			/* 0196: work that was already pending at the last tick, no progress since (bb22's
++			 * dump caught a submission issued just before an idle tick). */
++			gpu_hang_dump(ring);   /* 5 s and more without progress, work pending */
++			dumped = ring;
++		}
++		if (fsr && fsr != last_fsr) {
++			printf("PANDORA GPU WATCH: SMMU fault fsr %08x far %08x%08x fsynr0 %08x\n", fsr,
++			    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x64), gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x60),
++			    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x68));
++			gpu_wr(gpu_smmu_va, gpu_smmu.cb + 0x58, fsr);
++		}
++		last_fsr = fsr;   /* bit 10 stays set from boot on (bb2 log); log changes only */
++		last_issued = gpu_seqno;
++		lck_mtx_unlock(&gpu_lock);
++	}
++}
++
++/*
++ * Patch 0198 (first version 0197): GPU frequency scaling. The busy counter of Linux a8xx_gpu_busy: the
++ * GMU's CX power counter 0 counts XO (19.2 MHz) ticks while the GPU is busy (a8xx hw_init:
++ * GPU_GMU_AO_GPU_CX_BUSY_MASK 0xff000000, POWER_COUNTER_SELECT_XOCLK_0 countable 5, POWER_COUNTER_ENABLE).
++ * 0197's simple_ondemand at 90/5 every 50 ms swung 160 <-> 1200 MHz (bb25: up to 109 changes in 10 s; a
++ * frame that keeps 160 MHz 95 % busy keeps 1200 MHz 13 % busy, and 13 % at 85 % asked for 180 MHz).
++ * Now, after Linux msm_gpu_devfreq (upthreshold 50, downdifferential 10, boost on activity after
++ * idle) and KGSL (10 ms windows, a 50 ms busy ceiling, 80 ms idle timeout, the phone DT's per-level
++ * bus-freq of bin qcom,gpu-pwrlevels-1, initial level 222 MHz):
++ *   - every 16 ms (one frame), the frequency that would have kept the window 50 % busy;
++ *   - up at once to the lowest level at or above 1.1 x that; to the top after a window over 85 %
++ *     busy or 50 ms busy without a break;
++ *   - down one level only after 4 windows in a row (one more right after a step up) that would
++ *     have needed at most 0.8 x the next lower level; windows without work do not count;
++ *   - 80 ms without work: back to the initial level 222 MHz;
++ *   - work after 50 ms or more without a submission (pandora_gpu_submit wakes this thread): a floor
++ *     of max(2 x the current frequency, 578 MHz) for 50 ms (msm_devfreq_active's boost);
++ *   - bandwidth: the level's DT bus-freq index, in the same HFI_H2F_MSG_GX_BW_PERF_VOTE.
++ * Off with pandora_gpu_perf (a fixed level, 0196); pandora_gpu_perf_max caps it (default 18). A line
++ * every 10 s: busy share, the levels used, changes, boosts.
++ * Patch 0213: a temperature cap. bsd/dev/pandora_cpu.c reads the GPU's sensors and, as the phone's
++ * DT asks for (gpuss-N tj_cfg 95 C, step_wise on the kgsl cooling device), lowers
++ * pandora_gpu_thermal_top one level every 100 ms above 95 C and raises it below; the level asked
++ * for, the boost floor included, never goes over it.
++ */
++uint32_t pandora_gpu_thermal_top;           /* 0213: highest level allowed, 0 = no temperature cap */
++const uint32_t pandora_gpu_level_count = NGPU - 1;   /* levels 1 .. this */
++#define GMU_AO_GPU_CX_BUSY_MASK       0x23b0eu
++#define GMU_POWER_COUNTER_ENABLE_A8   0x1fc10u
++#define GMU_POWER_COUNTER_SELECT_XO0  0x1fc40u
++#define GMU_POWER_COUNTER_XO0_L       0x1fca0u
++#define GMU_POWER_COUNTER_XO0_H       0x1fca1u
++#define DCVS_TICK_MS        16u
++#define DCVS_INITIAL        3u          /* qcom,initial-pwrlevel 15 of 18 (descending) = 222 MHz */
++#define DCVS_BOOST_MIN_HZ   578000000u
++#define DCVS_BOOST_NS       (50ull * NSEC_PER_MSEC)
++#define DCVS_IDLE_NS        (80ull * NSEC_PER_MSEC)
++#define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
++
++/* qcom,gpu-pwrlevels-1 qcom,bus-freq per level, in gpu_opps order (160 .. 1200 MHz). */
++static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
++
++static uint64_t
++gpu_busy_ticks(void)
++{
++	uint32_t hi = gmu_rd(GMU_POWER_COUNTER_XO0_H), lo = gmu_rd(GMU_POWER_COUNTER_XO0_L);
++	uint32_t hi2 = gmu_rd(GMU_POWER_COUNTER_XO0_H);
++	if (hi2 != hi) {
++		lo = gmu_rd(GMU_POWER_COUNTER_XO0_L);
++	}
++	return ((uint64_t)hi2 << 32) | lo;
++}
++
++/* The last fence the ring retired (memptrs, as gpu_watch reads it). */
++static uint32_t
++gpu_retired(void)
++{
++	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
++	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
++	return mem[1];
++}
++
++static bool
++gpu_vote(uint32_t perf)
++{
++	static uint32_t vote[4];
++	vote[1] = 1;            /* ack_type: blocking */
++	vote[2] = perf;
++	vote[3] = gpu_opp_bw[perf - 1];
++	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
++}
++
++/* The lowest level up to TOP whose frequency is at least HZ (TOP when none is). */
++static uint32_t
++gpu_level_for(uint64_t hz, uint32_t top)
++{
++	uint32_t l = 1;
++	while (l < top && gpu_opps[l - 1].hz < hz) {
++		l++;
++	}
++	return l;
++}
++
++
++static void
++gpu_dcvs_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	uint32_t top = NGPU - 1, cur = 1;
++	(void)PE_parse_boot_argn("pandora_gpu_perf_max", &top, sizeof(top));
++	top = MAX(1u, MIN(top, (uint32_t)NGPU - 1));
++	_Static_assert(sizeof(gpu_opp_bw) == NGPU - 1, "a bus-freq index per level");
++	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
++	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
++	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
++	const uint32_t initial = MIN(DCVS_INITIAL, top);
++	if (gpu_vote(initial)) {
++		cur = initial;
++	}
++	printf("PANDORA GPU DCVS: on, levels 1..%u (%u..%u MHz), every %u ms, from %u MHz\n", top,
++	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000);
++	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
++	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
++	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = {};
++	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0;
++	for (;;) {
++		uint64_t deadline;
++		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
++		uint64_t ns, since;
++		absolutetime_to_nanoseconds(t - last_t, &ns);
++		const uint64_t busy_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
++		last_busy = busy;
++		last_t = t;
++		if (!ns) {
++			continue;
++		}
++		win_busy += busy_ns;
++		win_ns += ns;
++		at_level[cur] += ns;
++		const bool pending = (int32_t)(gpu_seqno - gpu_retired()) > 0;
++		const bool active = busy_ns > 0 || pending;
++		/* Work after a gap without submissions: pandora_gpu_submit set the kick and woke us. */
++		if (__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED)) {
++			boost_hz = MAX(2ull * gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
++			absolutetime_to_nanoseconds(t, &since);
++			boost_until = since + DCVS_BOOST_NS;
++			boosts++;
++		}
++		absolutetime_to_nanoseconds(t, &since);
++		const uint32_t floor = since < boost_until ? gpu_level_for(boost_hz, top) : 1;
++		/* The frequency that would have kept this window 50 % busy. */
++		const uint64_t need = (uint64_t)busy_ns * gpu_opps[cur - 1].hz * 2 / ns;
++		run_ns = busy_ns * 100 >= ns * 95 ? run_ns + ns : 0;
++		uint32_t want = cur;
++		if (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS) {
++			want = top;
++		} else if (gpu_level_for(need * 11 / 10, top) > cur) {
++			want = gpu_level_for(need * 11 / 10, top);
++		} else if (active) {
++			if (cur > 1 && need * 10 <= (uint64_t)gpu_opps[cur - 2].hz * 8) {
++				if (++down >= 4 + hold) {
++					want = cur - 1;
++				}
++			} else {
++				down = 0;
++			}
++		} else {
++			uint64_t idle;
++			absolutetime_to_nanoseconds(t - idle_since, &idle);
++			if (idle >= DCVS_IDLE_NS && cur != initial) {
++				want = initial;
++			}
++		}
++		if (active) {
++			idle_since = t;
++		}
++		want = MAX(want, floor);
++		const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
++		if (tcap != 0 && want > tcap) {
++			want = tcap;    /* 0213: temperature cap, over every other reason */
++		}
++		if (want != cur) {
++			if (gpu_vote(want)) {
++				hold = want > cur ? 1 : 0;
++				cur = want;
++				changes++;
++			} else {
++				failed++;
++			}
++			down = 0;
++		}
++		if (win_ns >= 10ull * NSEC_PER_SEC) {
++			char used[200];
++			int n = 0;
++			used[0] = 0;
++			for (uint32_t l = 1; l < NGPU && n >= 0 && n < (int)sizeof(used); l++) {
++				if (at_level[l] * 100 / win_ns >= 1) {
++					n += snprintf(used + n, sizeof(used) - n, " %u:%llu%%", gpu_opps[l - 1].hz / 1000000,
++					    at_level[l] * 100 / win_ns);
++				}
++				at_level[l] = 0;
++			}
++			printf("PANDORA GPU DCVS: busy %llu%%, MHz:time%s, %u changes, %u boosts, %u failed, now %u MHz\n",
++			    win_busy * 100 / win_ns, used, changes, boosts, failed, gpu_opps[cur - 1].hz / 1000000);
++			printf("PANDORA GPU IRQ: state %d, %llu interrupts (%llu fences, %llu empty, other bits %08x); waits slept %llu, "
++			    "found done without the interrupt %llu\n",
++			    gpu_irq_state, gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_irq_other, gpu_wait_sleeps,
++			    gpu_wait_missed);
++			win_busy = win_ns = 0;
++			changes = failed = boosts = 0;
++		}
++	}
++}
 +
 +static void
 +gpu_thread(void *arg, wait_result_t result)
@@ -1800,52 +3512,91 @@ new file mode 100644
 +	(void)arg;
 +	(void)result;
 +	(void)PE_parse_boot_argn("pandora_gpu", &level, sizeof(level));
-+	if (level > 12) {
-+		level = 12;
-+	}
-+	printf("PANDORA GPU: level %d (1 = read only, 2 = CX power and SMMU clock, 3 = GPLL0 vote and GPU_INIT_REGS, "
-+	    "4 = GMU SMMU context, 5 = GMU cold start, 6 = HFI perf table, 7 = HFI start, 8 = GX on, 9 = GPU SMMU context, "
-+	    "10 = CP, 11 = zap, 12 = indirect buffer)\n", level);
++	printf("PANDORA GPU: level %d (1 = read only, 2 = CX power and SMMU clock, "
++	    "3 = GPLL0 vote and GPU_INIT_REGS, 4 = GMU SMMU context, 5 = GMU cold start, 6 = HFI perf table, 7 = HFI start, 8 = GX on, 9 = GPU SMMU context, 10 = CP, 11 = zap, 12 = indirect buffer, 13 = pool and framed submit, 14 = user interface, 15 = rest of hw_init before it)\n", level);
 +	gpu_cmddb();
-+	bool ok = gpu_read_cc(true);
-+	if (ok) {
++	if (gpu_read_cc(true)) {
 +		gpu_read_smmu();
 +		gpu_read_gmu();
-+	}
-+	static const struct {
-+		int level;
-+		const char *name;
-+		bool (*run)(void);
-+	} steps[] = {
-+		{2, "level 2 (CX power, SMMU clock)", gpu_level2},
-+		{3, "level 3 (GPLL0 vote, GPU_INIT_REGS)", gpu_level3},
-+		{4, "level 4a (GMU SMMU context)", gpu_level4a},
-+		{5, "level 5 (GMU cold start)", gpu_level5},
-+		{6, "level 6 (HFI perf table)", gpu_level6},
-+		{7, "level 7 (HFI start)", gpu_level7},
-+		{8, "level 8 (GX on)", gpu_level8},
-+		{9, "level 9 (GPU SMMU context, SQE)", gpu_level9},
-+		{10, "level 10 (CP)", gpu_level10},
-+		{11, "level 11 (zap, non-secure)", gpu_level11},
-+		{12, "level 12 (indirect buffer)", gpu_level12},
-+	};
-+	for (unsigned i = 0; ok && i < sizeof(steps) / sizeof(steps[0]) && steps[i].level <= level; i++) {
-+		ok = steps[i].run();
-+		printf("PANDORA GPU: %s %s\n", steps[i].name, ok ? "done" : "stopped");
-+		if (steps[i].level == 2) {
++		if (level >= 2) {
++			bool on = gpu_level2();
++			printf("PANDORA GPU: level 2 %s\n", on ? "done" : "stopped");
 +			(void)gpu_read_cc(false);
-+			if (ok) {
++			if (on) {
 +				gpu_read_smmu();
 +				gpu_read_gmu();
 +			}
-+		} else if (steps[i].level == 3) {
-+			(void)gpu_read_cc(false);
-+			gpu_read_gmu();
-+		} else if (steps[i].level == 4) {
-+			gpu_read_gmu();
++			if (on && level >= 3) {
++				bool ok = gpu_level3();
++				printf("PANDORA GPU: level 3 %s\n", ok ? "done" : "SCM call failed");
++				(void)gpu_read_cc(false);
++				gpu_read_gmu();
++				if (ok && level >= 4) {
++					bool ctx = gpu_level4a();
++					printf("PANDORA GPU: level 4a (GMU SMMU context) %s\n", ctx ? "done" : "stopped");
++					gpu_read_gmu();
++					if (ctx && level >= 5) {
++						bool up = gpu_level5();
++						printf("PANDORA GPU: level 5 (GMU cold start) %s\n", up ? "done" : "stopped");
++						if (up && level >= 6) {
++							bool t = gpu_level6();
++							printf("PANDORA GPU: level 6 (HFI perf table) %s\n", t ? "done" : "stopped");
++							if (t && level >= 7) {
++								bool s = gpu_level7();
++								printf("PANDORA GPU: level 7 (HFI start) %s\n", s ? "done" : "stopped");
++								if (s && level >= 8) {
++									bool gx = gpu_level8();
++									printf("PANDORA GPU: level 8 (GX on) %s\n", gx ? "done" : "stopped");
++									if (gx && level >= 9) {
++										bool m = gpu_level9();
++										printf("PANDORA GPU: level 9 (GPU SMMU context, SQE) %s\n",
++										    m ? "done" : "stopped");
++										if (m && level >= 10) {
++											bool cp = gpu_level10();
++											printf("PANDORA GPU: level 10 (CP) %s\n", cp ? "done" : "stopped");
++											if (cp && level >= 11) {
++												bool z = gpu_level11();
++												printf("PANDORA GPU: level 11 (zap, non-secure) %s\n",
++												    z ? "done" : "stopped");
++												if (z && level >= 12) {
++													bool i = gpu_level12();
++													printf("PANDORA GPU: level 12 (indirect buffer) %s\n",
++													    i ? "done" : "stopped");
++													if (i && level >= 13) {
++														bool s = gpu_level13();
++														printf("PANDORA GPU: level 13 (pool, framed submit) %s\n",
++														    s ? "done" : "stopped");
++														if (s && level >= 14) {
++															bool u = gpu_level14(level >= 15);
++															printf("PANDORA GPU: level 14 (user interface) %s\n",
++															    u ? "done" : "stopped");
++															int metal = 0;
++															(void)PE_parse_boot_argn("pandora_gpu_metal", &metal, sizeof(metal));
++															uint32_t fixed = 0;
++															if (u && !PE_parse_boot_argn("pandora_gpu_perf", &fixed, sizeof(fixed))) {
++																thread_t dcvs;   /* 0197 */
++																if (kernel_thread_start(gpu_dcvs_thread, NULL, &dcvs) == KERN_SUCCESS) {
++																	thread_deallocate(dcvs);
++																}
++															}
++															if (u && metal) {
++																gpu_watch();
++															}
++														}
++													}
++												}
++											}
++										}
++									}
++								}
++							}
++						}
++					}
++				}
++			}
 +		}
 +	}
-+	printf("PANDORA GPU: done (%s)\n", ok ? "every level asked for passed" : "stopped");
++	printf("PANDORA GPU: done\n");
 +	(void)thread_terminate(current_thread());
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
@@ -1858,6 +3609,11 @@ new file mode 100644
 +	(void)PE_parse_boot_argn("pandora_gpu", &level, sizeof(level));
 +	if (level <= 0) {
 +		return;
++	}
++	/* Before launchd: by level 13's turn userland has run for a minute and the largest free
++	 * run was between 128 and 256 MiB (gpu13 log). */
++	if (level >= 13) {
++		(void)gpu_pool_reserve();
 +	}
 +	if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
 +		thread_deallocate(thread);
