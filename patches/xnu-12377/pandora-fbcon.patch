@@ -1,24 +1,3 @@
-diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
---- a/osfmk/arm64/start.s
-+++ b/osfmk/arm64/start.s
-@@ -232,6 +232,17 @@
- 	.globl EXT(_start)
- LEXT(_start)
- 	ARM64_PROLOG
-+	/* Pandora: a blue band over rows 0-47 of the boot framebuffer (phys 0xfc800000, 4880 bytes per row) shows
-+	 * that the kernel entry ran. x0 (boot_args) is kept. */
-+	movz	x9, #0xfc80, lsl #16
-+	movz	x10, #58560				// 4880 * 48 / 4 pixels
-+	movz	w11, #0x00ff
-+	movk	w11, #0xff00, lsl #16			// 0xff0000ff: opaque blue
-+1:
-+	str	w11, [x9], #4
-+	subs	x10, x10, #1
-+	b.ne	1b
-+	dsb	sy
- 	b	EXT(start_first_cpu)
- 
- 
 diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
@@ -144,7 +123,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 +	fbcon_col = 0;
 +	fbcon_pin = 0;
 +	fbcon_line_len = 0;
-+	fbcon_row = FBCON_MAIN;  /* rows 0-1 keep the entry band of start.s, rows 2-25 the PANDORA lines */
++	fbcon_row = FBCON_MAIN;  /* rows 0-1 blank (the start.s entry band was removed for --screen), rows 2-25 the PANDORA lines */
 +	for (uint32_t r = 2; r < fbcon_rows; r++) {
 +		fbcon_clear_row(r);
 +	}
