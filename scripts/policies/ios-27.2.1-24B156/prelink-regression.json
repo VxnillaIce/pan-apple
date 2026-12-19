@@ -1,0 +1,48 @@
+{
+  "kernelcache_sha256": "31bfa6e44934c0cfce3a1633eab90f27555cb285b6f417402965bcf8eca07a9e",
+  "description": "Remaining unresolved references of the iPhone12,1 24B156 pandora baseline (native 6204eb10... from CI run 50401384490, XnuPrelink fixture 8cffd20). 13 of the 14 stubs correspond to functions the 24A446 baseline also stubs; the extra one is a 20-byte APFS helper whose GOT slot does not align. This bounds regressions, not runtime qualification.",
+  "required_original_branches": [],
+  "missing": {
+    "com.apple.driver.AppleARMWatchdogTimer": {
+      "0xfffffff007043308": 1
+    },
+    "com.apple.iokit.IOHIDFamily": {
+      "0xfffffff00acf7ce8": 1
+    }
+  },
+  "stubbed": {
+    "com.apple.driver.AppleARMPlatform": {
+      "0xfffffff00a365374": 1,
+      "0xfffffff00a8cb9ac": 1
+    },
+    "com.apple.driver.AppleARMWatchdogTimer": {
+      "0xfffffff00a2116a0": 1
+    },
+    "com.apple.driver.ApplePMGR": {
+      "0xfffffff00a22933c": 1,
+      "0xfffffff00a229634": 1
+    },
+    "com.apple.filesystems.apfs": {
+      "0xfffffff00a2f4950": 1
+    },
+    "com.apple.iokit.IOCryptoAcceleratorFamily": {
+      "0xfffffff00a36cda0": 1
+    },
+    "com.apple.iokit.IOGPUFamily": {
+      "0xfffffff00a2ba7d4": 1
+    },
+    "com.apple.iokit.IOSurface": {
+      "0xfffffff00a2ba7d4": 1,
+      "0xfffffff00a94e5e4": 1
+    },
+    "com.apple.security.AppleImage4": {
+      "0xfffffff00aa36a3c": 1
+    },
+    "com.apple.security.Image4": {
+      "0xfffffff00a739468": 1,
+      "0xfffffff00a7394e0": 1,
+      "0xfffffff00a73954c": 1,
+      "0xfffffff00a739568": 1
+    }
+  }
+}

@@ -42,6 +42,7 @@
 # The AMFI wrapper that calls _initializeAppleMobileFileIntegrity and returns 0; the kernel patch calls it early.
 # 24B156: _initializeAppleMobileFileIntegrity 0xfffffff008f4041c (references its own name string); wrapper at 0xfffffff008f40bd0:
 # bti c; pacibsp; stp x29,x30; mov x29,sp; bl _initialize...; mov w0,#0; ldp; retab.
+regression_policy = "scripts/policies/ios-27.2.1-24B156/prelink-regression.json"
 "early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff008f40bd0"
 # Bring-up: match against the symbol-bearing RELEASE build of the same XNU source
 # (scripts/build-fileset-release-reference.py --lto) and send unmatched calls to the
