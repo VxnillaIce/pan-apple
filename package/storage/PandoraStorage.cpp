@@ -48,6 +48,8 @@ extern "C" unsigned pandora_image_count(void);
 extern "C" int pandora_image_info(unsigned index, char name[16], uint64_t *blocks);
 extern "C" int pandora_image_read(unsigned index, uint64_t lba, uint32_t count, void *out);
 extern "C" void pandora_storage_start(void);
+// package/watchdog/PandoraWatchdog.cpp (same archive): the IOWatchdog service for watchdogd.
+extern "C" void pandora_watchdog_start(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
 extern "C" int native_verified_block_root_authorized(dev_t device);
 extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
@@ -445,6 +447,7 @@ static void start_data_disk(IOService *provider)
 
 extern "C" void pandora_storage_start(void)
 {
+  pandora_watchdog_start();   // independent of everything below
   uint32_t on = 1;
   PE_parse_boot_argn("pandora_storage", &on, sizeof(on));
   if (!on) {
