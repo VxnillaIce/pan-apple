@@ -58,6 +58,8 @@ extern "C" void pandora_backlight_start(void);
 extern "C" void pandora_buttons_start(void);
 // Main screen touch transport (osfmk/arm64/pandora_touch.c, patches/xnu-12377/pandora-touch.patch): its own polling thread.
 extern "C" void pandora_touch_init(void);
+// Its iOS side: an IOHIDDevice for the original IOHIDFamily (package/input/PandoraTouch.cpp), the transport's sink.
+extern "C" void pandora_touch_hid_start(void);
 extern "C" const OSMetaClass *native_source_storage_parent(void);
 extern "C" int native_verified_block_root_authorized(dev_t device);
 extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
@@ -541,6 +543,7 @@ extern "C" void pandora_storage_start(void)
   pandora_backlight_start();  // independent of everything below
   pandora_buttons_start();    // independent of everything below
   pandora_touch_init();       // independent of everything below
+  pandora_touch_hid_start();  // independent of everything below (after the buttons: IOHIDFamily loaded)
   uint32_t on = 1;
   PE_parse_boot_argn("pandora_storage", &on, sizeof(on));
   if (!on) {
