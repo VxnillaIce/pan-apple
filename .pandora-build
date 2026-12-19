@@ -39,3 +39,4 @@
 2026-12-19T17:37:15Z device e300cf9 (touch transport, logging only, k273a)
 2026-12-19T18:01:39Z device c453250 (PandoraTouch IOHIDDevice, k273b)
 2026-12-19T18:39:10Z device b7624ee (PandoraTouchDriver edge marks, k273c)
+2026-12-19T18:46:35Z device 4c39195 (k273c: HID compat headers)
