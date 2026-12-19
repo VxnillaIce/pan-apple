@@ -871,6 +871,55 @@
    "original_sha256": "acc64f7b33b0cd3c760456285e5c175517696f00ce8eaa316242ca8cf58ef1a2",
    "native_symbol": "_lck_rw_gate_close",
    "evidence": "24B156 lays out the rw and mutex gate KPIs as two parallel blocks: destroy (324 B), free (360 B, calls kfree_type), try_close (308 B), close (296 B), each with gate_verify_tag_panic inlined. The mutex block binds 0xfffffff00a20abec to the reviewed _lck_mtx_gate_close; this is the rw twin (296 bytes). The matcher had paired it by reference order with the static gate_close(gate), which takes the gate as its first argument: APFS then passed its rw lock as the gate (boot k272b: \"Gate used is invalid ... flags 6b736964\"). Reviewed in 24A446 as 0xfffffe000abdbc04."
+  },
+  {
+   "original": "0xfffffff00a2f4950",
+   "original_size": 20,
+   "original_sha256": "823c6a4aaa43c2ed599b8e6b0532fce82cbe2b13197977b5178589fc889d0aaf",
+   "native_symbol": "_upl_page_present",
+   "evidence": "Call-free leaf of 20 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _upl_page_present after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It was unpaired and stubbed; APFS called it during the launchd load (boot k272c, \"original component called an unmapped kernel function\" from APFS 0xfffffff009ff56c8 after ubc_create_upl and ubc_upl_range_needed)."
+  },
+  {
+   "original": "0xfffffff00a2fb570",
+   "original_size": 32,
+   "original_sha256": "595cf12a0a698127a54555a2b90748ca8087920a83397e6087d4cb6ae6660188",
+   "native_symbol": "_upl_dirty_page",
+   "evidence": "Call-free leaf of 32 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _upl_dirty_page after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It the matcher had paired it by reference order with _upl_page_present (shifted by one)."
+  },
+  {
+   "original": "0xfffffff00a2fb590",
+   "original_size": 36,
+   "original_sha256": "4bb23365c7172ea50ea72362c225da99a8cd8f1c541814acf8c5c5e192d0e224",
+   "native_symbol": "_upl_valid_page",
+   "evidence": "Call-free leaf of 36 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _upl_valid_page after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It the matcher had paired it by reference order with _upl_dirty_page (shifted by one)."
+  },
+  {
+   "original": "0xfffffff00a734c9c",
+   "original_size": 52,
+   "original_sha256": "ada42286ff95c4a39d5adc297bf87c36779642fb77c2e203665a829977a62e5f",
+   "native_symbol": "_mbuf_get_unsent_data_bytes",
+   "evidence": "Call-free leaf of 52 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _mbuf_get_unsent_data_bytes after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It was unpaired."
+  },
+  {
+   "original": "0xfffffff00a734d08",
+   "original_size": 44,
+   "original_sha256": "fba9139428606f33238145b1c703d5bc3f16ee9ff30585433535a81f99b1ea2e",
+   "native_symbol": "_mbuf_pkt_new_flow",
+   "evidence": "Call-free leaf of 44 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _mbuf_pkt_new_flow after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It was unpaired."
+  },
+  {
+   "original": "0xfffffff00a734db4",
+   "original_size": 68,
+   "original_sha256": "da1cf7705182ccc1385aa3340853f22f4a9a797bfe80e3da1e70afdd658c430c",
+   "native_symbol": "_mbuf_set_timestamp",
+   "evidence": "Call-free leaf of 68 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _mbuf_set_timestamp after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It was unpaired."
+  },
+  {
+   "original": "0xfffffff00a7cf0b4",
+   "original_size": 56,
+   "original_sha256": "5e1411beb5aa7e87c6c8face84edef71ae20c727fe14f9f6576e05747ed78d77",
+   "native_symbol": "_kern_channel_get_service_class",
+   "evidence": "Call-free leaf of 56 bytes referenced by retained kexts; its bytes equal the native DEVELOPMENT _kern_channel_get_service_class after the native leading bti c, and no other native function has these bytes (leafchk.py, 2026-12-19). It was unpaired."
   }
  ],
  "data": [
