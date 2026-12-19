@@ -72,6 +72,11 @@ jobs:
           command -v nm strip clang
       - name: Build Turnip and the plugin (build_plugin ios27)
         timeout-minutes: 220
+        env:
+          # No machine outliner in the Rust bridge (std included): run 50547347874's outlined helper
+          # _OUTLINED_FUNCTION_38 tail-called through br x23, which rust-pac-rewrite.py cannot classify and refuses
+          # (fail-closed). Without outlining every indirect branch stays in its own function for the rewrite's checks.
+          RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
         run: |
           python3 - <<'PY'
           import importlib.util, sys
