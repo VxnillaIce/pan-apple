@@ -29,6 +29,7 @@ static IOService *activeGOPPresenter,*activeGOPNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+extern "C" void pandora_fbcon_stop(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
 volatile uint32_t native_legacy_gpu_fallbacks,native_legacy_gpu_last_status;
 static IOService *activeLegacyDisplay;
@@ -179,6 +180,7 @@ volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
 static uint64_t frameEpoch;
 void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy) {
     uint32_t n=native_legacy_frame_count;
+    if(n==0 && pandora_fbcon_stop)pandora_fbcon_stop();
     uint64_t now,frequency;
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(now));__asm__ volatile("mrs %0, cntfrq_el0":"=r"(frequency));
     if(!frameEpoch)frameEpoch=now;
@@ -210,6 +212,7 @@ extern "C" void native_legacy_swap_stage(unsigned stage) {
     const uint64_t now=probeNowUs();
     uint32_t total=swapEventCount;
     if(stage==0) {
+        if(total==0 && pandora_fbcon_stop)pandora_fbcon_stop();
         SwapEvent &e=swapEvents[total%64];e={now,0,0,total+1};swapEventCount=total+1;return;
     }
     uint32_t first=total>64?total-64:0;
@@ -277,6 +280,7 @@ volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_cop
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
+    if(native_legacy_copy_n==1 && pandora_fbcon_stop)pandora_fbcon_stop();
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
     if(native_legacy_copy_n<=32) {
         uint64_t frequency;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(frequency));
