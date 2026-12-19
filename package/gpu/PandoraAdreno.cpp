@@ -156,6 +156,11 @@ extern "C" void pandora_adreno_start(void)
   }
   accel->setProperty("MetalPluginName", "NativeAdrenoMetal");
   accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+  // UniXNU zzw-native-adreno-sandbox-grant.patch (in our kernel): the named processes open this service's user client
+  // past mac_iokit_check_open_service / mac_iokit_check_open. backboardd's original profile names no class of this
+  // driver (k276a: "IOUC AGXDeviceUserClient failed MACF in process pid 65, backboardd" on every 0x4147 open). Only the
+  // render server is named; newUserClient still serves type 0x4147 alone.
+  accel->setProperty("NativeSandboxGrantProcess", "backboardd");
   accel->setName("NativeAdrenoGpu");
   accel->registerService();   // the registry keeps it: published for the life of the system
   printf("PANDORA GPU UC: AGXAccelerator (IOAcceleratorES) registered on %s, plugin NativeAdrenoMetal, open type 0x4147\n",
