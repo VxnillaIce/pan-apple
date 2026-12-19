@@ -7,6 +7,8 @@ from collections import Counter
 import struct
 
 PAGE = 0x4000
+# Root names of native segments placed in their own mapping (Layout.moved).
+MOVED = {'__DATA_CONST': '__KDATA_CONST', '__DATA': '__KDATA'}
 MASK64 = (1 << 64) - 1
 
 
@@ -97,9 +99,20 @@ class Layout:
         self.mapped = {'__TEXT': min(self.segment('__TEXT')['size'], room // 0x1000 * 0x1000)}
         if used > self.mapped['__TEXT']:
             raise ValueError(f'No room for {used:#x} bytes in __PRELINK_TEXT: {self.mapped["__TEXT"]:#x} bytes of whole pages are free')
+        # Native __DATA_CONST and __DATA go where the original kernel's were, at the start of their roots, when they fit
+        # below the first retained kext. A smaller original kernel (iPhone12,1 24B156: 0xd8000 and 0x16c000 bytes there,
+        # against 0x124000 and 0x198000 native DEVELOPMENT bytes) leaves too little room; such a segment then gets its own
+        # mapping at the end of the collection, as __KLDDATA and __BOOTDATA do (named in MOVED, so the root names XNU looks
+        # up stay unique). __LASTDATA_CONST and the empty __PRELINK_DATA stay at the root starts in every case: XNU takes
+        # kext constants as everything after __LASTDATA_CONST, and kext data as everything after __PRELINK_DATA.
+        self.moved = {}
         const = self.roots['__DATA_CONST']
-        self.reserve('__DATA_CONST', const['va'])
-        self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
+        if self.room('__DATA_CONST', const['va']) >= align(self.segment('__DATA_CONST')['size']) + self.segment('__LASTDATA_CONST')['size']:
+            self.reserve('__DATA_CONST', const['va'])
+            self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
+        else:
+            self.reserve('__LASTDATA_CONST', const['va'])
+            self.moved['__DATA_CONST'] = MOVED['__DATA_CONST']
         # All native code follows selected kext code; XNU derives the kext-code
         # range from the start of native __TEXT_EXEC.
         code = self.roots['__TEXT_EXEC']
@@ -115,7 +128,10 @@ class Layout:
             raise ValueError('Native code would collide with collection data')
         self.roots.pop('__TEXT_BOOT_EXEC', None)
         code['size'] = code['filesize'] = code_end - code['va']
-        self.reserve('__DATA', self.roots['__DATA']['va'])
+        if self.room('__DATA', self.roots['__DATA']['va']) >= self.segment('__DATA')['size']:
+            self.reserve('__DATA', self.roots['__DATA']['va'])
+        else:
+            self.moved['__DATA'] = MOVED['__DATA']
         link = self.roots['__LINKEDIT']
         for name in ('__LINKINFO', '__LINKEDIT'):
             self.reserve(name, self.allocate(self.segment(name)['size']))
@@ -136,6 +152,12 @@ class Layout:
             self.reserve(name, address)
             self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,
                                     filesize=segment['size'])
+        for name, root_name in self.moved.items():
+            segment = self.segment(name)
+            address = self.allocate(segment['size'])
+            self.reserve(name, address)
+            self.roots[root_name] = dict(segment, name=root_name, source=name, va=address,
+                                         fileoff=address-cache.base, filesize=segment['size'])
         # Zero-sized markers have distinct semantics even when their old
         # addresses alias a real segment. Relocate them by section ordinal.
         for segment in native.segments:
@@ -143,7 +165,10 @@ class Layout:
                 continue
             if segment['size']:
                 raise ValueError(f'Unclassified native segment {segment["name"]}')
-            address = self.end('__DATA') if segment['name'] == '__PRELINK_DATA' else self.end('__KLD')
+            if segment['name'] == '__PRELINK_DATA':
+                address = self.roots['__DATA']['va'] if '__DATA' in self.moved else self.end('__DATA')
+            else:
+                address = self.end('__KLD')
             self.reserve(segment['name'], address)
         self.size = self.cursor
         self.validate()
