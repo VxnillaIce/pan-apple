@@ -45,16 +45,16 @@ jobs:
           x=/Applications/Xcode_26.6.app; [ -d "$x" ] || x=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
           echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"; echo "using $x"
       - name: Install host tools
-        # glslang (glslangValidator), bison >= 3.7 and LLVM 23.1.7's llvm-as / llvm-objcopy from conda-forge's osx-64
+        # glslang (glslangValidator), shaderc (glslc) and spirv-tools (spirv-val) for the smoke shaders, bison >= 3.7 and LLVM 23.1.7's llvm-as / llvm-objcopy from conda-forge's osx-64
         # builds (Homebrew has no Intel bottles of LLVM). Only those programs are linked onto PATH, so Xcode's clang, nm
         # and strip stay the ones the build finds.
         timeout-minutes: 30
         run: |
           curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP" bin/micromamba
           "$RUNNER_TEMP/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$HOME/gpu" -c conda-forge \
-            glslang bison m4 llvm-tools=23.1.7
+            glslang shaderc spirv-tools bison m4 llvm-tools=23.1.7
           mkdir -p "$HOME/gputools/bin"
-          for tool in glslangValidator bison m4 llvm-as llvm-objcopy llvm-nm; do
+          for tool in glslangValidator glslc spirv-val bison m4 llvm-as llvm-objcopy llvm-nm; do
             ln -sfn "$HOME/gpu/bin/$tool" "$HOME/gputools/bin/$tool"
           done
           echo "$HOME/gputools/bin" >> "$GITHUB_PATH"
@@ -67,7 +67,7 @@ jobs:
       - name: Toolchain
         run: |
           sw_vers; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
-          glslangValidator --version | head -n 1; bison --version | head -n 1; llvm-as --version | head -n 2
+          glslangValidator --version | head -n 1; glslc --version | head -n 1; spirv-val --version | head -n 1; bison --version | head -n 1; llvm-as --version | head -n 2
           cargo +1.98.0 --version; rustc +1.98.0 --version
           command -v nm strip clang
       - name: Build Turnip and the plugin (build_plugin ios27)
