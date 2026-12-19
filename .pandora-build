@@ -44,3 +44,4 @@
 2026-12-19T19:39:16Z device d407d40 (k274a: GPU G1 link fix)
 2026-12-19T20:01:47Z device f2ec72f (k274b: zap carveout word copy)
 2026-12-19T20:35:12Z device 22d81a3 (k275a: GPU levels 13-15, G2a)
+2026-12-19T20:48:05Z device da5cb9b (k275b: GPU G2a + G2b user client)
