@@ -761,6 +761,13 @@
    "evidence": "Kext GOT alignment: 2 pointer slot(s) of com.apple.iokit.IOGPUFamily, com.apple.iokit.IOSurface that reach this address sit, between equal-matched neighbours, at the aligned position of 24A446 slots whose target 24A446 pairs with __ZN18IOMemoryDescriptor15getDescriptorIDEv (fileset-24A446-v53-symbols.json and the iPhone18,1 24A446 pairing map (kernelcache 349c4692...)); all agree. Ported by port_fixture GOT bridge. 24A446 functions carry a BTI landing pad (bti c) that the A13 build lacks, so the 24A446 bodies are 4 bytes longer."
   },
   {
+   "original": "0xfffffff00a953b74",
+   "original_size": 12,
+   "original_sha256": "0ed4c60a1f7f604c68436cae2abfeb4e1c93ea158af8c97b9ee59b92dc389cdb",
+   "native_symbol": "__ZN18IOMemoryDescriptor9setVMTagsEjj",
+   "evidence": "strh w1,[x0,#0x30]; strh w2,[x0,#0x32]; ret: word for word the 24A446 IOMemoryDescriptor::setVMTags(unsigned, unsigned) (0xfffffe000b34e698, after its bti c), which stores kernelTag and userTag. Same neighbour order in both kernelcaches: setContext, getDescriptorID, setVMTags, IOGeneralMemoryDescriptor::setOwnership, IOMemoryDescriptor::setOwnership. IOGPUFamily reaches it through its GOT. Source: iokit/Kernel/IOMemoryDescriptor.cpp setVMTags."
+  },
+  {
    "original": "0xfffffff00a95465c",
    "original_size": 40,
    "original_sha256": "0d4601a9f23bd479a717defddc3d2bf2056f20f328b84bcc89549a91d201cc32",
