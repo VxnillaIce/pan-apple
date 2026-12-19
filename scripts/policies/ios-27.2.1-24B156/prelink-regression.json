@@ -1,6 +1,6 @@
 {
   "kernelcache_sha256": "31bfa6e44934c0cfce3a1633eab90f27555cb285b6f417402965bcf8eca07a9e",
-  "description": "Remaining unresolved references of the iPhone12,1 24B156 pandora baseline (native 6204eb10... from CI run 50401384490, XnuPrelink fixture 8cffd20). 13 of the 14 stubs correspond to functions the 24A446 baseline also stubs; the extra one is a 20-byte APFS helper whose GOT slot does not align. This bounds regressions, not runtime qualification.",
+  "description": "Remaining unresolved references of the iPhone12,1 24B156 pandora baseline (XnuPrelink fixture e1eef29, native 00485ad5... from CI run 50458125009). All 13 stubs correspond to functions the 24A446 baseline also stubs; the former extra APFS stub (0xfffffff00a2f4950) is _upl_page_present, now reviewed. This bounds regressions, not runtime qualification; mispairings are checked separately (exported-symbol and leaf-byte checks).",
   "required_original_branches": [],
   "missing": {
     "com.apple.driver.AppleARMWatchdogTimer": {
@@ -21,9 +21,6 @@
     "com.apple.driver.ApplePMGR": {
       "0xfffffff00a22933c": 1,
       "0xfffffff00a229634": 1
-    },
-    "com.apple.filesystems.apfs": {
-      "0xfffffff00a2f4950": 1
     },
     "com.apple.iokit.IOCryptoAcceleratorFamily": {
       "0xfffffff00a36cda0": 1
