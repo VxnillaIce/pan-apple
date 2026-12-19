@@ -20,3 +20,4 @@
 2026-12-08T20:42:36Z device c041c49 (display: all absent hooks)
 2026-12-08T21:00:17Z device 0921f3f (display: absent hooks folded at compile time)
 2026-12-18T19:21:28Z device 406d032 (iOS 27.2.1 24B156: iPhone12,1 system, profile ios-27.2.1-24B156)
+2026-12-19T06:39:39Z device 69a665c (storage: pinned userdata images, 24B156 root hashes)
