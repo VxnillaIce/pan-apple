@@ -16,7 +16,7 @@
 //
 // pandora_adreno_start (from pandora_storage_start, after pandora_gpu_init): with boot-arg pandora_gpu_metal=1 it loads
 // IOGPUFamily, registers both classes and publishes one AGXAccelerator on the platform expert; otherwise nothing. Opens are
-// refused until the GPU driver's level 14 has run (pandora_gpu=14 or more). No interrupt yet: fence waits poll.
+// refused until the GPU driver's level 14 has run (pandora_gpu=14 or more). With k280 the GPU's interrupt wakes fence waits (pandora_gpu_irq_attach).
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -41,6 +41,12 @@ void pandora_gpu_close(int client);
 uint32_t pandora_gpu_chip_id(void);
 extern void (*volatile pandora_gpu_release_ref_hook)(void *ref);
 void proc_selfname(char *buf, int size);
+// k280: the GPU's interrupt (pandora_gpu.c) through UniXNU ArmCpu's GICv3 SPI interface (drivers/ArmCpu, in the kernel).
+int pandora_gpu_irq(void);
+void pandora_gpu_irq_attach(int (*enable)(void));
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
+                           uint64_t *router);
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 }
 
 namespace {
@@ -56,6 +62,28 @@ void releaseRef(void *ref)
     md->complete();
     md->release();
   }
+}
+
+// The Adreno 840's line: DT kgsl_3d0_irq, SPI 300 (GIC INTID 332), level (docs/GPU_PORT_MAP.md, from the phone's device tree).
+constexpr uint32_t kGpuIntid = 332;
+
+// Primary interrupt context, before the EOI: pandora_gpu_irq clears the GPU's interrupt status (the level source) and wakes
+// the fence waiters; after 64 interrupts in a row with nothing in the status it asks for the line to be masked.
+void gpuInterrupt(void *)
+{
+  if (pandora_gpu_irq() != 0) armcpu_spi_mask(kGpuIntid, true);
+}
+
+// Called by pandora_gpu.c once the GPU is up (gpu_irq_start): route the line to the boot CPU and enable it.
+int gpuInterruptEnable(void)
+{
+  uint32_t readback = 0;
+  uint64_t router = 0;
+  const IOReturn status = armcpu_spi_attach(kGpuIntid, false, gpuInterrupt, nullptr, &readback, &router);
+  printf("PANDORA GPU UC: interrupt INTID %u attach -> %#x (readback %#x: group1 %u enabled %u edge %u priority %#x; "
+         "router %#llx)\n", kGpuIntid, status, readback, readback & 1, (readback >> 1) & 1, (readback >> 2) & 1,
+         (readback >> 8) & 0xff, router);
+  return status == kIOReturnSuccess ? 0 : (int)status;
 }
 }  // namespace
 
@@ -178,6 +206,8 @@ extern "C" void pandora_adreno_start(void)
   accel->setProperty("NativeSandboxGrantProcess", "backboardd");
   accel->setName("NativeAdrenoGpu");
   accel->registerService();   // the registry keeps it: published for the life of the system
+  // k280: fence waits sleep until the GPU's interrupt (boot-arg pandora_gpu_irq=0 keeps the polling).
+  pandora_gpu_irq_attach(gpuInterruptEnable);
   printf("PANDORA GPU UC: AGXAccelerator (IOAcceleratorES) registered on %s, plugin NativeAdrenoMetal, open type 0x4147\n",
          platform->getName());
 }

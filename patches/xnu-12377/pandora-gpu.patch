@@ -19,7 +19,7 @@ diff --git a/osfmk/arm64/pandora_gpu.c b/osfmk/arm64/pandora_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_gpu.c
-@@ -0,0 +1,3625 @@
+@@ -0,0 +1,3630 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) Adreno 840 driver for the iOS 27 kernel (docs/PANDORA_IOS27_PLAN.md, stage 5):
 + * the iOS 16 driver (pan-apple out/bt56/xnu bsd/dev/pandora_gpu.c at its last state), unchanged in its hardware steps.
@@ -2412,7 +2412,7 @@ new file mode 100644
 +static int gpu_fence_chan;
 +static bool gpu_irq_on;                          /* waiters sleep on gpu_fence_chan */
 +static int gpu_irq_state;                        /* 0 none, 1 starting, 2 on, 3 off (refused or given up) */
-+static void (*gpu_irq_enable)(void);             /* PandoraAdrenoGpu.cpp: enable the event source */
++static int (*gpu_irq_enable)(void);              /* PandoraAdreno.cpp: attach and enable the line; 0 on success */
 +static uint64_t gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_wait_sleeps, gpu_wait_missed;
 +static uint32_t gpu_irq_other, gpu_irq_empty_run;
 +
@@ -2458,16 +2458,21 @@ new file mode 100644
 +	}
 +	const uint32_t stale = gr(RBBM_INT_0_STATUS);
 +	gw(RBBM_INT_CLEAR_CMD, stale);
-+	gpu_irq_enable();
++	const int refused = gpu_irq_enable();
++	if (refused) {
++		gpu_irq_state = 3;
++		printf("PANDORA GPU: interrupt not attached (%#x): fence waits poll\n", refused);
++		return;
++	}
 +	__atomic_store_n(&gpu_irq_on, true, __ATOMIC_RELEASE);
 +	gpu_irq_state = 2;
 +	printf("PANDORA GPU: interrupt on (stale status %08x cleared): fence waits sleep until the GPU's interrupt\n", stale);
 +}
 +
-+/* PandoraAdrenoGpu.cpp: its event source exists (still disabled); ENABLE turns the line on. */
-+void pandora_gpu_irq_attach(void (*enable)(void));
++/* PandoraAdreno.cpp: ENABLE attaches and enables the line once the GPU is up (0 on success). */
++void pandora_gpu_irq_attach(int (*enable)(void));
 +void
-+pandora_gpu_irq_attach(void (*enable)(void))
++pandora_gpu_irq_attach(int (*enable)(void))
 +{
 +	gpu_irq_enable = enable;
 +	gpu_irq_start();
