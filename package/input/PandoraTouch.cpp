@@ -15,7 +15,8 @@
 //   - Personality: PaganiInput's (HidEvents.h), Apple's IOHIDEventDriver on IOHIDInterface for usage 13/4 with Built-In,
 //     DisplayIntegrated and DigitizerCollectionDispatch, narrowed to this Product and Transport.
 //   - Screen: the loader reports a centred 1206 x 2622 rectangle of the panel (build-image.py --screen, k272z), so a panel
-//     pixel maps to x - 7, y - 17 there, then to 0..32767.
+//     pixel maps to x - 7, y - 17 there, then to 0..32767. Since k297 the display pipes scale that rectangle to the whole
+//     panel (pandora_dpu_filled): a panel pixel then maps over the whole panel to 0..32767.
 // Edge-origin marks (system swipes from the edges): the personality names PandoraTouchDriver (PandoraTouchDriver.cpp),
 // a subclass of the original IOHIDEventDriver that adds kIOHIDDigitizerEventFromEdgeTip; Apple's IOHIDEventDriver if it
 // could not be registered (or pandora_touch_edge=0).
@@ -43,6 +44,9 @@ extern "C" void pandora_touch_hid_start(void);
 extern "C" bool pandora_touch_driver_register(void);  // PandoraTouchDriver.cpp
 // osfmk/arm64/pandora_touch.c
 extern "C" void (*volatile pandora_touch_sink)(int finger, int down, int x, int y);
+// k297 (pandora-dpu-fill.patch, pexpert/arm/pe_serial.c): 1 once the display pipes scale the screen to the whole panel;
+// a panel pixel then maps to the screen over the whole panel, not offset by the centred rectangle.
+extern "C" volatile int pandora_dpu_filled;
 
 namespace {
 constexpr unsigned kContacts = 10;
@@ -150,8 +154,13 @@ class PandoraTouch : public IOHIDDevice {
     const bool was = c.active;
     c.active = down != 0;
     if (down) {
-      c.x = scale(x, kOffsetX, kScreenW);
-      c.y = scale(y, kOffsetY, kScreenH);
+      if (pandora_dpu_filled) {
+        c.x = scale(x, 0, kPanelW);
+        c.y = scale(y, 0, kPanelH);
+      } else {
+        c.x = scale(x, kOffsetX, kScreenW);
+        c.y = scale(y, kOffsetY, kScreenH);
+      }
     }
     const IOReturn rc = self->sendFrame();
     if (was != c.active && self->logged < 200) {

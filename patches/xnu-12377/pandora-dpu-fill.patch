@@ -1,0 +1,178 @@
+# Pandora k297: the reported 1206x2622 screen scaled to the whole 1220x2656 panel by the display pipes (VIG0/VIG1 QSEED3,
+# iOS 16 0217's scaler setup without the SMMU part), once at iOS's first frame; pandora_dpu_filled for touch.
+# Boot-arg pandora_dpu_fill=0: centred with black borders as before.
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 52b1bba..b606476 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -148,6 +148,162 @@ static char fbcon_line[160];
+ static uint32_t fbcon_line_len;
+ static volatile bool fbcon_stopped;
+ 
++/*
++ * Pandora k297: the reported screen scaled to the whole panel by the display's own pipes (iOS 16 0217's QSEED3 setup,
++ * without its SMMU part). The loader reports a centred SCREEN_W x SCREEN_H rectangle of the 1220x2656 panel memory
++ * (1206x2622, the iPhone 18 Pro) and paints black around it; iOS draws into that rectangle. Here the two pipes that
++ * show the panel memory (CTL0 -> VIG0 for panel x 0-609, VIG1 for x 610-1219, ABL setup) keep reading it at the
++ * same physical address, but take only the rectangle (SRC_XY) and scale it to their half of the panel with the
++ * bilinear QSEED3 scaler (no LUT), as mainline dpu_hw_sspp_v13.c / dpu_plane.c program them, then CTL0 FLUSH;
++ * command mode with autorefresh latches it at the next frame. Done once, when iOS shows its first frame (here, from
++ * pandora_fbcon_stop), so the boot console is not cropped. Anything unexpected in the pipes leaves them alone.
++ * pandora_dpu_filled tells the touch transport (package/input/PandoraTouch.cpp) to map the whole panel to the screen.
++ * Boot-arg pandora_dpu_fill=0: centred with black borders, as before.
++ */
++#define PDF_MDSS_PA     0x09800000u
++#define PDF_MDSS_LEN    0x001c8800u
++#define PDF_MDP         0x1000u
++#define PDF_CTL0_FLUSH  (PDF_MDP + 0x1f000u + 0x18u)
++#define PDF_CTL0_FETCH  (PDF_MDP + 0x1f000u + 0xfcu)
++#define PDF_FLUSH       ((1u << 0) | (1u << 1) | (1u << 17))     /* VIG0, VIG1, CTL */
++#define PDF_PANEL_W     1220u
++#define PDF_HALF_W      610u
++#define PDF_PANEL_H     2656u
++/* REC0 block (pipe + 0x1000) and QSEED3 (pipe + 0x2000) registers */
++#define PDF_OP_MODE     0x08u
++#define PDF_SRC_SIZE    0x14u
++#define PDF_SRC_XY      0x18u
++#define PDF_OUT_SIZE    0x1cu
++#define PDF_OUT_XY      0x20u
++#define PDF_PIX_EXT_LR  0x24u
++#define PDF_PIX_EXT_TB  0x28u
++#define PDF_PIX_LR_ODX  0x40u
++#define PDF_PIX_TB_ODX  0x44u
++#define PDF_SRC0_ADDR   0x4cu
++#define PDF_YSTRIDE0    0x5cu
++#define PDF_Q_OP_MODE   0x04u
++#define PDF_Q_STEP_Y_H  0x10u
++#define PDF_Q_STEP_Y_V  0x14u
++#define PDF_Q_STEP_UV_H 0x18u
++#define PDF_Q_STEP_UV_V 0x1cu
++#define PDF_Q_PRELOAD   0x20u
++#define PDF_Q_SRC_SIZE  0x40u
++#define PDF_Q_SRC_UV    0x44u
++#define PDF_Q_DST_SIZE  0x48u
++#define PDF_Q_INIT_Y_H  0x90u
++#define PDF_Q_INIT_Y_V  0x94u
++#define PDF_Q_INIT_UV_H 0x98u
++#define PDF_Q_INIT_UV_V 0x9cu
++
++extern PE_state_t PE_state;
++volatile int pandora_dpu_filled;
++static bool pandora_dpu_fill_tried;
++
++static inline void
++pdf_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static inline uint32_t
++pdf_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static void
++pandora_dpu_fill(void)
++{
++	if (pandora_dpu_fill_tried) {
++		return;
++	}
++	pandora_dpu_fill_tried = true;
++	uint32_t on = 1;
++	PE_parse_boot_argn("pandora_dpu_fill", &on, sizeof(on));
++	const uint32_t w = (uint32_t)PE_state.video.v_width, h = (uint32_t)PE_state.video.v_height;
++	if (!on || w == 0 || h == 0 || (w >= PDF_PANEL_W && h >= PDF_PANEL_H)) {
++		printf("PANDORA DPU FILL: off (pandora_dpu_fill=%u, screen %ux%u)\n", on, w, h);
++		return;
++	}
++	if (w > PDF_PANEL_W || h > PDF_PANEL_H || w < 4 || ((PDF_PANEL_W - w) & 1) || ((PDF_PANEL_H - h) & 1)) {
++		printf("PANDORA DPU FILL: screen %ux%u does not fit the panel centred: left as is\n", w, h);
++		return;
++	}
++	const vm_offset_t dpu = ml_io_map(PDF_MDSS_PA, PDF_MDSS_LEN);
++	if (!dpu) {
++		printf("PANDORA DPU FILL: cannot map the display registers\n");
++		return;
++	}
++	const uint32_t pipe[2] = { PDF_MDP + 0x2b000u, PDF_MDP + 0x34000u };       /* VIG0, VIG1 */
++	const uint32_t a0 = pdf_rd(dpu, pipe[0] + 0x1000u + PDF_SRC0_ADDR), a1 = pdf_rd(dpu, pipe[1] + 0x1000u + PDF_SRC0_ADDR);
++	const uint32_t s0 = pdf_rd(dpu, pipe[0] + 0x1000u + PDF_YSTRIDE0) & 0xffff, s1 = pdf_rd(dpu, pipe[1] + 0x1000u + PDF_YSTRIDE0) & 0xffff;
++	const uint32_t z0 = pdf_rd(dpu, pipe[0] + 0x1000u + PDF_SRC_SIZE), z1 = pdf_rd(dpu, pipe[1] + 0x1000u + PDF_SRC_SIZE);
++	const uint32_t fetch = pdf_rd(dpu, PDF_CTL0_FETCH);
++	printf("PANDORA DPU FILL: before: ctl0 fetch %08x; vig0 addr %08x stride %u size %08x xy %08x out %08x@%08x op %08x q %08x; "
++	    "vig1 addr %08x stride %u size %08x xy %08x out %08x@%08x op %08x q %08x\n", fetch,
++	    a0, s0, z0, pdf_rd(dpu, pipe[0] + 0x1000u + PDF_SRC_XY), pdf_rd(dpu, pipe[0] + 0x1000u + PDF_OUT_SIZE),
++	    pdf_rd(dpu, pipe[0] + 0x1000u + PDF_OUT_XY), pdf_rd(dpu, pipe[0] + 0x1000u + PDF_OP_MODE), pdf_rd(dpu, pipe[0] + 0x2000u + PDF_Q_OP_MODE),
++	    a1, s1, z1, pdf_rd(dpu, pipe[1] + 0x1000u + PDF_SRC_XY), pdf_rd(dpu, pipe[1] + 0x1000u + PDF_OUT_SIZE),
++	    pdf_rd(dpu, pipe[1] + 0x1000u + PDF_OUT_XY), pdf_rd(dpu, pipe[1] + 0x1000u + PDF_OP_MODE), pdf_rd(dpu, pipe[1] + 0x2000u + PDF_Q_OP_MODE));
++	/* The ABL's setup, as on iOS 16 (0217): both pipes on CTL0, one address, panel stride, unscaled halves. */
++	if ((fetch & 0x30000u) != 0x30000u || a0 == 0 || a0 != a1 || s0 != PDF_PANEL_W * 4 || s1 != s0 ||
++	    z0 != ((PDF_PANEL_H << 16) | PDF_HALF_W) || z1 != z0) {
++		printf("PANDORA DPU FILL: pipes not as expected: left as is\n");
++		return;
++	}
++	for (unsigned i = 0; i < 250 && (pdf_rd(dpu, PDF_CTL0_FLUSH) & PDF_FLUSH); i++) {
++		delay(100);
++	}
++	if (pdf_rd(dpu, PDF_CTL0_FLUSH) & PDF_FLUSH) {
++		printf("PANDORA DPU FILL: CTL0 flush still pending: left as is\n");
++		return;
++	}
++	const uint32_t x0 = (PDF_PANEL_W - w) / 2, y0 = (PDF_PANEL_H - h) / 2, half = w / 2;
++	for (unsigned p = 0; p < 2; p++) {
++		const uint32_t r = pipe[p] + 0x1000u, q = pipe[p] + 0x2000u;
++		const uint32_t sx = p ? half : 0, sw = p ? w - half : half;
++		const uint32_t sh = (uint32_t)(((uint64_t)sw << 21) / PDF_HALF_W), sv = (uint32_t)(((uint64_t)h << 21) / PDF_PANEL_H);
++		const uint32_t op = pdf_rd(dpu, r + PDF_OP_MODE);
++		pdf_wr(dpu, r + PDF_SRC_SIZE, (h << 16) | sw);
++		pdf_wr(dpu, r + PDF_SRC_XY, (y0 << 16) | (x0 + sx));
++		pdf_wr(dpu, r + PDF_OUT_SIZE, (PDF_PANEL_H << 16) | PDF_HALF_W);
++		pdf_wr(dpu, r + PDF_OUT_XY, p ? PDF_HALF_W : 0);
++		pdf_wr(dpu, r + PDF_PIX_EXT_LR, 0);
++		pdf_wr(dpu, r + PDF_PIX_EXT_TB, 0);
++		pdf_wr(dpu, r + PDF_PIX_LR_ODX, 0);
++		pdf_wr(dpu, r + PDF_PIX_TB_ODX, 0);
++		pdf_wr(dpu, r + PDF_OP_MODE, op | (1u << 31));                        /* SW pixel extension override */
++		pdf_wr(dpu, q + PDF_Q_INIT_Y_H, 0);
++		pdf_wr(dpu, q + PDF_Q_INIT_Y_V, 0);
++		pdf_wr(dpu, q + PDF_Q_INIT_UV_H, 0);
++		pdf_wr(dpu, q + PDF_Q_INIT_UV_V, 0);
++		pdf_wr(dpu, q + PDF_Q_STEP_Y_H, sh & 0xffffff);
++		pdf_wr(dpu, q + PDF_Q_STEP_Y_V, sv & 0xffffff);
++		pdf_wr(dpu, q + PDF_Q_STEP_UV_H, sh & 0xffffff);
++		pdf_wr(dpu, q + PDF_Q_STEP_UV_V, sv & 0xffffff);
++		pdf_wr(dpu, q + PDF_Q_PRELOAD, 4u | (2u << 8) | (4u << 16) | (2u << 24));
++		pdf_wr(dpu, q + PDF_Q_SRC_SIZE, sw | (h << 16));
++		pdf_wr(dpu, q + PDF_Q_SRC_UV, sw | (h << 16));
++		pdf_wr(dpu, q + PDF_Q_DST_SIZE, PDF_HALF_W | (PDF_PANEL_H << 16));
++		/* enable, Y/RGB filter bilinear (3), blend, non-DX format, alpha bilinear (1) */
++		pdf_wr(dpu, q + PDF_Q_OP_MODE, 1u | (3u << 16) | (1u << 31) | (1u << 14) | (1u << 10) | (1u << 29));
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	pdf_wr(dpu, PDF_CTL0_FLUSH, PDF_FLUSH);
++	pandora_dpu_filled = 1;
++	bool taken = false;
++	for (unsigned i = 0; i < 250; i++) {
++		if (!(pdf_rd(dpu, PDF_CTL0_FLUSH) & PDF_FLUSH)) {
++			taken = true;
++			break;
++		}
++		delay(100);
++	}
++	printf("PANDORA DPU FILL: screen %ux%u at +%u,+%u scaled to the %ux%u panel (QSEED3 bilinear, steps %#x/%#x), flush %s\n",
++	    w, h, x0, y0, PDF_PANEL_W, PDF_PANEL_H, (unsigned)(((uint64_t)half << 21) / PDF_HALF_W),
++	    (unsigned)(((uint64_t)h << 21) / PDF_PANEL_H), taken ? "taken" : "NOT taken in 25 ms");
++}
++
+ void pandora_fbcon_stop(void);
+ void
+ pandora_fbcon_stop(void)
+@@ -157,6 +313,7 @@ pandora_fbcon_stop(void)
+ 	if (!keep) {
+ 		fbcon_stopped = true;
+ 	}
++	pandora_dpu_fill();
+ }
+ 
+ static void
