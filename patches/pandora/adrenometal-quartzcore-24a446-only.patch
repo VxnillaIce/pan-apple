@@ -1,5 +1,5 @@
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index eb6395a..9ce6613 100644
+index eb6395a..e9ad570 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
 @@ -639,7 +639,14 @@ static id deviceForPort(unsigned port) {
@@ -18,3 +18,20 @@ index eb6395a..9ce6613 100644
              const uintptr_t slide = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer) - 0x1846dce88;
              const float one = 1.0f, never = 1e30f;
              gpu->mark(writeTask(0x1e7021014 + slide, &one, sizeof one) ? 0x6E01 : 0x6EF1);
+@@ -742,6 +749,16 @@ static id deviceForPort(unsigned port) {
+             char text[64];
+             snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());
+             streamText(*gpu, text);
++            // Pandora: the reason after the first 40 characters (the runtime's refusals: floor or device creation), in lines of 59
++            // characters, at most 12 lines ("PUB+" then the text).
++            {
++                const char *rest = nmb_last_error();
++                const size_t total = strlen(rest);
++                for (size_t at = 40, line = 0; at < total && line < 12; at += 59, ++line) {
++                    snprintf(text, sizeof text, "PUB+%.59s", rest + at);
++                    streamText(*gpu, text);
++                }
++            }
+             return nil;
+         }
+         gpu->mark(0x6802);
