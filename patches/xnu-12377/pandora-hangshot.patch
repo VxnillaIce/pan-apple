@@ -1,5 +1,5 @@
 Pandora hang reporter (k302 diagnostic, look-only): boot-arg pandora_hang=NAME[,NAME] takes kcdata stackshots of
-those processes (wait owners, user/kernel frames, load info) at 20/60/150 s and prints them as hex for offline decoding.
+those processes (wait owners, user/kernel frames, load info) at 20/60/150 s, names the processes owning the threads they wait on, and prints the kcdata as hex.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
 index 60d8aa6..866b231 100644
@@ -32,10 +32,10 @@ index 52e4188..531da9a 100644
  
 diff --git a/bsd/kern/pandora_hang.c b/bsd/kern/pandora_hang.c
 new file mode 100755
-index 0000000..3e4e2a1
+index 0000000..c82ebfd
 --- /dev/null
 +++ b/bsd/kern/pandora_hang.c
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,223 @@
 +/*
 + * Pandora hang reporter (look-only diagnostic; off unless boot-arg pandora_hang=NAME[,NAME...]).
 + *
@@ -43,7 +43,9 @@ index 0000000..3e4e2a1
 + * kernel console. For each process whose name is listed, this thread takes a kcdata stackshot of that one pid
 + * (stack_snapshot_from_kernel, the spindump path: thread wait info with the owning pid, user and kernel frames, image
 + * load info) at 20 s, 60 s and 150 s after it is first seen, and prints the raw kcdata in hex lines
-+ * "PANDORA HANGSHOT <shot> <offset>: <hex>" for offline decoding. Nothing is changed in the target.
++ * "PANDORA HANGSHOT <shot> <offset>: <hex>" for offline decoding. Wait owners and turnstile inheritors that are
++ * thread ids of other processes are looked up (task_findtid over all processes) and printed as
++ * "PANDORA HANG: shot N owner tid T = name[pid]". Nothing is changed in the target.
 + */
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -52,6 +54,9 @@ index 0000000..3e4e2a1
 +#include <kern/thread.h>
 +#include <kern/clock.h>
 +#include <kern/kalloc.h>
++#include <kern/task.h>
++#include <kern/kcdata.h>
++#include <sys/proc_private.h>
 +#include <pexpert/pexpert.h>
 +
 +void pandora_hang_start(void);
@@ -64,6 +69,78 @@ index 0000000..3e4e2a1
 +static char ph_names[128];
 +static int ph_found_pid;
 +static const uint32_t ph_ages[] = { 20, 60, 150 };
++
++#define PH_MAX_TIDS     32u
++static uint64_t ph_tids[PH_MAX_TIDS];
++static uint32_t ph_ntids;
++static uint32_t ph_shot;
++
++static void
++ph_add_tid(uint64_t v)
++{
++	if (v == 0 || v >= UINT64_MAX - 16 || v == thread_tid(current_thread()) || ph_ntids >= PH_MAX_TIDS) {
++		return;
++	}
++	for (uint32_t i = 0; i < ph_ntids; i++) {
++		if (ph_tids[i] == v) {
++			return;
++		}
++	}
++	ph_tids[ph_ntids++] = v;
++}
++
++/* Wait owners (thread_waitinfo_v2.owner, offset 0) and turnstile contexts (turnstileinfo_v2, offset 8). */
++static void
++ph_collect_owners(const uint8_t *buf, uint32_t bytes)
++{
++	uint32_t off = 0;
++	ph_ntids = 0;
++	while (off + 16 <= bytes) {
++		uint32_t type, size;
++		uint64_t flags;
++		memcpy(&type, buf + off, sizeof(type));
++		memcpy(&size, buf + off + 4, sizeof(size));
++		memcpy(&flags, buf + off + 8, sizeof(flags));
++		off += 16;
++		if (type == KCDATA_TYPE_BUFFER_END || size > bytes - off) {
++			break;
++		}
++		uint32_t elem = type, count = 1, pad = 0;
++		if ((type & ~0xfu) == KCDATA_TYPE_ARRAY_PAD0) {
++			elem = (uint32_t)(flags >> 32);
++			count = (uint32_t)flags;
++			pad = type & 0xfu;
++		}
++		if (count > 0 && size >= pad &&
++		    (elem == STACKSHOT_KCTYPE_THREAD_WAITINFO || elem == STACKSHOT_KCTYPE_THREAD_TURNSTILEINFO)) {
++			uint32_t esz = (size - pad) / count;
++			uint32_t field = elem == STACKSHOT_KCTYPE_THREAD_WAITINFO ? 0u : 8u;
++			for (uint32_t i = 0; i < count && field + 8 <= esz; i++) {
++				uint64_t v;
++				memcpy(&v, buf + off + i * esz + field, sizeof(v));
++				ph_add_tid(v);
++			}
++		}
++		off += size;
++	}
++}
++
++static int
++ph_resolve_callout(proc_t p, __unused void *arg)
++{
++	task_t task = proc_task(p);
++	if (task == TASK_NULL) {
++		return PROC_RETURNED;
++	}
++	for (uint32_t i = 0; i < ph_ntids; i++) {
++		thread_t th = task_findtid(task, ph_tids[i]);
++		if (th != THREAD_NULL) {
++			printf("PANDORA HANG: shot %u owner tid %llu = %s[%d]\n", ph_shot, ph_tids[i], proc_best_name(p), proc_pid(p));
++			thread_deallocate(th);
++		}
++	}
++	return PROC_RETURNED;
++}
 +
 +static bool
 +ph_name_listed(const char *name)
@@ -158,6 +235,10 @@ index 0000000..3e4e2a1
 +		printf("PANDORA HANG: shot %u pid %d age %llu s: kr %d, %u bytes\n", shots, pid,
 +		    (now_ns - seen_ns) / NSEC_PER_SEC, kr, bytes);
 +		if (kr == KERN_SUCCESS && bytes > 0 && bytes <= PH_BUF_SIZE) {
++			ph_shot = shots;
++			ph_collect_owners(buf, bytes);
++			printf("PANDORA HANG: shot %u has %u candidate owner tids\n", shots, ph_ntids);
++			proc_iterate(PROC_ALLPROCLIST, ph_resolve_callout, NULL, NULL, NULL);
 +			ph_dump(shots, pid, buf, bytes);
 +		}
 +		kfree_data(buf, PH_BUF_SIZE);
