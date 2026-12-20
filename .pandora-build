@@ -58,3 +58,4 @@
 2026-12-20T10:11:00Z device 1d4043a (k286 static log DMA)
 2026-12-20T10:39:02Z device 5c40839 (k287 online CPU count)
 2026-12-20T11:07:59Z device 44b8dca (k288 per-core counters)
+2026-12-20T11:40:25Z device d4b585b (k289 panic cpu state)
