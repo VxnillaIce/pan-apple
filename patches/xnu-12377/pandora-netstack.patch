@@ -1,0 +1,170 @@
+Pandora IONetworkStack stand-in (k304, boot-arg pandora_netstack=1; iOS 16 0232 + 0260): a service configd's
+InterfaceNamer can open so it reports the registry quiet; no radio or interface, naming refused (unsupported).
+Registered once IOResources is in the service plane (thread-call retry every 0.5 s, at most 60).
+
+diff --git a/bsd/kern/pandora_hang.c b/bsd/kern/pandora_hang.c
+index 5e23766..02f1b2e 100755
+--- a/bsd/kern/pandora_hang.c
++++ b/bsd/kern/pandora_hang.c
+@@ -26,6 +26,8 @@ void pandora_hang_start(void);
+ void pandora_iokit_busy_dump(unsigned int shot);
+ /* iokit/Kernel/PandoraIOBusy.cpp: publish IONVRAM for the volatile IODTNVRAM (boot-arg pandora_nvram=1, k304). */
+ void pandora_nvram_publish(void);
++/* iokit/Kernel/PandoraIOBusy.cpp: IONetworkStack stand-in for InterfaceNamer (boot-arg pandora_netstack=1, k304). */
++void pandora_network_stack_start(void);
+ 
+ #define PH_BUF_SIZE     (512u << 10)
+ #define PH_LINE_BYTES   64u
+@@ -224,6 +226,7 @@ void
+ pandora_hang_start(void)
+ {
+ 	pandora_nvram_publish();
++	pandora_network_stack_start();
+ 	if (!PE_parse_boot_argn("pandora_hang", ph_names, sizeof(ph_names)) || ph_names[0] == '\0') {
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/PandoraIOBusy.cpp b/iokit/Kernel/PandoraIOBusy.cpp
+index 1eaac9b..1410c24 100755
+--- a/iokit/Kernel/PandoraIOBusy.cpp
++++ b/iokit/Kernel/PandoraIOBusy.cpp
+@@ -12,6 +12,11 @@
+ #include <IOKit/IONVRAM.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <pexpert/pexpert.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <sys/proc.h>
+ 
+ #define PANDORA_IOBUSY_MAX_LINES 160u
+ 
+@@ -91,3 +96,128 @@ pandora_iokit_busy_dump(unsigned int shot)
+ 	iter->release();
+ 	IOLog("PANDORA IOBUSY %u: %u of %u services busy\n", shot, busy, total);
+ }
++
++/*
++ * k304 (boot-arg pandora_netstack=1; iOS 16 0232 pandora-netstack + 0260 pandora-netstack-late, from ios-sweet 0138):
++ * configd's InterfaceNamer waits for an IONetworkStack service and opens it before it reports the registry quiet
++ * (ifnamer.c stackCallback; WaitStackTimeout 300 s). Without one, SCNetworkInterfaceCopyAll waits out the timeout even
++ * with IOKit quiet (iOS 16 k52 -> k53). This stand-in only lets InterfaceNamer open it: no radio, no interface; naming
++ * requests are refused (kIOReturnUnsupported), nothing is reported as done that was not. IONetworkingFamily is not
++ * prelinked, so the class name is free. Registered only once IOResources is in the service plane (k52n lesson): an early
++ * call retries every 0.5 s on a thread call, at most 60 times.
++ */
++class IONetworkStack : public IOService {
++	OSDeclareDefaultStructors(IONetworkStack);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++class IONetworkStackUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IONetworkStackUserClient);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++bool
++IONetworkStack::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setName("IONetworkStack");
++	setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
++	registerService();
++	return true;
++}
++
++bool
++IONetworkStackUserClient::start(IOService *provider)
++{
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	char caller[32] = {};
++	proc_selfname(caller, sizeof(caller));
++	IOLog("PANDORA NETSTACK: opened by %s; registry busy %u\n", caller,
++	    (unsigned int)IOService::getServiceRoot()->getBusyState());
++	return true;
++}
++
++IOReturn
++IONetworkStackUserClient::clientClose(void)
++{
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IONetworkStackUserClient::setProperties(OSObject *properties)
++{
++	(void)properties;
++	IOLog("PANDORA NETSTACK: interface naming unsupported\n");
++	return kIOReturnUnsupported;
++}
++
++static bool pandora_network_stack_published;
++static unsigned int pandora_network_stack_tries;
++static thread_call_t pandora_network_stack_call;
++
++static void
++pandora_network_stack_try(thread_call_param_t p0, thread_call_param_t p1)
++{
++	(void)p0;
++	(void)p1;
++	if (pandora_network_stack_published) {
++		return;
++	}
++	pandora_network_stack_tries++;
++	IOService *resources = IOService::getResourceService();
++	if (resources == NULL || resources->getParentEntry(gIOServicePlane) == NULL) {
++		if (pandora_network_stack_tries == 1) {
++			IOLog("PANDORA NETSTACK: IOResources not in the registry yet; retrying every 0.5 s\n");
++		}
++		if (pandora_network_stack_tries < 60 && pandora_network_stack_call != NULL) {
++			uint64_t deadline;
++			clock_interval_to_deadline(500, kMillisecondScale, &deadline);
++			thread_call_enter_delayed(pandora_network_stack_call, deadline);
++		} else {
++			IOLog("PANDORA NETSTACK: gave up after %u tries\n", pandora_network_stack_tries);
++		}
++		return;
++	}
++	IONetworkStack *stack = OSTypeAlloc(IONetworkStack);
++	if (stack == NULL || !stack->init() || !stack->attach(resources)) {
++		OSSafeReleaseNULL(stack);
++		IOLog("PANDORA NETSTACK: service attach failed\n");
++		return;
++	}
++	if (!stack->start(resources)) {
++		stack->detach(resources);
++		IOLog("PANDORA NETSTACK: service start failed\n");
++	} else {
++		pandora_network_stack_published = true;
++		IOLog("PANDORA NETSTACK: InterfaceNamer service published (try %u)\n", pandora_network_stack_tries);
++	}
++	stack->release();
++}
++
++extern "C" void pandora_network_stack_start(void);
++
++extern "C" void
++pandora_network_stack_start(void)
++{
++	unsigned int on = 0;
++	if (!PE_parse_boot_argn("pandora_netstack", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	pandora_network_stack_call = thread_call_allocate_with_options(pandora_network_stack_try, NULL,
++	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	pandora_network_stack_try(NULL, NULL);
++}
