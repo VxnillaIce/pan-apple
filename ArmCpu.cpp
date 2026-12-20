@@ -34,6 +34,10 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
 // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
 volatile uint32_t armcpu_gic_boot[8];
 volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
+// Per logical core: mach_absolute_time of the last interrupt entry; the distributor's mapped base (a panic report reads a core's
+// IPI SPI pending/active bits from it: a core that stops answering with its IPI pending had interrupts off, or lost the wake).
+volatile uint64_t armcpu_core_last_irq[8];
+volatile uintptr_t armcpu_gicd_base = 0;
 static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
 static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
 volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
@@ -471,6 +475,7 @@ bool ArmCpu::mapGic (void)
   gDistMap = distributor;
   gRedistMap = redistributors;
   gDist = dist;
+  armcpu_gicd_base = dist;
   gFrames = redistBase;
   gFramesSize = redistSize;
   return true;
@@ -874,6 +879,7 @@ void ArmCpu::interrupt (void)
   unsigned drained=0;
   ArmCpuCoreStats &core = gCore[logicalId & 7];
   const bool fromIdle = core.wakeOpen != 0;
+  armcpu_core_last_irq[logicalId & 7] = mach_absolute_time ();
   for (;;) {
     armcpu_irq_phase=1;
     uint64_t id;
