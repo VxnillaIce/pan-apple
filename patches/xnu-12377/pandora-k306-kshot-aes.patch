@@ -1,0 +1,109 @@
+Pandora k306 batch: kernel_task stackshot (boot-arg pandora_hang_kernel=SECONDS, look-only) and an IOAESAccelerator
+instance without hardware (boot-arg pandora_aes=1) for AppleImage4's unbounded finalize wait (/defaults busy, k305a).
+
+diff --git a/bsd/kern/pandora_hang.c b/bsd/kern/pandora_hang.c
+index 02f1b2e..f376790 100755
+--- a/bsd/kern/pandora_hang.c
++++ b/bsd/kern/pandora_hang.c
+@@ -28,6 +28,8 @@ void pandora_iokit_busy_dump(unsigned int shot);
+ void pandora_nvram_publish(void);
+ /* iokit/Kernel/PandoraIOBusy.cpp: IONetworkStack stand-in for InterfaceNamer (boot-arg pandora_netstack=1, k304). */
+ void pandora_network_stack_start(void);
++/* iokit/Kernel/PandoraIOBusy.cpp: IOAESAccelerator instance for AppleImage4 (boot-arg pandora_aes=1, k306). */
++void pandora_aes_standin_try(void);
+ 
+ #define PH_BUF_SIZE     (512u << 10)
+ #define PH_LINE_BYTES   64u
+@@ -171,6 +173,10 @@ ph_thread(__unused void *param, __unused wait_result_t wr)
+ 	uint64_t seen_ns = 0;
+ 	uint32_t taken_for_pid = 0, shots = 0;
+ 	uint32_t ticks = 0, busy_dumps = 0;
++	/* k306: one kernel_task stackshot at this age (boot-arg pandora_hang_kernel=SECONDS, 0 = off) */
++	uint32_t kshot_at = 0;
++	bool kshot_done = false;
++	PE_parse_boot_argn("pandora_hang_kernel", &kshot_at, sizeof(kshot_at));
+ 
+ 	while (shots < PH_MAX_SHOTS) {
+ 		delay_for_interval(PH_PERIOD_S, (uint32_t)NSEC_PER_SEC);
+@@ -179,6 +185,22 @@ ph_thread(__unused void *param, __unused wait_result_t wr)
+ 			busy_dumps++;
+ 			pandora_iokit_busy_dump(busy_dumps);
+ 		}
++		pandora_aes_standin_try();
++		if (kshot_at != 0 && !kshot_done && ticks * PH_PERIOD_S >= kshot_at) {
++			kshot_done = true;
++			uint8_t *kbuf = kalloc_data(PH_BUF_SIZE, Z_WAITOK | Z_ZERO);
++			if (kbuf != NULL) {
++				unsigned kbytes = 0;
++				uint64_t kflags = STACKSHOT_KCDATA_FORMAT | STACKSHOT_THREAD_WAITINFO | STACKSHOT_SAVE_LOADINFO |
++				    STACKSHOT_SAVE_KEXT_LOADINFO | STACKSHOT_TRYLOCK | STACKSHOT_NO_IO_STATS;
++				kern_return_t kkr = stack_snapshot_from_kernel(0, kbuf, PH_BUF_SIZE, kflags, 0, 0, &kbytes);
++				printf("PANDORA HANG: kernel shot at %u s: kr %d, %u bytes\n", ticks * PH_PERIOD_S, kkr, kbytes);
++				if (kkr == KERN_SUCCESS && kbytes > 0 && kbytes <= PH_BUF_SIZE) {
++					ph_dump(100, 0, kbuf, kbytes);
++				}
++				kfree_data(kbuf, PH_BUF_SIZE);
++			}
++		}
+ 		ph_found_pid = 0;
+ 		proc_iterate(PROC_ALLPROCLIST, ph_callout, NULL, ph_filter, NULL);
+ 		uint64_t now_ns;
+diff --git a/iokit/Kernel/PandoraIOBusy.cpp b/iokit/Kernel/PandoraIOBusy.cpp
+index cdb6a20..4a2c9eb 100755
+--- a/iokit/Kernel/PandoraIOBusy.cpp
++++ b/iokit/Kernel/PandoraIOBusy.cpp
+@@ -229,3 +229,54 @@ pandora_network_stack_start(void)
+ 	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+ 	pandora_network_stack_try(NULL, NULL);
+ }
++
++/*
++ * k306 (boot-arg pandora_aes=1): AppleImage4's finalize step (24B156 0xfffffff008bd518c) does
++ * waitForMatchingService(serviceMatching("IOAESAccelerator"), timeout -1) and then only releases what it found. This port
++ * has no Apple AES engine, so the wait never ends and /defaults stays busy (k305a). The class itself comes with the
++ * prelinked IOCryptoAcceleratorFamily: an instance of it is allocated by name (nothing is allocated when the class is
++ * absent or abstract), given no hardware, marked PandoraNoHardware, attached to IOResources and registered. Its own start()
++ * is not called. Called on every hang-reporter tick (10 s) until it succeeds, at most 30 times.
++ */
++extern "C" void pandora_aes_standin_try(void);
++
++extern "C" void
++pandora_aes_standin_try(void)
++{
++	static bool done;
++	static unsigned int tries;
++	unsigned int on = 0;
++	if (done || !PE_parse_boot_argn("pandora_aes", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	if (++tries > 30) {
++		done = true;
++		IOLog("PANDORA AES: gave up after 30 tries\n");
++		return;
++	}
++	IOService *resources = IOService::getResourceService();
++	if (resources == NULL || resources->getParentEntry(gIOServicePlane) == NULL) {
++		return;
++	}
++	OSObject *obj = OSMetaClass::allocClassWithName("IOAESAccelerator");
++	if (obj == NULL) {
++		IOLog("PANDORA AES: class IOAESAccelerator not allocatable yet (absent or abstract), try %u\n", tries);
++		return;
++	}
++	done = true;
++	IOService *aes = OSDynamicCast(IOService, obj);
++	if (aes == NULL || !aes->init()) {
++		IOLog("PANDORA AES: IOAESAccelerator instance %s, not registered\n", aes ? "init failed" : "is not an IOService");
++		obj->release();
++		return;
++	}
++	aes->setProperty("PandoraNoHardware", kOSBooleanTrue);
++	if (!aes->attach(resources)) {
++		IOLog("PANDORA AES: attach to IOResources failed\n");
++		aes->release();
++		return;
++	}
++	aes->registerService();
++	IOLog("PANDORA AES: IOAESAccelerator instance registered (no AES hardware; try %u)\n", tries);
++	aes->release();
++}
