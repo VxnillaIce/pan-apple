@@ -173,7 +173,13 @@ IOReturn AGXDeviceUserClient::import(const uint8_t *in, uint8_t *out)
     status = md->prepare();
     readonly = true;
   }
+  // k279: why an import fails (the display hand-off imports the panel framebuffer, device memory, through the caller's mapping).
+  static uint32_t importFailures;
   if (status != kIOReturnSuccess) {
+    if (++importFailures <= 20) {
+      IOLog("PANDORA GPU UC: client %d import %#llx+%#llx: prepare %#x (readonly retry %d)\n", client_,
+            (unsigned long long)a.address, (unsigned long long)a.bytes, status, readonly);
+    }
     md->release();
     return status;
   }
@@ -186,6 +192,10 @@ IOReturn AGXDeviceUserClient::import(const uint8_t *in, uint8_t *out)
     whole = pages[i] && !(pages[i] & 0xfff) && len >= 0x1000;
   }
   const int err = whole ? pandora_gpu_bo_import(client_, pages, n, md, readonly, &r.handle) : EINVAL;
+  if (err && ++importFailures <= 20) {
+    IOLog("PANDORA GPU UC: client %d import %#llx+%#llx: %s, error %d\n", client_, (unsigned long long)a.address,
+          (unsigned long long)a.bytes, whole ? "kernel import refused" : "a page has no physical address", err);
+  }
   if (pages) IOFreeData(pages, n * sizeof(uint64_t));
   if (err) {
     md->complete();
