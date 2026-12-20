@@ -3,10 +3,10 @@
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
-@@ -64,6 +64,7 @@
- osfmk/arm64/sleh.c			standard
- osfmk/arm64/pandora_cssc.c		standard
- osfmk/arm64/pandora_log.c		standard
+@@ -73,5 +73,6 @@
+ osfmk/arm64/adreno/ArmSmmu4KProgram.c		standard
+ osfmk/arm64/adreno/ArmSmmu4KStreams.c		standard
+ osfmk/arm64/pandora_cpu.c		standard
 +osfmk/arm64/pandora_usb.c		standard
  osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
  osfmk/arm64/pinst.s	optional nos_arm_asm
