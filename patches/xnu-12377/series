@@ -22,3 +22,4 @@ pandora-log-panic-cpus.patch
 pandora-cpu-serial.patch
 pandora-vnodes.patch
 pandora-dsu-write.patch
+pandora-sigp-recover-off.patch

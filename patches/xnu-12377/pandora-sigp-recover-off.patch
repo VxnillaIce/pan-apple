@@ -1,0 +1,30 @@
+# Pandora k293: UniXNU sheng's SIGPdisabled recovery (pandora-ios27-bringup.patch) off unless sigp-recover=1: on xnu-12377 it cleared a
+# starting core's SIGPdisabled in the window between cpu_machine_init (StartedState) and processor_cpu_reinit's assert.
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index 8776f16..711ce95 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -413,9 +413,23 @@ cpu_immediate_xcall(int cpu_number, broadcastFunc func, void *param)
+  * and UFS root failures under SMP: the I/O thread's wakeup IPI to that core was silently dropped). A core in InitState|StartedState runs and
+  * takes interrupts, so the flag is cleared here and the signal sent. Counted in sheng_sigp_recovered. */
+ volatile uint32_t sheng_sigp_recovered;
++/* Pandora k293: off unless boot-arg sigp-recover=1. xnu-12377 sets StartedState in cpu_machine_init, before the starting core's
++ * processor_cpu_reinit asserts cpu_signal == SIGPdisabled with interrupts still off; a sender that recovered the core in that
++ * window cleared SIGPdisabled and set SIGPast, and the core panicked (cpu_common.c:946, cpu 2, cpu_signal 0x8; k288a/b, k289b,
++ * k292a). ArmCpu's start-up self-IPI clears SIGPdisabled the way XNU expects. */
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++static int pandora_sigp_recover = -1;
+ bool
+ sheng_sigp_recover(cpu_data_t *target_proc)
+ {
++	if (pandora_sigp_recover < 0) {
++		uint32_t on = 0;
++		PE_parse_boot_argn("sigp-recover", &on, sizeof(on));
++		pandora_sigp_recover = on == 1;
++	}
++	if (!pandora_sigp_recover) {
++		return false;
++	}
+ 	if ((os_atomic_load(&target_proc->cpu_flags, relaxed) & (InitState | StartedState)) != (InitState | StartedState)) {
+ 		return false;
+ 	}
