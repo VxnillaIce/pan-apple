@@ -439,12 +439,12 @@ extern "C" int native_ufs_store_open(uint64_t blocks, uint64_t *first, const cha
                         pandora_ufs_gpt_check() != 0 ? "userdata GPT entry changed or unreadable" : nullptr;
   if (refusal) {
     if (why) *why = refusal;
-    printf("PANDORA DSU: store refused: %s""" + N + """", refusal);
+    printf("PANDORA DSU: store refused: %s\n", refusal);
     if (storeMode == 2) storeMode = 1;
     return 0;
   }
   storeWindow = blocks;
-  printf("PANDORA DSU: store open: window %llu of 15625000 blocks, %s""" + N + """", blocks, storeMode == 2 ? "read-write" : "read only");
+  printf("PANDORA DSU: store open: window %llu of 15625000 blocks, %s\n", blocks, storeMode == 2 ? "read-write" : "read only");
   return 1;
 }
 extern "C" int native_ufs_store_read(uint64_t block, uint32_t count, void *out)
@@ -472,7 +472,7 @@ extern "C" volatile uint64_t native_data_persist_present, native_data_persist_er
 static void store_report(thread_call_param_t, thread_call_param_t call)
 {
   printf("PANDORA DSU: data state %u header %u write-back %u, %llu pages present; io %llu reads %llu MiB, %llu writes %llu MiB,"
-         " %llu flushes, %llu errors; dsu %llu blocks written, %llu syncs, write errors %llu, verify errors %llu""" + N + """",
+         " %llu flushes, %llu errors; dsu %llu blocks written, %llu syncs, write errors %llu, verify errors %llu\n",
          native_data_persist_state, native_data_persist_header, native_data_write_back, native_data_persist_present,
          native_data_io_reads, native_data_io_read_bytes >> 20, native_data_io_writes, native_data_io_write_bytes >> 20,
          native_data_flushes, native_data_persist_errors, pandora_dsu_written_blocks, pandora_dsu_syncs,
@@ -497,12 +497,12 @@ static void setup_data_store(unsigned images)
     }
   }
   if (dsuIndex == ~0u) {
-    printf("PANDORA DSU: pandora_data_store=%u but no 15625000-block image DSU: no store""" + N + """", mode);
+    printf("PANDORA DSU: pandora_data_store=%u but no 15625000-block image DSU: no store\n", mode);
     return;
   }
   if (mode == 2 && pandora_image_enable_write(dsuIndex) != 0) mode = 1;
   storeMode = mode;
-  printf("PANDORA DSU: Data store on image %u, %s""" + N + """", dsuIndex, mode == 2 ? "read-write" : "read only");
+  printf("PANDORA DSU: Data store on image %u, %s\n", dsuIndex, mode == 2 ? "read-write" : "read only");
   thread_call_t call = thread_call_allocate(store_report, nullptr);
   if (call) {
     uint64_t deadline;
