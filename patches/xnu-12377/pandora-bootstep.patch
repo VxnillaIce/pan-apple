@@ -1,0 +1,46 @@
+# Pandora: boot-arg pandora_bootstep=1 prints every kernel bootstrap step on the screen console before it runs (=2 also
+# each startup entry with its address). Diagnostic for hangs before the pinned log's first flush (k283 SMP). APSL-2.0, as xnu.
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index adccfcd..51b9853 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -220,10 +220,18 @@ TUNABLE(startup_debug_t, startup_debug, "startup_debug", 0);
+ /* Indicates a server boot when set */
+ TUNABLE(int, serverperfmode, "serverperfmode", 0);
+ 
++/* Pandora: pandora_bootstep=1 prints each bootstrap step on the console (screen) before it runs, =2 also each startup
++ * entry (function address; the kernel_startup_initialize_upto address in the line gives the slide). For hangs before
++ * the pinned log is first flushed. */
++TUNABLE(uint32_t, pandora_bootstep, "pandora_bootstep", 0);
++
+ static inline void
+ kernel_bootstrap_log(const char *message)
+ {
+ 	boot_progress_stage(message);
++	if (pandora_bootstep && startup_phase >= STARTUP_SUB_KPRINTF) {
++		printf("BOOTSTEP %s\n", message);
++	}
+ 	if ((startup_debug & STARTUP_DEBUG_VERBOSE) &&
+ 	    startup_phase >= STARTUP_SUB_KPRINTF) {
+ 		kprintf("kernel_bootstrap: %s\n", message);
+@@ -235,6 +243,9 @@ static inline void
+ kernel_bootstrap_thread_log(const char *message)
+ {
+ 	boot_progress_stage(message);
++	if (pandora_bootstep && startup_phase >= STARTUP_SUB_KPRINTF) {
++		printf("BOOTSTEP thread %s\n", message);
++	}
+ 	if ((startup_debug & STARTUP_DEBUG_VERBOSE) &&
+ 	    startup_phase >= STARTUP_SUB_KPRINTF) {
+ 		kprintf("kernel_bootstrap_thread: %s\n", message);
+@@ -478,6 +489,10 @@ kernel_startup_initialize_upto(startup_subsystem_id_t upto)
+ 			continue;
+ 		}
+ #endif /* __BUILDING_XNU_LIB_UNITTEST__ */
++		if (pandora_bootstep >= 2 && startup_phase >= STARTUP_SUB_KPRINTF) {
++			printf("BOOTSTEP entry %d.%d %p (upto %d at %p)\n", (int)cur->subsystem, (int)cur->rank, (void *)cur->func, (int)upto,
++			    (void *)&kernel_startup_initialize_upto);
++		}
+ 		startup_phase = cur->subsystem - 1;
+ 		kernel_startup_log(cur->subsystem);
+ 		cur->func(cur->arg);
