@@ -63,3 +63,4 @@
 2026-12-20T12:29:13Z device ae5ced0 (k291 vnode cap 65536)
 2026-12-20T12:51:03Z device 5628f44 (k292 DSU Data store)
 2026-12-20T12:56:47Z device e18351c (k292 DSU Data store, build fix)
+2026-12-20T13:11:48Z device af3e6ec (k293 sigp recovery off)
