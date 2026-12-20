@@ -54,3 +54,4 @@
 2026-12-20T08:37:58Z device c65a946 (k281 CPU clock)
 2026-12-20T09:06:14Z device c589bfb (k283 SMP reset handler)
 2026-12-20T09:31:44Z device 694539e (k284 bootstep tracer)
+2026-12-20T09:55:12Z device b8d883f (k285 log init trace)
