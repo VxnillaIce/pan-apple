@@ -84,3 +84,4 @@
 2026-12-20T19:18:33Z device 23962a7 (k302b hang reporter, owner lookup)
 2026-12-20T20:33:52Z device 778e98a (k303 iokit busy dump)
 2026-12-20T20:46:54Z device d497f70 (k304 nvram publish)
+2026-12-20T20:48:33Z device 01baad3 (k304 batch: nvram publish + netstack)
