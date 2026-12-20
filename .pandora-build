@@ -60,3 +60,4 @@
 2026-12-20T11:07:59Z device 44b8dca (k288 per-core counters)
 2026-12-20T11:40:25Z device d4b585b (k289 panic cpu state)
 2026-12-20T12:15:33Z device bd248d8 (k290 serialized secondary start, ArmCpu fork 2e22e3b)
+2026-12-20T12:29:13Z device ae5ced0 (k291 vnode cap 65536)
