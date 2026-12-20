@@ -27,3 +27,4 @@ pandora-panic-irq-state.patch
 pandora-dpu-fill.patch
 pandora-execswap.patch
 pandora-usb-probe.patch
+pandora-usb-serial.patch
