@@ -79,3 +79,4 @@
 2026-12-20T18:05:09Z device dc2ba45 (k300 usb serial)
 2026-12-20T18:13:45Z device e33be20 (k300b usb serial, boot_cpu_id)
 2026-12-20T18:36:06Z device ee85cfd (k301 exit log)
+2026-12-20T19:15:17Z device 0ef610e (k302 hang reporter)
