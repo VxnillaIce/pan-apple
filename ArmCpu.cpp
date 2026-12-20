@@ -3,6 +3,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
@@ -131,6 +132,7 @@ class ArmCpu : public IOCPU {
   bool initDistributor (void);
   bool wakeRedistributor (bool local);
   bool finishSecondary (void);
+  bool registerSecondary (void);
   static void drainPending (void);
   bool prepareGic (void);
   void startSecondary (void);
@@ -676,7 +678,29 @@ void ArmCpu::drainPending (void)
   }
 }
 
+// Kernels that boot a core inside ml_processor_register (xnu-12377: processor_boot -> cpu_start -> PE_cpu_start) start it
+// right here, before setCPUNumber/setCPUState below, and drainPending can run on several threads at once, so several new
+// cores came up together. Pandora (SM8850, xnu-12377) panicked on core 2 with its cpu_signal already past SIGPdisabled
+// (cpu_common.c:946) while core 1 was still coming up. One secondary at a time, and the next one waits until this core has
+// taken its first IPI (the start-up self-IPI that makes XNU clear SIGPdisabled), at most one second.
+static volatile uint32_t gSecondaryBusy = 0;
+extern "C" volatile uint32_t armcpu_smp_serial_waits[8];
+volatile uint32_t armcpu_smp_serial_waits[8];  // per core: milliseconds waited for its first IPI (1000: gave up)
+
 bool ArmCpu::finishSecondary (void)
+{
+  while (__atomic_exchange_n (&gSecondaryBusy, 1U, __ATOMIC_ACQ_REL) != 0U) { IOSleep (1); }
+  const bool ok = registerSecondary ();
+  unsigned waited = 0;
+  if (ok) {
+    while (waited < 1000 && __atomic_load_n (&armcpu_core_sgi[logicalId & 7], __ATOMIC_ACQUIRE) == 0) { IOSleep (1); waited++; }
+  }
+  armcpu_smp_serial_waits[logicalId & 7] = waited;
+  __atomic_store_n (&gSecondaryBusy, 0U, __ATOMIC_RELEASE);
+  return ok;
+}
+
+bool ArmCpu::registerSecondary (void)
 {
   dist = gDist;
   redistBase = gFrames;
