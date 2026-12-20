@@ -82,3 +82,4 @@
 2026-12-20T19:15:17Z device 0ef610e (k302 hang reporter)
 2026-12-20T19:18:04Z device 0ef610e (k302b hang reporter, owner lookup)
 2026-12-20T19:18:33Z device 23962a7 (k302b hang reporter, owner lookup)
+2026-12-20T20:33:52Z device 778e98a (k303 iokit busy dump)
