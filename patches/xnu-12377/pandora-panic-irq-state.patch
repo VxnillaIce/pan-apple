@@ -1,7 +1,7 @@
 # Pandora k295: the panic report adds, per core, the time since its last interrupt (ArmCpu armcpu_core_last_irq), its cpu_signal,
 # and its IPI SPI (1008+core) pending/active bits from the distributor (k293a: "Debugger synch pending on cpu 1").
 diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
-index a35ade6..fd066a6 100644
+index a35ade6..a2401cf 100644
 --- a/osfmk/arm64/pandora_log.c
 +++ b/osfmk/arm64/pandora_log.c
 @@ -30,6 +30,7 @@
@@ -33,7 +33,7 @@ index a35ade6..fd066a6 100644
 +			if (armcpu_core_last_irq[c] && now > armcpu_core_last_irq[c]) {
 +				absolutetime_to_nanoseconds(now - armcpu_core_last_irq[c], &ns);
 +			}
-+			printf("PANDORA CPU: at panic: core %u last irq %llu us ago, cpu_signal %#x, ipi spi pending %u active %u"\n",
++			printf("PANDORA CPU: at panic: core %u last irq %llu us ago, cpu_signal %#x, ipi spi pending %u active %u\n",
 +			    c, ns / 1000, cd ? (unsigned)cd->cpu_signal : 0xffffffffu, (pend >> ((1008 % 32) + c)) & 1, (act >> ((1008 % 32) + c)) & 1);
 +		}
 +	}
