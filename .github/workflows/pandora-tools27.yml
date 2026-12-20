@@ -1,0 +1,63 @@
+name: Pandora iOS 27 owner tools (arm64e)
+
+# Builds Pandora's own small userland programs for the iOS 27 port (pan-apple docs/PANDORA_IOS27_PLAN.md): today
+# pandora_fairplayd (unixnu/device-pandora userland/pandora_fairplayd.c), the stand-in that runs in place of fairplayd.H2
+# through the kernel's pandora_execswap. Compiled with Xcode's iOS SDK for arm64e, signed ad hoc with 4 KiB pages (as
+# build-adreno-metal-plugin.py signs adrenoprobed); the artifact carries the binary and its CDHash for the owner trust
+# module. Only Pandora's own sources are read or produced.
+on:
+  push:
+    branches: [unixnu/ios27]
+    paths: ['.github/workflows/pandora-tools27.yml', '.pandora-tools-build']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pandora-tools27
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the sources
+        run: |
+          git init -q src && cd src
+          git fetch -q --depth 1 https://github.com/VxnillaIce/pan-apple.git unixnu/device-pandora
+          git checkout -q FETCH_HEAD -- userland
+          git rev-parse FETCH_HEAD > ../device-revision.txt
+          ls -l userland
+      - name: Select Xcode
+        run: |
+          x=/Applications/Xcode_26.6.app; [ -d "$x" ] || x=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"; echo "using $x"
+      - name: Build and sign pandora_fairplayd
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -isysroot "$sdk" -Os -Wall -Werror \
+            -o out/pandora_fairplayd src/userland/pandora_fairplayd.c
+          codesign --force --sign - --pagesize 4096 --identifier com.pandora.fairplayd out/pandora_fairplayd
+          codesign --verify --strict out/pandora_fairplayd
+          codesign --display --verbose=4 out/pandora_fairplayd 2> out/pandora_fairplayd.codesign.txt || true
+          cat out/pandora_fairplayd.codesign.txt
+          cdhash=$(sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p' out/pandora_fairplayd.codesign.txt)
+          grep -q '^Page size=4096$' out/pandora_fairplayd.codesign.txt
+          [ ${#cdhash} -eq 40 ]
+          file out/pandora_fairplayd
+          lipo -info out/pandora_fairplayd
+          printf '{\n  "device_revision": "%s",\n  "pandora_fairplayd_cdhash": "%s",\n  "pandora_fairplayd_sha256": "%s"\n}\n' \
+            "$(cat device-revision.txt)" "$cdhash" "$(shasum -a 256 out/pandora_fairplayd | cut -d' ' -f1)" > out/tools.json
+          cat out/tools.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pandora-tools27
+          path: out/
+          if-no-files-found: error
