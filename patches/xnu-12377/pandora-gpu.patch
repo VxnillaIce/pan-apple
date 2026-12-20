@@ -19,7 +19,7 @@ diff --git a/osfmk/arm64/pandora_gpu.c b/osfmk/arm64/pandora_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/pandora_gpu.c
-@@ -0,0 +1,3599 @@
+@@ -0,0 +1,3625 @@
 +/*
 + * Pandora (Xiaomi 17 Pro, SM8850) Adreno 840 driver for the iOS 27 kernel (docs/PANDORA_IOS27_PLAN.md, stage 5):
 + * the iOS 16 driver (pan-apple out/bt56/xnu bsd/dev/pandora_gpu.c at its last state), unchanged in its hardware steps.
@@ -1773,6 +1773,10 @@ new file mode 100644
 +
 +/* ---- level 13: buffer pool, later GPU mappings, a framed submission --------------------------- */
 +
++/* smmu_map_pages PERM bit: the leaves are write-back inner shareable (MAIR index 1, 0xff) instead of normal non-cacheable
++ * outer shareable: an IO-coherent owned BO (gpu_owned_coherent). */
++#define PGPU_SMMU_WB_IS 0x100u
++
 +/* Map [iova, iova + bytes) to pa in a live context's tables, 4K leaves in the ArmSmmu4K format
 + * (normal non-cacheable, outer shareable, as NativeAdreno maps user buffers), table pages taken
 + * from the rest of the context's pool, then TLBIALL for the bank. Refuses pages already mapped. */
@@ -1802,6 +1806,9 @@ new file mode 100644
 +		attr |= 3ull << 53;
 +	}
 +	attr |= 1u << 6;                        /* unprivileged, as Build's default */
++	if (perm & PGPU_SMMU_WB_IS) {
++		attr = (attr & ~(3ull << 8)) | (3ull << 8) | (1ull << 2);   /* inner shareable, AttrIndx 1 (write-back) */
++	}
 +	if (!(perm & ArmSmmu4KWrite)) {
 +		attr |= 1u << 7;
 +	}
@@ -1857,6 +1864,18 @@ new file mode 100644
 +#define GPU_POOL_EXTENTS  512u
 +static uint64_t gpu_ext_off[GPU_POOL_EXTENTS], gpu_ext_len[GPU_POOL_EXTENTS];
 +static unsigned gpu_next;
++/* k277: owned (pool) BOs IO-coherent, with boot-arg pandora_gpu_coherent=1 and only for the kernel-memory pool (whose kernel
++ * view is write-back): the GPU maps them write-back inner shareable and the user maps them write-back (the client answers
++ * NativeAdrenoParamsOwnedCoherent, Turnip then uses kIOMapCopybackCache and lists a cached coherent memory type). The GPU
++ * SMMU is dma-coherent on SM8850 (Android device tree kgsl-smmu@3da0000). Imports keep the non-cacheable path and their
++ * maintenance before each submission. */
++static uint32_t gpu_owned_coherent;
++int pandora_gpu_owned_coherent(void);
++int
++pandora_gpu_owned_coherent(void)
++{
++	return gpu_owned_coherent != 0;
++}
 +
 +/*
 + * Clean (and with INVAL also invalidate) the CPU caches over pool bytes [off, off + len). Nothing
@@ -2612,7 +2631,8 @@ new file mode 100644
 +	} else if (b->iova) {
 +		err = EBUSY;
 +	} else if (!smmu_map_pages(&gpu_smmu, iova, gpu_pool_pa + b->off, b->pages, b->bytes,
-+	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0))) {
++	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0) |
++	    (gpu_owned_coherent && !b->pages ? PGPU_SMMU_WB_IS : 0))) {
 +		err = EEXIST;
 +	} else {
 +		b->iova = iova;
@@ -3614,6 +3634,12 @@ new file mode 100644
 +	 * run was between 128 and 256 MiB (gpu13 log). */
 +	if (level >= 13) {
 +		(void)gpu_pool_reserve();
++		uint32_t coherent = 0;
++		(void)PE_parse_boot_argn("pandora_gpu_coherent", &coherent, sizeof(coherent));
++		gpu_owned_coherent = coherent == 1 && gpu_pool_va && !gpu_pool_carved;
++		printf("PANDORA GPU: owned BOs %s\n", gpu_owned_coherent ?
++		    "IO-coherent (GPU write-back inner shareable, CPU write-back)" :
++		    "write-combined for the CPU, non-cacheable for the GPU");
 +	}
 +	if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
 +		thread_deallocate(thread);

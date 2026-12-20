@@ -16,6 +16,7 @@ extern "C" IOUserClient *pandora_adreno_new_client(IOService *owner, task_t task
 
 extern "C" {
 int pandora_gpu_open(void);
+int pandora_gpu_owned_coherent(void);   // k277: boot-arg pandora_gpu_coherent=1 took effect (pandora_gpu.c)
 void pandora_gpu_close(int client);
 void pandora_gpu_window(int client, uint64_t *start, uint64_t *size);
 int pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle);
@@ -185,7 +186,11 @@ IOReturn AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_
   if ((in_len != kSizes[m][0] && !submit16) || out_len != kSizes[m][1]) return kIOReturnBadArgument;
   switch (m) {
   case NativeAdrenoMethodQuery: {
-    NativeAdrenoAbiParams p = {NativeAdrenoAbiVersion, 32, 36, NativeAdrenoParamsHostImport, 1ull << kMaxBoBytesShift};
+    // OwnedCoherent (k277) when the kernel maps owned BOs write-back inner shareable for the GPU: Turnip then maps them
+    // kIOMapCopybackCache and lists the HOST_VISIBLE|HOST_COHERENT|HOST_CACHED type metal2vulkan's floor requires for
+    // Shared storage (k276c: "runtime floor: BelowFloor { missing: [MemoryType ...HOST_CACHED_BIT] }").
+    const uint32_t flags = NativeAdrenoParamsHostImport | (pandora_gpu_owned_coherent() ? NativeAdrenoParamsOwnedCoherent : 0u);
+    NativeAdrenoAbiParams p = {NativeAdrenoAbiVersion, 32, 36, flags, 1ull << kMaxBoBytesShift};
     __builtin_memcpy(out, &p, sizeof(p));
     return kIOReturnSuccess;
   }
