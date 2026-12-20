@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT (as drivers/AdrenoMetal, which this patch changes). Pandora (pan-apple), 2026-12-20.
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
 index eb6395a..e9ad570 100644
 --- a/NativeAdrenoMetalPlugin.mm

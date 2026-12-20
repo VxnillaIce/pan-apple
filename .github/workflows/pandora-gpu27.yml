@@ -100,6 +100,32 @@ jobs:
           cp build/mesa-tu-ios27/builtin-build-profile.json artifact/ 2>/dev/null || true
           cp .cache/mesa-tu-ios27-*.log artifact/logs/ 2>/dev/null || true
           cp build/adreno-metal-bridge/*.log artifact/logs/ 2>/dev/null || true
+          # Licences and corresponding source of what the binaries contain (the repository is public, so is this
+          # artifact): NativeAdrenoMetal is AdrenoMetal (MIT) statically linked with metal2vulkan (GPL-2.0-or-later OR
+          # LGPL-3.0-or-later) and AdrenoPM4; libvulkan_freedreno.dylib is Mesa's Turnip (MIT) with the recorded patches.
+          mkdir -p artifact/licenses artifact/source/patches
+          for f in LICENSE LICENSE-GPL-2.0 LICENSE-GPL-3.0 LICENSE-LGPL-3.0; do
+            cp ".cache/gpu-reference/metal2vulkan/$f" "artifact/licenses/metal2vulkan-$f" 2>/dev/null || true
+          done
+          cp .cache/mesa-work/docs/license.rst artifact/licenses/mesa-license.rst 2>/dev/null || true
+          for m in drivers/AdrenoMetal drivers/Adreno740 drivers/GopFramebuffer kits/AdrenoPM4; do
+            for f in "$m"/LICENSE*; do [ -f "$f" ] && cp "$f" "artifact/licenses/$(basename "$m")-$(basename "$f")"; done
+          done
+          cp patches/pandora/*.patch artifact/source/patches/
+          python3 - <<'PY' > artifact/source/SOURCES.txt
+          import json, subprocess
+          def rev(path):
+              return subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+          m2v = json.load(open('scripts/data/gpu-metal-vulkan-inputs.json'))['translator']
+          mesa = json.load(open('scripts/data/adreno-compiler-inputs.json'))
+          print('Corresponding source of the binaries in this artifact (all public):')
+          print('pan-apple', rev('.'), '(UniXNU fork, branch unixnu/ios27: build scripts, recorded Mesa patches, patches/pandora/)')
+          print('metal2vulkan', m2v['repository'], m2v['commit'], '+ the bridge patches of drivers/AdrenoMetal/bridge')
+          print('Mesa', mesa['mesa']['repository'], mesa['mesa']['commit'], '+', ' '.join(mesa['patches']))
+          for m in ('drivers/AdrenoMetal', 'drivers/Adreno740', 'drivers/GopFramebuffer', 'kits/AdrenoPM4'):
+              print(m, rev(m))
+          print('drivers/AdrenoMetal also carries source/patches/adrenometal-quartzcore-24a446-only.patch (Pandora, MIT)')
+          PY
           find artifact -type f | sort > artifact/FILES.txt
           (cd artifact && find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} + | sort -k2 > SHA256SUMS)
           cat artifact/FILES.txt
