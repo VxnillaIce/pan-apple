@@ -33,3 +33,4 @@ pandora-hangshot.patch
 pandora-iobusy.patch
 pandora-nvram-publish.patch
 pandora-netstack.patch
+pandora-nvram-match.patch

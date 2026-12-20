@@ -1,0 +1,31 @@
+Pandora NVRAM publish by matching (k305): k304a found no IODTNVRAM at the DT path /options although
+ArmDTPlatform registered one (publishNVRAM). Find the registered IODTNVRAM service by matching and log the /options class.
+
+diff --git a/iokit/Kernel/PandoraIOBusy.cpp b/iokit/Kernel/PandoraIOBusy.cpp
+index 1410c24..cdb6a20 100755
+--- a/iokit/Kernel/PandoraIOBusy.cpp
++++ b/iokit/Kernel/PandoraIOBusy.cpp
+@@ -38,11 +38,19 @@ pandora_nvram_publish(void)
+ 	if (!PE_parse_boot_argn("pandora_nvram", &on, sizeof(on)) || on == 0) {
+ 		return;
+ 	}
+-	IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+-	IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, options);
++	/* k305: k304a found no IODTNVRAM at the DT path /options although ArmDTPlatform's processTopLevel had run
++	 * publishNVRAM (registerService). Find the registered one by matching instead, and log what /options is. */
++	IORegistryEntry *dtopt = IORegistryEntry::fromPath("/options", gIODTPlane);
++	IOLog("PANDORA NVRAM: DT /options is %s\n", dtopt ? dtopt->getMetaClass()->getClassName() : "absent");
++	OSSafeReleaseNULL(dtopt);
++	OSDictionary *match = IOService::serviceMatching("IODTNVRAM");
++	IOService *found = match ? IOService::copyMatchingService(match) : NULL;
++	OSSafeReleaseNULL(match);
++	IORegistryEntry *options = found;
++	IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, found);
+ 	if (nvram == NULL) {
+-		IOLog("PANDORA NVRAM: no IODTNVRAM on /options, IONVRAM not published\n");
+-		OSSafeReleaseNULL(options);
++		IOLog("PANDORA NVRAM: no registered IODTNVRAM service, IONVRAM not published\n");
++		OSSafeReleaseNULL(found);
+ 		return;
+ 	}
+ 	bool registered = (nvram->getState() & kIOServiceRegisteredState) != 0;
