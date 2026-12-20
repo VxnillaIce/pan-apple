@@ -1,0 +1,29 @@
+# Pandora k289 (diagnostic): at a panic, before the final flush, print ArmCpu's per-core start step, MPIDR expected/seen, PSCI
+# result, timer interrupts and IPIs taken (k288a/b: cpu 2 panicked in processor_cpu_reinit, SIGPdisabled already cleared). APSL-2.0.
+diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
+index 9fbd788..095fdb9 100644
+--- a/osfmk/arm64/pandora_log.c
++++ b/osfmk/arm64/pandora_log.c
+@@ -813,6 +813,22 @@ pl_final_flush(const char *why)
+ void
+ pandora_log_panic(void)
+ {
++	/* k289: ArmCpu state at the panic (k288a/b: cpu 2 panicked in processor_cpu_reinit with SIGPdisabled already cleared). */
++	{
++		extern volatile uint32_t armcpu_smp_step[8], armcpu_smp_seen_mpidr[8], armcpu_smp_mpidr[8], armcpu_smp_fail[8];
++		extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8], armcpu_irq_phase, armcpu_irq_id;
++		extern volatile int32_t armcpu_smp_psci_rc[8];
++		extern volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
++		printf("PANDORA CPU: at panic: ipi sent %llu taken %llu, irq phase %u id %u\n", (unsigned long long)armcpu_ipi_sent,
++		    (unsigned long long)armcpu_ipi_interrupts, armcpu_irq_phase, armcpu_irq_id);
++		for (unsigned c = 0; c < 8; c++) {
++			if (c == 0 || armcpu_smp_step[c] != 0) {
++				printf("PANDORA CPU: at panic: core %u step %u mpidr %#x seen %#x fail %u psci %d timer %u ipi %u\n", c,
++				    armcpu_smp_step[c], armcpu_smp_mpidr[c], armcpu_smp_seen_mpidr[c], armcpu_smp_fail[c], armcpu_smp_psci_rc[c],
++				    armcpu_core_timer[c], armcpu_core_sgi[c]);
++			}
++		}
++	}
+ 	pl_final_flush("panic");
+ }
+ 
