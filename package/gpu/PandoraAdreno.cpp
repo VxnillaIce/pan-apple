@@ -49,6 +49,25 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 }
 
+// Refused open types, counted per type (AGXAccelerator::newUserClient). At file scope since k296 so that
+// pandora_adreno_start can show it before first use.
+static struct { uint32_t type, count; } gTypeSeen[16];
+static bool gTypeSeenDumped;
+
+static void dumpTypeSeen(const char *when)
+{
+  uint32_t w[32];
+  __builtin_memcpy(w, (const void *)gTypeSeen, sizeof(w));
+  bool zero = true;
+  for (unsigned i = 0; i < 32; i++) zero = zero && !w[i];
+  IOLog("PANDORA GPU UC: type table %s at %p: %s\n", when, (void *)gTypeSeen, zero ? "all zero" : "NOT ZERO");
+  if (zero) return;
+  for (unsigned i = 0; i < 32; i += 8) {
+    IOLog("PANDORA GPU UC: type table [%2u] %08x %08x %08x %08x %08x %08x %08x %08x\n", i, w[i], w[i + 1], w[i + 2],
+          w[i + 3], w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
+  }
+}
+
 namespace {
 constexpr uint32_t kOpenType = 0x4147;   // 'AG'
 constexpr uint32_t kHandoffType = 0x4148;   // the plug-in's display hand-off connection (no GPU slot), k278
@@ -124,16 +143,20 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
   if (type != kOpenType) {
     // backboardd polls several AGX types ~10/s each (k292a2: 38,524 lines, most of the log): logged the first time per type,
     // then every 1000th refusal of that type.
-    static struct { uint32_t type, count; } seen[16];
     uint32_t n = 0;
     for (unsigned i = 0; i < 16; i++) {
-      if (seen[i].type == (uint32_t)type || seen[i].count == 0) {
-        seen[i].type = (uint32_t)type;
-        n = __atomic_add_fetch(&seen[i].count, 1U, __ATOMIC_RELAXED);
+      if (gTypeSeen[i].type == (uint32_t)type || gTypeSeen[i].count == 0) {
+        gTypeSeen[i].type = (uint32_t)type;
+        n = __atomic_add_fetch(&gTypeSeen[i].count, 1U, __ATOMIC_RELAXED);
         break;
       }
     }
-    if (n <= 1 || n % 1000 == 0) {
+    if (!n && !gTypeSeenDumped) {
+      // k295a: every refusal found all 16 slots taken ("0 times"), though the table is zero in the kernel file.
+      gTypeSeenDumped = true;
+      dumpTypeSeen("no free slot");
+    }
+    if (n == 1 || (n && n % 1000 == 0)) {
       IOLog("PANDORA GPU UC: open type %#x by %s refused (only 0x4147), %u times\n", (unsigned)type, name, n);
     }
     return kIOReturnUnsupported;
@@ -156,6 +179,7 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 
 extern "C" void pandora_adreno_start(void)
 {
+  dumpTypeSeen("at start");
   uint32_t metal = 0;
   PE_parse_boot_argn("pandora_gpu_metal", &metal, sizeof(metal));
   if (!metal) {
