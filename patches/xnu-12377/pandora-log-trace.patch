@@ -1,0 +1,38 @@
+# Pandora k285 (diagnostic): a console line before each step of pandora_log_init, to find which one hangs with cpus=2
+# (k284a's last screen line was BOOTSTEP pandora_log_init; k284b with pandora_log=0 boots past it). APSL-2.0, as xnu.
+diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
+index 3aa112b..da05395 100644
+--- a/osfmk/arm64/pandora_log.c
++++ b/osfmk/arm64/pandora_log.c
+@@ -149,6 +149,7 @@ pl_grow(void)
+ 		printf("PANDORA LOG: no 4 MiB ring, keeping the 256 KiB one\n");
+ 		return;
+ 	}
++	printf("PANDORA LOG: init: ring at %p; copying\n", (void *)big);
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	uint64_t total = os_atomic_load(&pl_total, relaxed);
+ 	uint64_t from = total > PL_EARLY_SIZE ? total - PL_EARLY_SIZE : 0;
+@@ -846,18 +847,23 @@ pandora_log_init(void)
+ 		printf("PANDORA LOG: no /pandora-ufs node in the device tree\n");
+ 		return;
+ 	}
++	/* k285 trace: which step of the init hangs with cpus=2 (k284a stopped after "BOOTSTEP pandora_log_init"). */
++	printf("PANDORA LOG: init: map UFS 0x%llx+0x%llx\n", reg[0], reg[1]);
+ 	pu.regs = ml_io_map(reg[0], reg[1]);
++	printf("PANDORA LOG: init: contiguous DMA alloc 0x%x\n", (unsigned)DMA_SIZE);
+ 	if (kmem_alloc_contig(kernel_map, &pu.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA_SHARED | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("PANDORA LOG: no contiguous DMA memory\n");
+ 		return;
+ 	}
++	printf("PANDORA LOG: init: DMA at %p\n", (void *)pu.dma);
+ 	pu.dma_pa = kvtophys(pu.dma);
+ 	if (!pu.dma_pa || ((pu.dma_pa + DMA_SIZE - 1) >> 36)) {
+ 		printf("PANDORA LOG: DMA memory at 0x%llx is unusable\n", pu.dma_pa);
+ 		return;
+ 	}
+ 
++	printf("PANDORA LOG: init: DMA pa 0x%llx; ring alloc\n", pu.dma_pa);
+ 	pl_grow();
+ 
+ 	lck_mtx_lock(&pandora_log_lock);

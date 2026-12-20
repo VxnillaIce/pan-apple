@@ -14,3 +14,4 @@ pandora-gpu.patch
 pandora-cpu.patch
 pandora-smp-reset.patch
 pandora-bootstep.patch
+pandora-log-trace.patch
