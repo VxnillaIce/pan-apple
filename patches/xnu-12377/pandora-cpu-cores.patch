@@ -1,0 +1,30 @@
+# Pandora k288 (diagnostic): the CPU guard's 10 s report adds ArmCpu's per-core start step, timer interrupts and IPIs taken,
+# and IPIs sent, to find a core that stops taking interrupts (k287a: cpus=6 boots, SpringBoard/thermalmonitord hang).
+diff --git a/osfmk/arm64/pandora_cpu.c b/osfmk/arm64/pandora_cpu.c
+index e56e57f..a6c65ab 100644
+--- a/osfmk/arm64/pandora_cpu.c
++++ b/osfmk/arm64/pandora_cpu.c
+@@ -26,6 +26,9 @@
+ #include <pexpert/pexpert.h>
+ 
+ extern uint32_t processor_avail_count;  /* kern/processor.c: processors the scheduler runs on (k287: SMP check) */
++/* ArmCpu (same kernel image): per logical core start step (7 = running), architectural timer interrupts, IPIs taken (k288). */
++extern volatile uint32_t armcpu_smp_step[8], armcpu_core_timer[8], armcpu_core_sgi[8];
++extern volatile uint64_t armcpu_ipi_sent;
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void thread_deallocate(thread_t);
+@@ -297,6 +300,13 @@ cpu_thread(void *arg, wait_result_t result)
+ 				printf("; clock about %u MHz", cpu_clock_mhz());
+ 			}
+ 			printf("\n");
++			printf("PANDORA CPU: cores step/timer/ipi");
++			for (unsigned c = 0; c < 8; c++) {
++				if (c == 0 || armcpu_smp_step[c] != 0) {
++					printf(" %u:%u/%u/%u", c, armcpu_smp_step[c], armcpu_core_timer[c], armcpu_core_sgi[c]);
++				}
++			}
++			printf("; ipi sent %llu\n", (unsigned long long)armcpu_ipi_sent);
+ 		}
+ 	}
+ }

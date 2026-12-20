@@ -17,3 +17,4 @@ pandora-bootstep.patch
 pandora-log-trace.patch
 pandora-log-static-dma.patch
 pandora-cpu-online.patch
+pandora-cpu-cores.patch
