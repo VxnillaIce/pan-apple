@@ -67,3 +67,4 @@
 2026-12-20T13:49:17Z device aa15363 (k295 panic irq state + ArmCpu bdd90ed)
 2026-12-20T14:28:06Z device e6aca2c (k295 build fix)
 2026-12-20T14:50:46Z device 2986563 (k296 unfreed port)
+2026-12-20T15:09:22Z device c457ea0 (k296b gpu type table diag)
