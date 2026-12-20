@@ -1,10 +1,11 @@
 # Pandora k298: boot-arg pandora_execswap=NAME:/PATH[,NAME:/PATH] runs /PATH in place of an exec whose last path component is
 # NAME (iOS 16 port's sweetexecswap, 0100). First use: fairplayd.H2 -> /private/var/ngpu/bin/pandora_fairplayd.
+# k298b diagnostics: the replacement file at the first swaps, the activation error of swapped execs, how pandora_* programs exit.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 2467b24..5f8c12a 100644
+index 2467b24..f691303 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2949,6 +2949,74 @@ struct execsw {
+@@ -2949,6 +2949,91 @@ struct execsw {
   *	<ex_imgact>:???			[anything an imgact can return]
   *	EDEADLK				Process is being terminated
   */
@@ -68,6 +69,23 @@ index 2467b24..5f8c12a 100644
 +				if (swaps <= 16 || swaps % 100 == 0) {
 +					printf("PANDORA EXECSWAP: pid %d %s -> %s (swap %u)\n", pid, path, replacement, swaps);
 +				}
++				if (swaps <= 2) {   /* k298b: is the replacement there, and what is it */
++					vnode_t vp = NULLVP;
++					int lerr = vnode_lookup(replacement, 0, &vp, vfs_context_current());
++					if (!lerr) {
++						struct vnode_attr va;
++						VATTR_INIT(&va);
++						VATTR_WANTED(&va, va_data_size);
++						VATTR_WANTED(&va, va_mode);
++						VATTR_WANTED(&va, va_uid);
++						int aerr = vnode_getattr(vp, &va, vfs_context_current());
++						printf("PANDORA EXECSWAP: %s: type %d, size %llu, mode %o, uid %u (getattr %d)\n", replacement,
++						    vnode_vtype(vp), va.va_data_size, va.va_mode, va.va_uid, aerr);
++						vnode_put(vp);
++					} else {
++						printf("PANDORA EXECSWAP: %s: lookup error %d\n", replacement, lerr);
++					}
++				}
 +				break;
 +			}
 +		}
@@ -79,7 +97,15 @@ index 2467b24..5f8c12a 100644
  static int
  exec_activate_image(struct image_params *imgp)
  {
-@@ -2979,6 +3047,18 @@ exec_activate_image(struct image_params *imgp)
+@@ -2959,6 +3044,7 @@ exec_activate_image(struct image_params *imgp)
+ 	int once = 1;   /* save SGUID-ness for interpreted files */
+ 	int i;
+ 	int itercount = 0;
++	bool pandora_swapped = false;   /* Pandora k298b: this exec runs a pandora_execswap replacement */
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+ 
+ 	/*
+@@ -2979,6 +3065,19 @@ exec_activate_image(struct image_params *imgp)
  		goto bad_notrans;
  	}
  
@@ -87,6 +113,7 @@ index 2467b24..5f8c12a 100644
 +	{
 +		const char *replacement = pandora_exec_swap(excpath, proc_getpid(p));
 +		if (replacement) {
++			pandora_swapped = true;
 +			exec_reset_save_path(imgp);
 +			error = exec_save_path(imgp, CAST_USER_ADDR_T(replacement), UIO_SYSSPACE, &excpath);
 +			if (error) {
@@ -98,3 +125,40 @@ index 2467b24..5f8c12a 100644
  	/* Use excpath, which contains the copyin-ed exec path */
  	DTRACE_PROC1(exec, uintptr_t, excpath);
  
+@@ -3125,6 +3224,14 @@ bad:
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
++	if (pandora_swapped) {
++		static uint32_t pandora_swap_results;
++		uint32_t n = os_atomic_inc(&pandora_swap_results, relaxed);
++		if (error || n <= 4) {
++			printf("PANDORA EXECSWAP: pid %d image %s activation error %d\n", proc_getpid(p),
++			    imgp->ip_strings ? imgp->ip_strings : "?", error);
++		}
++	}
+ 	if (imgp->ip_strings) {
+ 		execargs_free(imgp);
+ 	}
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b5633e4..b557fac 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1647,6 +1647,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++	/* Pandora k298b: how a program run by pandora_execswap ends (its launchd job restarts it every 10 s in k298a). */
++	if (strncmp(proc_best_name(p), "pandora_", 8) == 0) {
++		static uint32_t pandora_swapped_exits;
++		uint32_t n = __atomic_add_fetch(&pandora_swapped_exits, 1U, __ATOMIC_RELAXED);
++		if (n <= 16 || n % 100 == 0) {
++			printf("PANDORA EXECSWAP: %s[%d] exits, status %#x (exit %d, signal %d), reason ns %u code %#llx, exit %u\n",
++			    proc_best_name(p), proc_getpid(p), rv, (rv >> 8) & 0xff, rv & 0x7f,
++			    exit_reason ? exit_reason->osr_namespace : 0, exit_reason ? exit_reason->osr_code : 0ULL, n);
++		}
++	}
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
