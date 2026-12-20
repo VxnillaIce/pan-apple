@@ -64,3 +64,4 @@
 2026-12-20T12:51:03Z device 5628f44 (k292 DSU Data store)
 2026-12-20T12:56:47Z device e18351c (k292 DSU Data store, build fix)
 2026-12-20T13:11:48Z device af3e6ec (k293 sigp recovery off)
+2026-12-20T13:49:17Z device aa15363 (k295 panic irq state + ArmCpu bdd90ed)
