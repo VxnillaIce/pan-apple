@@ -38,6 +38,8 @@
 #include <libkern/crypto/sha2.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pandora_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
@@ -47,6 +49,12 @@ extern "C" void pandora_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRa
 extern "C" unsigned pandora_image_count(void);
 extern "C" int pandora_image_info(unsigned index, char name[16], uint64_t *blocks);
 extern "C" int pandora_image_read(unsigned index, uint64_t lba, uint32_t count, void *out);
+// pandora-dsu-write.patch (k292): the one writable image (only "DSU", only with pandora_data_store=2).
+extern "C" int pandora_image_enable_write(unsigned index);
+extern "C" int pandora_image_write(unsigned index, uint64_t lba, uint32_t count, const void *src, int fua);
+extern "C" int pandora_image_sync(void);
+extern "C" unsigned pandora_ufs_gpt_check(void);
+extern "C" volatile uint64_t pandora_dsu_written_blocks, pandora_dsu_write_errors, pandora_dsu_verify_errors, pandora_dsu_syncs;
 extern "C" void pandora_storage_start(void);
 // package/watchdog/PandoraWatchdog.cpp (same archive): the IOWatchdog service for watchdogd.
 extern "C" void pandora_watchdog_start(void);
@@ -411,21 +419,97 @@ extern "C" int native_verified_block_root_authorized(dev_t device)
   return verdict;
 }
 
-// RamBlock's persistent-store interface (PersistOverlay.h). Pandora has no Data store: native_ufs_store_mode() is 0, so
-// RamBlock's attachStore() never opens one and Data stays in RAM. The kernel is linked statically, so every hook needs a
-// definition; all of them refuse, and nothing is ever read from or written to the phone's storage through them.
-extern "C" unsigned native_ufs_store_mode(void) { return 0; }
-extern "C" int native_ufs_store_open(uint64_t, uint64_t *first, const char **why)
+// RamBlock's persistent-store interface (PersistOverlay.h), k292 (DSU step 4). The store window is the Android DSU file
+// (pandora-images "DSU", 15,625,000 blocks): block 0 the overlay header ("SHNGDATA", bound to the SHA-256 of the Data
+// seed), then the presence bitmap, then one block per Data page. Boot-arg pandora_data_store: 0 or absent = no store
+// (Data in RAM, nothing written: the default); 1 = read only (the window is read, never written); 2 = read-write.
+// The window is made anew only with data-reset=1 (RamBlock: any other boot keeps a window it does not recognise
+// untouched). Writes reach only the DSU's extents (pandora-dsu-write.patch), every chunk read back unless
+// pandora_dsu_verify=0. RamBlock writes back (cached writes, its synchronize or a 5 s timer flushes) unless data-fua=1.
+namespace {
+unsigned dsuIndex = ~0u;
+unsigned storeMode = 0;
+uint64_t storeWindow = 0;
+}
+extern "C" unsigned native_ufs_store_mode(void) { return storeMode; }
+extern "C" int native_ufs_store_open(uint64_t blocks, uint64_t *first, const char **why)
 {
   if (first) *first = 0;
-  if (why) *why = "Pandora has no persistent Data store";
-  return 0;
+  const char *refusal = !storeMode ? "no pandora_data_store" : blocks > 15625000ULL ? "window larger than the DSU" :
+                        pandora_ufs_gpt_check() != 0 ? "userdata GPT entry changed or unreadable" : nullptr;
+  if (refusal) {
+    if (why) *why = refusal;
+    printf("PANDORA DSU: store refused: %s""" + N + """", refusal);
+    if (storeMode == 2) storeMode = 1;
+    return 0;
+  }
+  storeWindow = blocks;
+  printf("PANDORA DSU: store open: window %llu of 15625000 blocks, %s""" + N + """", blocks, storeMode == 2 ? "read-write" : "read only");
+  return 1;
 }
-extern "C" int native_ufs_store_read(uint64_t, uint32_t, void *) { return 0; }
-extern "C" int native_ufs_store_write(uint64_t, uint32_t, const void *) { return 0; }
-extern "C" int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) { return 0; }
-extern "C" int native_ufs_store_sync(void) { return 0; }
-extern "C" unsigned native_ufs_store_gpt_check(void) { return 0xff; }
+extern "C" int native_ufs_store_read(uint64_t block, uint32_t count, void *out)
+{
+  if (!storeWindow || block >= storeWindow || count > storeWindow - block) return 0;
+  return pandora_image_read(dsuIndex, block, count, out) == 0;
+}
+static int store_write(uint64_t block, uint32_t count, const void *in, int fua)
+{
+  if (storeMode != 2 || !storeWindow || block >= storeWindow || count > storeWindow - block) return 0;
+  return pandora_image_write(dsuIndex, block, count, in, fua) == 0;
+}
+extern "C" int native_ufs_store_write(uint64_t block, uint32_t count, const void *in) { return store_write(block, count, in, 1); }
+extern "C" int native_ufs_store_write_cached(uint64_t block, uint32_t count, const void *in)
+{
+  return store_write(block, count, in, 0);
+}
+extern "C" int native_ufs_store_sync(void) { return storeMode == 2 && pandora_image_sync() == 0; }
+extern "C" unsigned native_ufs_store_gpt_check(void) { return storeMode ? pandora_ufs_gpt_check() : 0xff; }
+
+// Every 30 s while a store is configured: RamBlock's persistence state and the DSU transport counters.
+extern "C" volatile uint32_t native_data_persist_state, native_data_persist_header, native_data_write_back;
+extern "C" volatile uint64_t native_data_persist_present, native_data_persist_errors, native_data_flushes,
+    native_data_io_writes, native_data_io_write_bytes, native_data_io_reads, native_data_io_read_bytes;
+static void store_report(thread_call_param_t, thread_call_param_t call)
+{
+  printf("PANDORA DSU: data state %u header %u write-back %u, %llu pages present; io %llu reads %llu MiB, %llu writes %llu MiB,"
+         " %llu flushes, %llu errors; dsu %llu blocks written, %llu syncs, write errors %llu, verify errors %llu""" + N + """",
+         native_data_persist_state, native_data_persist_header, native_data_write_back, native_data_persist_present,
+         native_data_io_reads, native_data_io_read_bytes >> 20, native_data_io_writes, native_data_io_write_bytes >> 20,
+         native_data_flushes, native_data_persist_errors, pandora_dsu_written_blocks, pandora_dsu_syncs,
+         pandora_dsu_write_errors, pandora_dsu_verify_errors);
+  uint64_t deadline;
+  clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
+  thread_call_enter1_delayed(static_cast<thread_call_t>(call), call, deadline);
+}
+
+// Picks the DSU image for the store from boot-arg pandora_data_store before the Data disk starts.
+static void setup_data_store(unsigned images)
+{
+  uint32_t mode = 0;
+  PE_parse_boot_argn("pandora_data_store", &mode, sizeof(mode));
+  if (mode != 1 && mode != 2) return;
+  for (unsigned i = 0; i < images; i++) {
+    char name[16];
+    uint64_t n = 0;
+    if (pandora_image_info(i, name, &n) == 0 && __builtin_strncmp(name, "DSU", 16) == 0) {
+      if (n == 15625000ULL) dsuIndex = i;
+      break;
+    }
+  }
+  if (dsuIndex == ~0u) {
+    printf("PANDORA DSU: pandora_data_store=%u but no 15625000-block image DSU: no store""" + N + """", mode);
+    return;
+  }
+  if (mode == 2 && pandora_image_enable_write(dsuIndex) != 0) mode = 1;
+  storeMode = mode;
+  printf("PANDORA DSU: Data store on image %u, %s""" + N + """", dsuIndex, mode == 2 ? "read-write" : "read only");
+  thread_call_t call = thread_call_allocate(store_report, nullptr);
+  if (call) {
+    uint64_t deadline;
+    clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
+    thread_call_enter1_delayed(call, call, deadline);
+  }
+}
 // RamBlock returns the loader's copy of a packed seed to the VM with boot-payload-release=1 through this (weak) hook,
 // which this kernel lacks. Pandora keeps that copy (1.1 MiB): false = not released.
 extern "C" bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
@@ -439,8 +523,8 @@ extern "C" int sheng_boot_watchdog_policy(void *, uint64_t)
 }
 
 // The Data seed the image builder placed in /chosen/memory-map (PackedRAMDisk): UniXNU's NativeRamBlock serves it from RAM
-// for the scratch Data mount (offline-owner-systemos-mount.patch, XNU_OWNER_DATA_MOUNT). Volatile: no store hooks
-// (native_ufs_store_*) are defined, so nothing is written to the phone's storage. No seed, no disk.
+// for the scratch Data mount (offline-owner-systemos-mount.patch, XNU_OWNER_DATA_MOUNT). Volatile unless boot-arg
+// pandora_data_store selects the DSU store (native_ufs_store_* above). No seed, no disk.
 static void start_data_disk(IOService *provider)
 {
   IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
@@ -688,7 +772,8 @@ extern "C" void pandora_storage_start(void)
            win.blocks, hashes ? ", every read SHA-256 checked" : "");
   }
   if (sb) IOFreeAligned(sb, kBlock);
-  probe_dsu(images);
+  setup_data_store(images);
+  if (!storeMode) probe_dsu(images);   // the read probe of step 3 only while the DSU is not the store
   start_data_disk(provider);
   provider->release();
   printf("PANDORA STORAGE: %u of %u windows published\n", published, count);
