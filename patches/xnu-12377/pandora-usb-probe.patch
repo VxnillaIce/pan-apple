@@ -31,7 +31,7 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
  	assert(ml_get_interrupts_enabled() == FALSE);
 diff --git a/osfmk/arm64/pandora_usb.c b/osfmk/arm64/pandora_usb.c
 new file mode 100644
-index 0000000..d6f028f
+index 0000000..d559d96
 --- /dev/null
 +++ b/osfmk/arm64/pandora_usb.c
 @@ -0,0 +1,125 @@
@@ -55,15 +55,15 @@ index 0000000..d6f028f
 + * translation off (spk6), so the controller's DMA sees physical addresses.
 + */
 +#if defined(__arm64__)
-+#include <sys/param.h>
-+#include <sys/systm.h>
++#include <mach/mach_types.h>
++#include <kern/kern_types.h>
++#include <kern/misc_protos.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
-+#include <vm/vm_kern.h>
-+#include <vm/pmap.h>
++#include <string.h>
 +
 +extern kern_return_t thread_terminate(thread_t);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
