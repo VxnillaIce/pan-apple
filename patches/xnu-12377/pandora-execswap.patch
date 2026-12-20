@@ -1,0 +1,100 @@
+# Pandora k298: boot-arg pandora_execswap=NAME:/PATH[,NAME:/PATH] runs /PATH in place of an exec whose last path component is
+# NAME (iOS 16 port's sweetexecswap, 0100). First use: fairplayd.H2 -> /private/var/ngpu/bin/pandora_fairplayd.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2467b24..5f8c12a 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2949,6 +2949,74 @@ struct execsw {
+  *	<ex_imgact>:???			[anything an imgact can return]
+  *	EDEADLK				Process is being terminated
+  */
++/*
++ * Pandora k298 (iOS 16 port's sweetexecswap, 0100): boot-arg pandora_execswap=NAME:/PATH[,NAME:/PATH] (at most 4 pairs).
++ * An exec whose path's last component is NAME runs /PATH instead: the same process, arguments and environment, so a
++ * launchd job keeps its Mach services and its identity in launchd while its program is ours. Used for programs of the
++ * verified system volume that cannot work on this phone, such as fairplayd.H2 (exits at start: no FairPlay driver or
++ * keys) answered by pandora_fairplayd from Data. /PATH must pass AMFI as usual (the owner trust module). Logged per swap
++ * (first 16, then every 100th).
++ */
++#define PANDORA_EXECSWAP_PAIRS 4
++static LCK_MTX_DECLARE(pandora_execswap_lock, &proc_lck_grp);
++static const char *
++pandora_exec_swap(const char *path, int pid)
++{
++	static char arg[256];
++	static const char *names[PANDORA_EXECSWAP_PAIRS], *paths[PANDORA_EXECSWAP_PAIRS];
++	static unsigned pairs, swaps;
++	static bool parsed;
++	const char *replacement = NULL;
++
++	lck_mtx_lock(&pandora_execswap_lock);
++	if (!parsed) {
++		parsed = true;
++		if (PE_parse_boot_argn("pandora_execswap", arg, sizeof(arg)) && strnlen(arg, sizeof(arg)) < sizeof(arg) - 1) {
++			char *s = arg;
++			while (*s && pairs < PANDORA_EXECSWAP_PAIRS) {
++				char *end = strchr(s, ',');
++				if (end) {
++					*end = 0;
++				}
++				char *colon = strchr(s, ':');
++				bool good = colon && colon != s && colon - s <= 31 && colon[1] == '/' && colon[2];
++				for (char *c = s; good && *c; c++) {
++					good = *c > ' ' && (c < colon ? *c != '/' && *c != ':' : true);
++				}
++				if (good) {
++					*colon = 0;
++					names[pairs] = s;
++					paths[pairs] = colon + 1;
++					printf("PANDORA EXECSWAP: %s -> %s\n", names[pairs], paths[pairs]);
++					pairs++;
++				} else {
++					printf("PANDORA EXECSWAP: ignored malformed entry '%s'\n", s);
++				}
++				if (!end) {
++					break;
++				}
++				s = end + 1;
++			}
++		}
++	}
++	if (pairs) {
++		const char *base = strrchr(path, '/');
++		base = base ? base + 1 : path;
++		for (unsigned i = 0; i < pairs; i++) {
++			if (strcmp(base, names[i]) == 0) {
++				replacement = paths[i];
++				swaps++;
++				if (swaps <= 16 || swaps % 100 == 0) {
++					printf("PANDORA EXECSWAP: pid %d %s -> %s (swap %u)\n", pid, path, replacement, swaps);
++				}
++				break;
++			}
++		}
++	}
++	lck_mtx_unlock(&pandora_execswap_lock);
++	return replacement;
++}
++
+ static int
+ exec_activate_image(struct image_params *imgp)
+ {
+@@ -2979,6 +3047,18 @@ exec_activate_image(struct image_params *imgp)
+ 		goto bad_notrans;
+ 	}
+ 
++	/* Pandora k298: an Apple program exec'd in place of another (pandora_execswap, above). */
++	{
++		const char *replacement = pandora_exec_swap(excpath, proc_getpid(p));
++		if (replacement) {
++			exec_reset_save_path(imgp);
++			error = exec_save_path(imgp, CAST_USER_ADDR_T(replacement), UIO_SYSSPACE, &excpath);
++			if (error) {
++				goto bad_notrans;
++			}
++		}
++	}
++
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);
+ 

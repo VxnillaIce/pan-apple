@@ -25,3 +25,4 @@ pandora-dsu-write.patch
 pandora-sigp-recover-off.patch
 pandora-panic-irq-state.patch
 pandora-dpu-fill.patch
+pandora-execswap.patch
