@@ -48,3 +48,4 @@
 2026-12-19T20:53:57Z device 3f9b98b (k275b: compile fix)
 2026-12-19T23:44:27Z device a61e030 (k276b sandbox grant)
 2026-12-20T04:24:25Z device 5bd39ec (k277 IO-coherent owned BOs)
+2026-12-20T07:11:45Z device 468203b (k278 display hand-off 0x4148)
