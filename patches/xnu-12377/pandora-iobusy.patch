@@ -1,0 +1,117 @@
+Pandora IOKit busy dump (k303 diagnostic, look-only): the pandora_hang reporter thread also prints every IOService
+whose busy count is not zero at about 30/90/180 s ("PANDORA IOBUSY <n>: name (class) busy N state S; provider ..."),
+to find what keeps IOKit from going quiet (Settings waits for that in wait_for_IOKit_to_quiesce, k302a).
+
+diff --git a/bsd/kern/pandora_hang.c b/bsd/kern/pandora_hang.c
+index c82ebfd..cf8becb 100755
+--- a/bsd/kern/pandora_hang.c
++++ b/bsd/kern/pandora_hang.c
+@@ -22,6 +22,8 @@
+ #include <pexpert/pexpert.h>
+ 
+ void pandora_hang_start(void);
++/* iokit/Kernel/PandoraIOBusy.cpp: print every IOService whose busy count is not zero (k303). */
++void pandora_iokit_busy_dump(unsigned int shot);
+ 
+ #define PH_BUF_SIZE     (512u << 10)
+ #define PH_LINE_BYTES   64u
+@@ -31,6 +33,8 @@ void pandora_hang_start(void);
+ static char ph_names[128];
+ static int ph_found_pid;
+ static const uint32_t ph_ages[] = { 20, 60, 150 };
++/* uptime-ish marks (thread start + N s) for the IOKit busy dumps */
++static const uint32_t ph_busy_at[] = { 30, 90, 180 };
+ 
+ #define PH_MAX_TIDS     32u
+ static uint64_t ph_tids[PH_MAX_TIDS];
+@@ -162,9 +166,15 @@ ph_thread(__unused void *param, __unused wait_result_t wr)
+ 	int pid = 0;
+ 	uint64_t seen_ns = 0;
+ 	uint32_t taken_for_pid = 0, shots = 0;
++	uint32_t ticks = 0, busy_dumps = 0;
+ 
+ 	while (shots < PH_MAX_SHOTS) {
+ 		delay_for_interval(PH_PERIOD_S, (uint32_t)NSEC_PER_SEC);
++		ticks++;
++		if (busy_dumps < sizeof(ph_busy_at) / sizeof(ph_busy_at[0]) && ticks * PH_PERIOD_S >= ph_busy_at[busy_dumps]) {
++			busy_dumps++;
++			pandora_iokit_busy_dump(busy_dumps);
++		}
+ 		ph_found_pid = 0;
+ 		proc_iterate(PROC_ALLPROCLIST, ph_callout, NULL, ph_filter, NULL);
+ 		uint64_t now_ns;
+diff --git a/iokit/Kernel/PandoraIOBusy.cpp b/iokit/Kernel/PandoraIOBusy.cpp
+new file mode 100755
+index 0000000..9bf938e
+--- /dev/null
++++ b/iokit/Kernel/PandoraIOBusy.cpp
+@@ -0,0 +1,57 @@
++/*
++ * Pandora IOKit busy dump (look-only diagnostic, called from bsd/kern/pandora_hang.c).
++ *
++ * Settings waits in SystemConfiguration's wait_for_IOKit_to_quiesce until configd's InterfaceNamer sees the IOKit
++ * registry quiet or times out (4-5 min on the port). This walks the IOService plane and prints every service whose
++ * busy count is not zero; the deepest busy ones (busy itself, no busy child) are what keeps IOKit from going quiet.
++ * Nothing is changed.
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IORegistryEntry.h>
++#include <IOKit/IOLib.h>
++
++#define PANDORA_IOBUSY_MAX_LINES 160u
++
++extern "C" void pandora_iokit_busy_dump(unsigned int shot);
++
++extern "C" void
++pandora_iokit_busy_dump(unsigned int shot)
++{
++	IORegistryIterator *iter = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++	if (iter == NULL) {
++		IOLog("PANDORA IOBUSY %u: no registry iterator\n", shot);
++		return;
++	}
++	unsigned int busy = 0, total = 0, rounds = 0;
++	do {
++		iter->reset();
++		busy = 0;
++		total = 0;
++		rounds++;
++		IORegistryEntry *entry;
++		while ((entry = iter->getNextObject()) != NULL) {
++			IOService *service = OSDynamicCast(IOService, entry);
++			if (service == NULL) {
++				continue;
++			}
++			total++;
++			UInt32 count = service->getBusyState();
++			if (count == 0) {
++				continue;
++			}
++			busy++;
++			if (busy > PANDORA_IOBUSY_MAX_LINES) {
++				continue;
++			}
++			IOService *provider = service->getProvider();
++			IOLog("PANDORA IOBUSY %u: %s (%s) busy %u state %#x; provider %s (%s) busy %u\n", shot,
++			    service->getName(), service->getMetaClass()->getClassName(), (unsigned int)count,
++			    (unsigned int)service->getState(),
++			    provider != NULL ? provider->getName() : "-",
++			    provider != NULL ? provider->getMetaClass()->getClassName() : "-",
++			    provider != NULL ? (unsigned int)provider->getBusyState() : 0u);
++		}
++	} while (!iter->isValid() && rounds < 3);
++	iter->release();
++	IOLog("PANDORA IOBUSY %u: %u of %u services busy\n", shot, busy, total);
++}
+diff --git a/iokit/conf/files b/iokit/conf/files
+index c72c690..66b508a 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -46,6 +46,7 @@ iokit/Kernel/IODeviceTreeSupport.cpp			optional iokitcpp
+ iokit/Kernel/IORegistryEntry.cpp			optional iokitcpp
+ iokit/Kernel/IOService.cpp				optional iokitcpp
+ iokit/Kernel/IOServicePM.cpp				optional iokitcpp
++iokit/Kernel/PandoraIOBusy.cpp				optional iokitcpp
+ iokit/Kernel/IOPMinformee.cpp				optional iokitcpp
+ iokit/Kernel/IOPMinformeeList.cpp			optional iokitcpp
+ iokit/Kernel/IOPMPowerStateQueue.cpp			optional iokitcpp

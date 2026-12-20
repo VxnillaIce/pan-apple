@@ -30,3 +30,4 @@ pandora-usb-probe.patch
 pandora-usb-serial.patch
 pandora-exitlog.patch
 pandora-hangshot.patch
+pandora-iobusy.patch
