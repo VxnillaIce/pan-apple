@@ -3,12 +3,14 @@
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
-@@ -64,4 +64,5 @@
+@@ -64,6 +64,7 @@
+ osfmk/arm64/sleh.c			standard
  osfmk/arm64/pandora_cssc.c		standard
  osfmk/arm64/pandora_log.c		standard
 +osfmk/arm64/pandora_usb.c		standard
  osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
  osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
