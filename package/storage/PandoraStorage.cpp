@@ -60,6 +60,7 @@ extern "C" void pandora_buttons_start(void);
 extern "C" void pandora_touch_init(void);
 // Its iOS side: an IOHIDDevice for the original IOHIDFamily (package/input/PandoraTouch.cpp), the transport's sink.
 extern "C" void pandora_touch_hid_start(void);
+extern "C" void pandora_cpu_init(void);  // pandora-cpu.patch: CPU clock, boot-arg pandora_cpu (absent: nothing)
 extern "C" void pandora_gpu_init(void);  // pandora-gpu.patch: Adreno bring-up, boot-arg pandora_gpu=N (absent: nothing)
 extern "C" void pandora_adreno_start(void);  // package/gpu: AGXAccelerator + user client, boot-arg pandora_gpu_metal=1
 extern "C" const OSMetaClass *native_source_storage_parent(void);
@@ -546,6 +547,7 @@ extern "C" void pandora_storage_start(void)
   pandora_buttons_start();    // independent of everything below
   pandora_touch_init();       // independent of everything below
   pandora_touch_hid_start();  // independent of everything below (after the buttons: IOHIDFamily loaded)
+  pandora_cpu_init();         // k281: CPU clock (boot-arg pandora_cpu; osfmk/arm64/pandora_cpu.c, its own thread)
   pandora_gpu_init();         // after the images are offered: its firmware is the GPUFW image
   pandora_adreno_start();     // after pandora_gpu_init (its hook and functions); opens wait for level 14
   uint32_t on = 1;

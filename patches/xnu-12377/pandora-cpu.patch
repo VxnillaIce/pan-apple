@@ -1,0 +1,331 @@
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -73,5 +73,6 @@
+ osfmk/arm64/adreno/ArmSmmu4KProgram.c		standard
+ osfmk/arm64/adreno/ArmSmmu4KStreams.c		standard
++osfmk/arm64/pandora_cpu.c		standard
+ osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm
+diff --git a/osfmk/arm64/pandora_cpu.c b/osfmk/arm64/pandora_cpu.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/pandora_cpu.c
+@@ -0,0 +1,316 @@
++/*
++ * Pandora (Xiaomi 17 Pro, SM8850) CPU clock for the iOS 27 kernel (docs/PANDORA_IOS27_PLAN.md, G4 step a, k281).
++ * From the iOS 16 driver (pan-apple xnu/patches 0200-0213, bsd/dev/pandora_cpu.c): its SCMI channel, level table,
++ * clock measure and temperature sensors, without its governor (iOS 27 runs one core, cpus=1, the boot CPU in domain 0).
++ *
++ * The CPU frequencies are set by the CPUCP firmware. Android asks it through SCMI (performance protocol 0x13) on the
++ * "pdp" channel: doorbell qcom,pdp0 at 0x19980000 + 0x100 + channel * 8 + 4 (Linux qcom-cpucp-mbox.c), the request
++ * area at 0x81f08100 (arm,scmi-shmem layout, drivers/firmware/arm_scmi/shmem.c). Cores 0-5 are performance domain 0
++ * (384 MHz - 3.63 GHz, 28 levels), cores 6-7 domain 1. The bootloader leaves domain 0 at level 11 (1.67 GHz).
++ *
++ * Boot-arg pandora_cpu: 0 or absent nothing; 1 report only (SCMI version, domain 0's levels, limits and current level,
++ * the boot CPU's clock, the temperatures); 2 also sets domain 0 to level pandora_cpu_fix0 (default: the firmware's
++ * sustained level, else 23 = 3.19 GHz) and keeps it there under a temperature guard: every 100 ms, a little-core sensor
++ * at or over 95 C (Android's thermal HAL acts at 105 C) takes the level one step down, never under the bootloader's 11;
++ * all under 85 C let it climb back one step. A level that the firmware does not take is reported and left alone.
++ * Every 10 s one line: level, hottest sensors, and every 30 s the measured clock (dependent adds over 10 ms; on these
++ * cores the measure reads about 1.36 x the clock, iOS 16 freq tests).
++ */
++#include <mach/mach_types.h>
++#include <kern/kern_types.h>
++#include <kern/misc_protos.h>
++#include <string.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void thread_deallocate(thread_t);
++
++#define PDP_MBOX_TX_PA          0x19980000ull   /* qcom,pdp0 "tx" registers */
++#define PDP_MBOX_TX_CMD(ch)     (0x100u + (ch) * 8u + 4u)
++#define PDP_SHMEM_PA            0x81f08000ull   /* pdp-sram: rx area at +0x000, tx area at +0x100 */
++#define PDP_SHMEM_TX            0x100u
++#define PDP_SHMEM_SIZE          0x80u
++#define SCMI_PROTO_PERF         0x13u
++#define SCMI_FREE               0x1u
++#define SCMI_ERROR              0x2u
++#define CPU_IOS_RAM_PA          0x8c0000000ull  /* iOS's own memory starts here: never map a firmware address above */
++
++static vm_offset_t cpu_mbox, cpu_shmem, cpu_fast;
++static uint32_t cpu_token;
++static int cpu_chan;
++
++static const uint32_t cpu_khz0[] = { 384000, 537600, 691200, 787200, 883200, 998400, 1113600, 1228800, 1324800, 1440000,
++	1555200, 1670400, 1785600, 1900800, 1996800, 2112000, 2227200, 2361600, 2496000, 2611200, 2745600, 2899200, 3033600,
++	3187200, 3302400, 3398400, 3513600, 3628800 };
++#define CPU_LEVELS0     (sizeof(cpu_khz0) / sizeof(cpu_khz0[0]))
++#define CPU_FLOOR0      11u   /* 1.67 GHz, as the bootloader leaves it */
++#define CPU_NO_TEMP     (-2147483647 - 1)
++
++static uint32_t
++rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static void
++wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++/* One SCMI command on the pdp channel by polling the request area (channel_status +4, flags +0x10, length +0x14,
++ * header +0x18, payload +0x1c). The response's 32-bit words (status first) go to OUT. */
++static int
++scmi_call(uint32_t proto, uint32_t msg, const uint32_t *in, uint32_t nin, uint32_t *out, uint32_t maxout, uint32_t *nout)
++{
++	const vm_offset_t sh = cpu_shmem + PDP_SHMEM_TX;
++	uint64_t deadline;
++	*nout = 0;
++	clock_interval_to_deadline(30, NSEC_PER_MSEC, &deadline);
++	while (!(rd32(sh, 0x4) & SCMI_FREE)) {
++		if (mach_absolute_time() > deadline) {
++			return -1;   /* channel never free */
++		}
++	}
++	const uint32_t token = (++cpu_token) & 0x3ffu;
++	wr32(sh, 0x4, 0);
++	wr32(sh, 0x10, 0);
++	wr32(sh, 0x14, 4 + nin * 4);
++	wr32(sh, 0x18, (msg & 0xff) | (proto & 0xff) << 10 | token << 18);
++	for (uint32_t i = 0; i < nin; i++) {
++		wr32(sh, 0x1c + i * 4, in[i]);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr32(cpu_mbox, PDP_MBOX_TX_CMD(0), token | 1u);
++	clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
++	for (;;) {
++		const uint32_t st = rd32(sh, 0x4);
++		if ((st & (SCMI_FREE | SCMI_ERROR)) && ((rd32(sh, 0x18) >> 18) & 0x3ffu) == token) {
++			if (st & SCMI_ERROR) {
++				return -3;
++			}
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			return -2;   /* no answer */
++		}
++	}
++	const uint32_t len = rd32(sh, 0x14);
++	uint32_t words = len >= 4 ? (len - 4) / 4 : 0;
++	if (words > (PDP_SHMEM_SIZE - 0x1c) / 4) {
++		words = (PDP_SHMEM_SIZE - 0x1c) / 4;
++	}
++	for (uint32_t i = 0; i < words && i < maxout; i++) {
++		out[i] = rd32(sh, 0x1c + i * 4);
++	}
++	*nout = words < maxout ? words : maxout;
++	return 0;
++}
++
++/* Domain 0's current level (message 8), or ~0. */
++static uint32_t
++cpu_level_now(void)
++{
++	uint32_t in[1] = { 0 }, out[4], n = 0;
++	return (!scmi_call(SCMI_PROTO_PERF, 0x8, in, 1, out, 4, &n) && n > 1 && out[0] == 0) ? out[1] : ~0u;
++}
++
++/* Set domain 0's level: by SCMI (message 7) or, once SCMI was not followed, the fast channel the firmware describes. */
++static int
++cpu_set(uint32_t level)
++{
++	if (cpu_chan == 2 && cpu_fast) {
++		*(volatile uint32_t *)cpu_fast = level;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		return 0;
++	}
++	uint32_t in[2] = { 0, level }, out[4], n = 0;
++	const int r = scmi_call(SCMI_PROTO_PERF, 0x7, in, 2, out, 4, &n);
++	return r ? r : (n ? (int)out[0] : -4);
++}
++
++/* The clock of the CPU this runs on, in MHz: dependent adds (one per cycle) over 10 ms. */
++static uint32_t
++cpu_clock_mhz(void)
++{
++	uint64_t span, start, now, x = 1, rounds = 0, ns;
++	nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &span);
++	start = mach_absolute_time();
++	do {
++		for (int i = 0; i < 1000; i++) {
++			__asm__ volatile (
++                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
++                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
++                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
++                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
++                                : "+r"(x));
++		}
++		rounds += 1000;
++		now = mach_absolute_time();
++	} while (now - start < span);
++	absolutetime_to_nanoseconds(now - start, &ns);
++	return ns ? (uint32_t)(rounds * 16 * 1000 / ns) : 0;
++}
++
++/* The little cores' temperature sensors (qcom,tsens-v2, tsens1 at 0xc22a000: sensor S at +0xa0 + 4 S, bits 0-11 signed
++ * tenths of a degree, bit 21 valid; cores 0-5, two each), and the big cores' (tsens3 at 0xc22c000, 4 sensors). */
++static vm_offset_t cpu_tsens_little, cpu_tsens_big;
++
++static int32_t
++cpu_temp_max(vm_offset_t tm, uint32_t count)
++{
++	int32_t best = CPU_NO_TEMP;
++	for (uint32_t s = 0; tm && s < count; s++) {
++		const uint32_t v = rd32(tm, 0xa0 + s * 4);
++		if (v & (1u << 21)) {
++			const int32_t t = (int32_t)(v << 20) >> 20;
++			best = t > best ? t : best;
++		}
++	}
++	return best;
++}
++
++static void
++cpu_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline((event_t)&cpu_sleep_ms, THREAD_UNINT, deadline);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++cpu_report_probe(void)
++{
++	uint32_t out[32], n = 0, in[2] = { 0, 0 };
++	int r = scmi_call(SCMI_PROTO_PERF, 0x0, NULL, 0, out, 32, &n);
++	printf("PANDORA CPU: SCMI perf version: error %d status %d version 0x%x\n", r, n ? (int)out[0] : 0, n > 1 ? out[1] : 0);
++	r = scmi_call(SCMI_PROTO_PERF, 0x3, in, 1, out, 32, &n);
++	printf("PANDORA CPU: domain 0 attributes: error %d status %d flags 0x%x rate limit %u us sustained %u kHz level %u\n",
++	    r, n ? (int)out[0] : 0, n > 1 ? out[1] : 0, n > 2 ? out[2] : 0, n > 3 ? out[3] : 0, n > 4 ? out[4] : 0);
++	r = scmi_call(SCMI_PROTO_PERF, 0x6, in, 1, out, 32, &n);
++	printf("PANDORA CPU: domain 0 limits: error %d status %d max %u min %u; level now %d\n", r, n ? (int)out[0] : 0,
++	    n > 1 ? out[1] : 0, n > 2 ? out[2] : 0, (int)cpu_level_now());
++}
++
++/* The firmware's sustained level for domain 0 (domain attributes word 4), or ~0. */
++static uint32_t
++cpu_sustained(void)
++{
++	uint32_t in[1] = { 0 }, out[12], n = 0;
++	return (!scmi_call(SCMI_PROTO_PERF, 0x3, in, 1, out, 12, &n) && n > 4 && out[0] == 0) ? out[4] : ~0u;
++}
++
++/* The fast channel the firmware describes for domain 0's level set (message 0xb), mapped when plausible. */
++static void
++cpu_fast_channel(void)
++{
++	uint32_t in[2] = { 0, 0x7 }, out[16], n = 0;
++	const int r = scmi_call(SCMI_PROTO_PERF, 0xb, in, 2, out, 16, &n);
++	const uint64_t chan = n > 4 ? ((uint64_t)out[4] << 32 | out[3]) : 0;
++	if (!r && n >= 6 && out[0] == 0 && chan && chan < CPU_IOS_RAM_PA && out[5] >= 4) {
++		const vm_offset_t page = ml_io_map(chan & ~0xfffull, 0x1000);
++		cpu_fast = page ? page + (chan & 0xfff) : 0;
++	}
++	printf("PANDORA CPU: domain 0 fast channel: error %d, %u words, at 0x%llx (%s)\n", r, n, chan, cpu_fast ? "mapped" : "not used");
++}
++
++static void
++cpu_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	uint32_t mode = 0, fix = ~0u;
++	(void)PE_parse_boot_argn("pandora_cpu", &mode, sizeof(mode));
++	(void)PE_parse_boot_argn("pandora_cpu_fix0", &fix, sizeof(fix));
++	cpu_mbox = ml_io_map(PDP_MBOX_TX_PA, 0x1000);
++	cpu_shmem = ml_io_map(PDP_SHMEM_PA, 0x1000);
++	cpu_tsens_little = ml_io_map(0xc22a000ull, 0x1000);
++	cpu_tsens_big = ml_io_map(0xc22c000ull, 0x1000);
++	if (!cpu_mbox || !cpu_shmem) {
++		printf("PANDORA CPU: no mapping of the SCMI channel\n");
++		return;
++	}
++	cpu_report_probe();
++	printf("PANDORA CPU: boot CPU about %u MHz (the measure reads about 1.36 x the clock); little %d, big %d tenths C\n",
++	    cpu_clock_mhz(), cpu_temp_max(cpu_tsens_little, 12), cpu_temp_max(cpu_tsens_big, 4));
++	if (mode < 2) {
++		return;
++	}
++	uint32_t target = fix;
++	if (target >= CPU_LEVELS0) {
++		const uint32_t s = cpu_sustained();
++		target = s < CPU_LEVELS0 ? s : 23u;
++	}
++	if (target < CPU_FLOOR0) {
++		target = CPU_FLOOR0;
++	}
++	int r = cpu_set(target);
++	cpu_sleep_ms(20);
++	uint32_t now = cpu_level_now();
++	if (now != target) {
++		cpu_fast_channel();
++		if (cpu_fast) {
++			cpu_chan = 2;
++			r = cpu_set(target);
++			cpu_sleep_ms(20);
++			now = cpu_level_now();
++		}
++	}
++	printf("PANDORA CPU: domain 0 to level %u (%u MHz) by %s: result %d, firmware level now %d; boot CPU about %u MHz\n",
++	    target, cpu_khz0[target] / 1000, cpu_chan == 2 ? "fast channel" : "SCMI", r, (int)now, cpu_clock_mhz());
++	if (now != target) {
++		printf("PANDORA CPU: the firmware did not take the level: left as it is\n");
++		return;
++	}
++	uint32_t level = target, ticks = 0, downs = 0, ups = 0;
++	for (;;) {
++		cpu_sleep_ms(100);
++		ticks++;
++		const int32_t little = cpu_temp_max(cpu_tsens_little, 12), big = cpu_temp_max(cpu_tsens_big, 4);
++		const int32_t hot = little > big ? little : big;
++		uint32_t want = level;
++		if (hot >= 950 && level > CPU_FLOOR0) {
++			want = level - 1;
++			downs++;
++		} else if (hot != CPU_NO_TEMP && hot < 850 && level < target) {
++			want = level + 1;
++			ups++;
++		}
++		if (want != level && cpu_set(want) == 0) {
++			level = want;
++		}
++		if (ticks % 100 == 0) {
++			const uint32_t fw = cpu_level_now();
++			if (fw < CPU_LEVELS0 && fw != level) {
++				(void)cpu_set(level);   /* something else moved it: ask again */
++			}
++			printf("PANDORA CPU: level %u (%u MHz, firmware %d), little %d.%d C, big %d.%d C, %u steps down, %u up",
++			    level, cpu_khz0[level] / 1000, (int)fw, little / 10, (little < 0 ? -little : little) % 10, big / 10,
++			    (big < 0 ? -big : big) % 10, downs, ups);
++			if (ticks % 300 == 0) {
++				printf("; clock about %u MHz", cpu_clock_mhz());
++			}
++			printf("\n");
++		}
++	}
++}
++
++/* From the device package (pandora_storage_start), beside pandora_gpu_init. */
++void pandora_cpu_init(void);
++void
++pandora_cpu_init(void)
++{
++	uint32_t mode = 0;
++	(void)PE_parse_boot_argn("pandora_cpu", &mode, sizeof(mode));
++	if (!mode) {
++		return;
++	}
++	thread_t thread;
++	if (kernel_thread_start(cpu_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
