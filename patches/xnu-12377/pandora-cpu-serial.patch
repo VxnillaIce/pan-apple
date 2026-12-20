@@ -1,0 +1,27 @@
+# Pandora k290: the 10 s per-core report adds how long ArmCpu's serialized secondary start waited for each core's first IPI
+# (armcpu_smp_serial_waits, ArmCpu fork branch unixnu/armcpu).
+diff --git a/osfmk/arm64/pandora_cpu.c b/osfmk/arm64/pandora_cpu.c
+index a6c65ab..e8d435c 100644
+--- a/osfmk/arm64/pandora_cpu.c
++++ b/osfmk/arm64/pandora_cpu.c
+@@ -29,6 +29,7 @@ extern uint32_t processor_avail_count;  /* kern/processor.c: processors the sche
+ /* ArmCpu (same kernel image): per logical core start step (7 = running), architectural timer interrupts, IPIs taken (k288). */
+ extern volatile uint32_t armcpu_smp_step[8], armcpu_core_timer[8], armcpu_core_sgi[8];
+ extern volatile uint64_t armcpu_ipi_sent;
++extern volatile uint32_t armcpu_smp_serial_waits[8];  /* ArmCpu fork (k290): ms each secondary start waited for its first IPI */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void thread_deallocate(thread_t);
+@@ -300,10 +301,10 @@ cpu_thread(void *arg, wait_result_t result)
+ 				printf("; clock about %u MHz", cpu_clock_mhz());
+ 			}
+ 			printf("\n");
+-			printf("PANDORA CPU: cores step/timer/ipi");
++			printf("PANDORA CPU: cores step/timer/ipi/wait-ms");
+ 			for (unsigned c = 0; c < 8; c++) {
+ 				if (c == 0 || armcpu_smp_step[c] != 0) {
+-					printf(" %u:%u/%u/%u", c, armcpu_smp_step[c], armcpu_core_timer[c], armcpu_core_sgi[c]);
++					printf(" %u:%u/%u/%u/w%u", c, armcpu_smp_step[c], armcpu_core_timer[c], armcpu_core_sgi[c], armcpu_smp_serial_waits[c]);
+ 				}
+ 			}
+ 			printf("; ipi sent %llu\n", (unsigned long long)armcpu_ipi_sent);
