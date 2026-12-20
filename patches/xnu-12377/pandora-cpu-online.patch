@@ -1,0 +1,26 @@
+# Pandora k287: the CPU guard's 10 s line also reports processor_avail_count (CPUs the scheduler runs on), the SMP check.
+diff --git a/osfmk/arm64/pandora_cpu.c b/osfmk/arm64/pandora_cpu.c
+index 4bf17db..e56e57f 100644
+--- a/osfmk/arm64/pandora_cpu.c
++++ b/osfmk/arm64/pandora_cpu.c
+@@ -25,6 +25,8 @@
+ #include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ 
++extern uint32_t processor_avail_count;  /* kern/processor.c: processors the scheduler runs on (k287: SMP check) */
++
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void thread_deallocate(thread_t);
+ 
+@@ -288,9 +290,9 @@ cpu_thread(void *arg, wait_result_t result)
+ 			if (fw < CPU_LEVELS0 && fw != level) {
+ 				(void)cpu_set(level);   /* something else moved it: ask again */
+ 			}
+-			printf("PANDORA CPU: level %u (%u MHz, firmware %d), little %d.%d C, big %d.%d C, %u steps down, %u up",
++			printf("PANDORA CPU: level %u (%u MHz, firmware %d), little %d.%d C, big %d.%d C, %u steps down, %u up, %u CPUs online",
+ 			    level, cpu_khz0[level] / 1000, (int)fw, little / 10, (little < 0 ? -little : little) % 10, big / 10,
+-			    (big < 0 ? -big : big) % 10, downs, ups);
++			    (big < 0 ? -big : big) % 10, downs, ups, processor_avail_count);
+ 			if (ticks % 300 == 0) {
+ 				printf("; clock about %u MHz", cpu_clock_mhz());
+ 			}
