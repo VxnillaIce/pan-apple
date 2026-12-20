@@ -31,10 +31,10 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
  	assert(ml_get_interrupts_enabled() == FALSE);
 diff --git a/osfmk/arm64/pandora_usb.c b/osfmk/arm64/pandora_usb.c
 new file mode 100644
-index 0000000..d559d96
+index 0000000..6a09479
 --- /dev/null
 +++ b/osfmk/arm64/pandora_usb.c
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,126 @@
 +// SPDX-License-Identifier: APSL-2.0
 +// Pandora USB probe, look-only (k299), ported verbatim from the iOS 16 port (xnu/patches/0248-usb-probe.patch,
 +// bsd/dev/pandora_usb.c) for the same phone and SoC. Stage 1 of UniXNU Order 6 USB: the controller handover state.
@@ -63,6 +63,7 @@ index 0000000..d559d96
 +#include <kern/sched_prim.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
 +#include <string.h>
 +
 +extern kern_return_t thread_terminate(thread_t);
