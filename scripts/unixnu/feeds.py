@@ -223,6 +223,8 @@ def update_submodules(ctx):
                 log(f'submodules {base}: linked worktree with populated submodules, preserving primary .git/modules configs')
                 continue
         log(f'submodules {base}')
+        # A submodule whose URL changed in .gitmodules (a fork) keeps the old URL in .git/config until synced.
+        git(base, 'submodule', 'sync', '--quiet', '--recursive')
         # A submodule with modified tracked files is under local development; leave its checkout alone.
         dirty = git(base, 'submodule', 'foreach', '--quiet',
                     'git diff --quiet HEAD -- 2>/dev/null || echo "$sm_path"', capture=True).split()

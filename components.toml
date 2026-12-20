@@ -5,8 +5,9 @@ id = "ArmCpu"
 kind = "driver"
 function = "ARM generic interrupt controller and timer"
 scope = "arm64"
-repository = "https://github.com/UniXNU/ArmCpu.git"
-revision = "7620b6517dd101e13467d1bf7eb27602ea6b2d2a"
+# Pandora fork (branch unixnu/armcpu of pan-apple): upstream 7620b65 + serialized secondary start for xnu-12377 (k290).
+repository = "https://github.com/VxnillaIce/pan-apple.git"
+revision = "2e22e3b03347b2841560c88991938be7bae6c074"
 path = "drivers/ArmCpu"
 hardware = ["ARM GICv3", "ARM generic timer"]
 os_abi = ["ipados-17.7.11-21H461"]
