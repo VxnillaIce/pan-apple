@@ -46,7 +46,7 @@ index a2401cf..14f0929 100644
  pl_stamp(void)
  {
 diff --git a/osfmk/arm64/pandora_usb.c b/osfmk/arm64/pandora_usb.c
-index 6a09479..247ea95 100644
+index 6a09479..7467eab 100644
 --- a/osfmk/arm64/pandora_usb.c
 +++ b/osfmk/arm64/pandora_usb.c
 @@ -1,10 +1,20 @@
@@ -132,9 +132,9 @@ index 6a09479..247ea95 100644
 +static void
 +pu_serial(void)
 +{
-+	(void)thread_bind(cpu_to_processor(master_cpu));
++	(void)thread_bind(cpu_to_processor(boot_cpu_id));
 +	thread_block(THREAD_CONTINUE_NULL);
-+	if (cpu_number() != master_cpu) {
++	if (cpu_number() != boot_cpu_id) {
 +		printf("PANDORA USB: serial not started: not on the boot CPU\n");
 +		return;
 +	}
@@ -1186,10 +1186,10 @@ index 0000000..a090d6c
 +#endif
 diff --git a/osfmk/arm64/qcomusb/kernel/QcomXnuUsbDebug.c b/osfmk/arm64/qcomusb/kernel/QcomXnuUsbDebug.c
 new file mode 100644
-index 0000000..3fc431d
+index 0000000..eff3588
 --- /dev/null
 +++ b/osfmk/arm64/qcomusb/kernel/QcomXnuUsbDebug.c
-@@ -0,0 +1,1542 @@
+@@ -0,0 +1,1543 @@
 +/* SPDX-License-Identifier: MIT
 + * Native XNU backend for the freestanding DWC3 core. No EFI state,
 + * Android, pstore, partition, filesystem, allocation or scheduler dependency.
@@ -1354,7 +1354,7 @@ index 0000000..3fc431d
 +}
 +static int acquire(uint64_t *saved_daif)
 +{
-+    if (cpu_number() != master_cpu) return 0;
++    if (cpu_number() != boot_cpu_id) return 0;    /* iOS 27 (xnu-12377): master_cpu is boot_cpu_id */
 +    __asm__ volatile("mrs %0, daif\nmsr daifset, #3" : "=r"(*saved_daif) :: "memory");
 +    if (__atomic_exchange_n(&usb_busy, 1u, __ATOMIC_ACQUIRE)) {
 +        __asm__ volatile("msr daif, %0" :: "r"(*saved_daif) : "memory");
@@ -1739,7 +1739,8 @@ index 0000000..3fc431d
 +{
 +    QUSB_U32 saved, check;
 +    if (!halt_inherited() ||
-+        !physical_read(0, QUSB_DWC3_BASE + USB_HS_PHY_CTRL, &saved)) return 0;    native.status.vbus_saved = saved;
++        !physical_read(0, QUSB_DWC3_BASE + USB_HS_PHY_CTRL, &saved)) return 0;
++    native.status.vbus_saved = saved;
 +    if ((saved & USB_SW_VBUS_MASK) == USB_SW_VBUS_MASK) return 1;
 +    /* The pinned dwc3-msm-core.c uses QSCRATCH software session-valid/VBUS.
 +     * Mark ownership before a write because even a failed readback can leave
@@ -1966,7 +1967,7 @@ index 0000000..3fc431d
 +        int prepare = 0;
 +        (void)PE_parse_boot_argn("qcom-usb-prepare", &prepare, sizeof(prepare));
 +        if (prepare == 1) {
-+            QCOM_PREPARE_PLATFORM platform;
++            QCOM_PREPARE_PLATFORM prep_platform;
 +            QCOM_PREPARE_RESULT prepared;
 +            uint32_t stage = 0, readback = 0;
 +
@@ -1974,12 +1975,12 @@ index 0000000..3fc431d
 +            if (!native.phy_va) {
 +                fail(QCOM_USB_DEBUG_MAP_FAILED, 0); goto out;
 +            }
-+            bytes_zero(&platform, sizeof(platform));
-+            platform.read32 = physical_read;
-+            platform.write32 = prepare_write;
-+            platform.delay_us = delay_us;
-+            platform.deadline = native.deadline_active ? native.deadline : 0;
-+            prepared = QcomUsbPrepare(&platform, &stage, &readback);
++            bytes_zero(&prep_platform, sizeof(prep_platform));
++            prep_platform.read32 = physical_read;
++            prep_platform.write32 = prepare_write;
++            prep_platform.delay_us = delay_us;
++            prep_platform.deadline = native.deadline_active ? native.deadline : 0;
++            prepared = QcomUsbPrepare(&prep_platform, &stage, &readback);
 +            native.status.prepare_result = (uint32_t)prepared;
 +            native.status.prepare_stage = stage;
 +            native.status.prepare_readback = readback;
