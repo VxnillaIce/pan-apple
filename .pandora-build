@@ -56,3 +56,4 @@
 2026-12-20T09:31:44Z device 694539e (k284 bootstep tracer)
 2026-12-20T09:55:12Z device b8d883f (k285 log init trace)
 2026-12-20T10:11:00Z device 1d4043a (k286 static log DMA)
+2026-12-20T10:39:02Z device 5c40839 (k287 online CPU count)
