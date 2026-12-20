@@ -16,6 +16,10 @@ extern "C" IOUserClient *pandora_adreno_new_client(IOService *owner, task_t task
 
 extern "C" {
 int pandora_gpu_open(void);
+// k278 GPU hand-off (fb-gpu=1): UniXNU GopFramebuffer NativeGOPPresenter.cpp's entry points for a client reached through an
+// admitted connection (ops NGP_METHOD_MODE 0 / WAIT_SWAP 2 / COMPLETE_SWAP 3; the scanout as a retained descriptor).
+IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize, void *out, size_t outSize);
+IOMemoryDescriptor *native_gop_handoff_memory(void);
 int pandora_gpu_owned_coherent(void);   // k277: boot-arg pandora_gpu_coherent=1 took effect (pandora_gpu.c)
 void pandora_gpu_close(int client);
 void pandora_gpu_window(int client, uint64_t *start, uint64_t *size);
@@ -36,6 +40,10 @@ int pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *r
 namespace {
 constexpr uint32_t kTunnel = 0x4e544e4c;      // 'NTNL'
 constexpr uint32_t kProbe = 0xffffffff;
+// A hand-off connection (open type 0x4148, AdrenoMetal GpuScanoutClient.h): no GPU client; only the tunnel's 0x7000 + NGP op
+// methods and memory type 0x5343 (the scanout) are served.
+constexpr int kHandoffClient = -2;
+constexpr uint32_t kHandoffMethodBase = 0x7000, kHandoffScanout = 0x5343;
 constexpr unsigned kTokens = 16384;
 constexpr unsigned kMaxBoBytesShift = 28;     // 256 MiB per object, as on iOS 16
 // The upstream 16-buffer submission (416 bytes); NativeAdrenoAbiMaxBuffers is 128 (3104 bytes).
@@ -94,6 +102,7 @@ class AGXDeviceUserClient : public IOUserClient {
                           OSObject *target, void *reference) override;
   IOReturn method(uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len);
   IOReturn import(const uint8_t *in, uint8_t *out);
+  IOReturn handoff(IOExternalMethodArguments *args);
 };
 
 OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
@@ -122,6 +131,13 @@ IOReturn AGXDeviceUserClient::clientClose(void)
 // TYPE is a token from BoCpuMap: the buffer's physical range (pool pages, wired for good).
 IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *, IOMemoryDescriptor **memory)
 {
+  if (client_ == kHandoffClient) {
+    if (type != kHandoffScanout) return kIOReturnBadArgument;
+    IOMemoryDescriptor *scanout = native_gop_handoff_memory();   // retained; the mapping code releases it
+    if (!scanout) return kIOReturnNotReady;
+    *memory = scanout;
+    return kIOReturnSuccess;
+  }
   uint64_t pa = 0, bytes = 0;
   if (client_ < 0 || type < 1 || type > kTokens || pandora_gpu_token_phys(client_, type, &pa, &bytes)) {
     return kIOReturnBadArgument;
@@ -325,6 +341,7 @@ IOReturn AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                                              OSObject *, void *)
 {
+  if (client_ == kHandoffClient) return handoff(args);
   if (client_ < 0 || args->scalarInputCount || args->scalarOutputCount || args->structureInputDescriptor ||
       args->structureOutputDescriptor) {
     return kIOReturnBadArgument;
@@ -365,6 +382,42 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
   return status;
 }
 
+
+// A hand-off connection's methods: the tunnel header, then probe or 0x7000 + NGP op with the wire records (NativeGOPWire.h).
+// WAIT_SWAP blocks up to the client's timeout (the presenter caps it at 1 s).
+IOReturn AGXDeviceUserClient::handoff(IOExternalMethodArguments *args)
+{
+  if (args->scalarInputCount || args->scalarOutputCount || args->structureInputDescriptor || args->structureOutputDescriptor) {
+    return kIOReturnBadArgument;
+  }
+  const uint8_t *in = static_cast<const uint8_t *>(args->structureInput);
+  const uint32_t in_len = args->structureInputSize;
+  uint32_t magic = 0, m = 0;
+  if (!in || in_len < 8) return kIOReturnBadArgument;
+  __builtin_memcpy(&magic, in, 4);
+  __builtin_memcpy(&m, in + 4, 4);
+  if (magic != kTunnel) return kIOReturnUnsupported;
+  if (m == kProbe) {
+    args->structureOutputSize = 0;
+    return kIOReturnSuccess;
+  }
+  if (m < kHandoffMethodBase || m > kHandoffMethodBase + 3) return kIOReturnUnsupported;
+  uint8_t out[64];
+  const uint32_t out_len = args->structureOutputSize;
+  if (out_len > sizeof(out) || (out_len && !args->structureOutput)) return kIOReturnBadArgument;
+  const IOReturn status = native_gop_handoff_call(m - kHandoffMethodBase, task_, in_len > 8 ? in + 8 : nullptr, in_len - 8,
+                                                  out_len ? out : nullptr, out_len);
+  if (status == kIOReturnSuccess && out_len) __builtin_memcpy(args->structureOutput, out, out_len);
+  static uint32_t calls[4], failures;
+  const uint32_t op = m - kHandoffMethodBase;
+  if (++calls[op] == 1 || (calls[op] % 1000) == 0) {
+    IOLog("PANDORA GPU HANDOFF: op %u call %u -> %#x\n", op, calls[op], status);
+  }
+  if (status != kIOReturnSuccess && status != kIOReturnTimeout && (++failures <= 20 || (failures % 100) == 0)) {
+    IOLog("PANDORA GPU HANDOFF: op %u failed %#x (%u failures)\n", op, status, failures);
+  }
+  return status;
+}
 
 // The client for OWNER: GPU client CLIENT (pandora_gpu_open), its token table, attached and started; nullptr on failure
 // (the caller closes CLIENT).

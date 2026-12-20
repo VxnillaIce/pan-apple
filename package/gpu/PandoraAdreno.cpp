@@ -45,6 +45,8 @@ void proc_selfname(char *buf, int size);
 
 namespace {
 constexpr uint32_t kOpenType = 0x4147;   // 'AG'
+constexpr uint32_t kHandoffType = 0x4148;   // the plug-in's display hand-off connection (no GPU slot), k278
+constexpr int kHandoffClient = -2;          // PandoraAdrenoClient.cpp: serves only the hand-off
 
 // For pandora_gpu.c: unpin an imported buffer (its BoImport descriptor).
 void releaseRef(void *ref)
@@ -73,11 +75,24 @@ class AGXAccelerator : public IOAcceleratorES {
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES)
 
-// Type 0x4147 makes an AGXDeviceUserClient on this accelerator; any other type (the original IOGPU library's) is refused.
+// Type 0x4147 makes an AGXDeviceUserClient on this accelerator; type 0x4148 (backboardd only) a display hand-off client with no
+// GPU slot (k278, boot-arg fb-gpu=1); any other type (the original IOGPU library's, the plug-in's markers) is refused.
 IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *, IOUserClient **handler)
 {
   char name[32];
   proc_selfname(name, sizeof(name));
+  if (type == kHandoffType) {
+    // Only the render server serves frames to the panel: the hand-off maps the scanout writable into the caller.
+    if (strcmp(name, "backboardd") != 0) {
+      IOLog("PANDORA GPU UC: hand-off open by %s refused (backboardd only)\n", name);
+      return kIOReturnNotPermitted;
+    }
+    IOUserClient *uc = pandora_adreno_new_client(this, owningTask, securityID, type, kHandoffClient);
+    if (!uc) return kIOReturnNoMemory;
+    IOLog("PANDORA GPU UC: hand-off client opened by %s\n", name);
+    *handler = uc;
+    return kIOReturnSuccess;
+  }
   if (type != kOpenType) {
     IOLog("PANDORA GPU UC: open type %#x by %s refused (only 0x4147)\n", (unsigned)type, name);
     return kIOReturnUnsupported;
