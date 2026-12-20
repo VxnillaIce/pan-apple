@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: MIT (as drivers/AdrenoMetal, which this patch changes). Pandora (pan-apple), 2026-12-20.
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -30,6 +30,7 @@
+     size_t bytes;     // whole extent, a multiple of the page size
+     size_t stride;    // bytes per row
+     uint32_t width, height;
++    size_t offset;    // the first pixel's byte offset from base (Pandora: a screen centred on a larger panel starts inside a page)
+ };
+ 
+ struct Frame {
+@@ -70,7 +71,7 @@
+             const uint32_t params[4] = {frame.width, rows, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};
+             [encoder setComputePipelineState:opaque_];
+             [encoder setBuffer:source offset:0 atIndex:0];
+-            [encoder setBuffer:target_ offset:0 atIndex:1];
++            [encoder setBuffer:target_ offset:scanout_.offset atIndex:1];
+             [encoder setBytes:params length:sizeof params atIndex:3];
+             [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+             [encoder endEncoding];
+@@ -83,7 +84,7 @@
+         if (!blit) return kNoResource;
+         if (frame.stride == scanout_.stride) {
+             // Equal pitch: the rows are one contiguous run.
+-            [blit copyFromBuffer:source sourceOffset:0 toBuffer:target_ destinationOffset:0 size:frame.stride * (rows - 1) + row];
++            [blit copyFromBuffer:source sourceOffset:0 toBuffer:target_ destinationOffset:scanout_.offset size:frame.stride * (rows - 1) + row];
+         } else {
+             // A linear texture over the surface pages reads them with the surface's pitch and writes the scanout's pitch.
+             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:frame.width
+@@ -92,12 +93,12 @@
+             d.usage = MTLTextureUsageShaderRead;
+             if (frame.stride % [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm]) {
+                 for (uint32_t y = 0; y < rows; ++y)
+-                    [blit copyFromBuffer:source sourceOffset:y * frame.stride toBuffer:target_ destinationOffset:y * scanout_.stride size:row];
++                    [blit copyFromBuffer:source sourceOffset:y * frame.stride toBuffer:target_ destinationOffset:scanout_.offset + y * scanout_.stride size:row];
+             } else {
+                 id<MTLTexture> texture = [source newTextureWithDescriptor:d offset:0 bytesPerRow:frame.stride];
+                 if (!texture) {[blit endEncoding]; return kNoResource;}
+                 [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+-                           sourceSize:MTLSizeMake(frame.width, rows, 1) toBuffer:target_ destinationOffset:0
++                           sourceSize:MTLSizeMake(frame.width, rows, 1) toBuffer:target_ destinationOffset:scanout_.offset
+                     destinationBytesPerRow:scanout_.stride destinationBytesPerImage:scanout_.stride * frame.height];
+             }
+         }
+@@ -122,7 +123,7 @@
+         const uint32_t params[4] = {frame.width, frame.height, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};
+         [encoder setComputePipelineState:convert_];
+         [encoder setBuffer:source offset:0 atIndex:0];
+-        [encoder setBuffer:target_ offset:0 atIndex:1];
++        [encoder setBuffer:target_ offset:scanout_.offset atIndex:1];
+         [encoder setBuffer:tables_[encoded] offset:0 atIndex:2];
+         [encoder setBytes:params length:sizeof params atIndex:3];
+         [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (frame.height + 7) / 8, 1)
+@@ -181,7 +182,7 @@
+         const size_t page = (size_t)getpagesize();
+         return scanout_.base && !((uintptr_t)scanout_.base & (page - 1)) && scanout_.bytes && !(scanout_.bytes & (page - 1)) &&
+                scanout_.width && scanout_.height && scanout_.stride >= (size_t)scanout_.width * 4 &&
+-               scanout_.stride * scanout_.height <= scanout_.bytes;
++               !(scanout_.offset & 3) && scanout_.offset + scanout_.stride * scanout_.height <= scanout_.bytes;
+     }
+     id<MTLDevice> device_;
+     Scanout scanout_;
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -56,8 +56,11 @@
+         note(0x6713);
+         if (status || !address || length < mode.bytes) return fail(3, status);
+         // The mapping covers whole pages; the framebuffer allocation ends on a page boundary, the copy never writes past the last row.
+-        gpupresent::Scanout scanout = {(void *)(uintptr_t)address, (size_t)((mode.bytes + page - 1) & ~(page - 1)), (size_t)mode.stride,
+-                                       (uint32_t)mode.width, (uint32_t)mode.height};
++        // Pandora: the screen may start inside a page (a centred rectangle of a larger panel); the GPU then imports from the page
++        // boundary below it and writes at that offset, and the extent is rounded up to whole pages past the last row.
++        const uint64_t offset = address & (page - 1);
++        gpupresent::Scanout scanout = {(void *)(uintptr_t)(address - offset), (size_t)((offset + mode.bytes + page - 1) & ~(page - 1)),
++                                       (size_t)mode.stride, (uint32_t)mode.width, (uint32_t)mode.height, (size_t)offset};
+         note(0x6714);
+         scanout_ = scanout;
+         presenter_ = new gpupresent::Presenter(device, scanout);
+@@ -114,7 +117,7 @@
+     // surface the GPU copied. The lower part of the panel is skipped: the diagnostic renderer paints there. Evidence only; nothing is written.
+     void verify(const NGPSwap &swap) {
+         const uint32_t rows = swap.height < 400 ? swap.height : 400, words = swap.width;
+-        const volatile uint32_t *shown = (const volatile uint32_t *)scanout_.base;
++        const volatile uint32_t *shown = (const volatile uint32_t *)((const volatile uint8_t *)scanout_.base + scanout_.offset);
+         const volatile uint32_t *surface = (const volatile uint32_t *)(uintptr_t)swap.address;
+         for (uint32_t y = 0; y < rows; ++y) {
+             const volatile uint32_t *a = shown + (size_t)y * (scanout_.stride / 4), *b = surface + (size_t)y * (swap.stride / 4);

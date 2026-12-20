@@ -5,3 +5,4 @@
 2026-12-19T23:45:43Z GPU userspace ios27: plugin without the 24A446 QuartzCore block on 24B156 (k276a backboardd fault at 0x1e9021680+slide)
 2026-12-20T03:52:46Z GPU userspace ios27: + full no-device reason (k276b: 'no bundled Vulkan device meets the runtime contract', cut at 40)
 2026-12-20T04:24:25Z GPU userspace ios27: artifact carries licences + source pins
+2026-12-20T07:36:25Z GPU userspace ios27: scanout offset patch (k279)
