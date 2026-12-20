@@ -1,0 +1,76 @@
+Pandora volatile NVRAM publish (k304, boot-arg pandora_nvram=1): publish the IONVRAM resource (and register the
+IODTNVRAM on /options if needed) so AppleImage4 finishes starting on /defaults and IOKit goes quiet (Settings hang).
+Only when IODTNVRAM exists; no flash controller, nothing persisted. As iOS 16 0258 / Xiaomi 17 Ultra 0397.
+
+diff --git a/bsd/kern/pandora_hang.c b/bsd/kern/pandora_hang.c
+index cf8becb..5e23766 100755
+--- a/bsd/kern/pandora_hang.c
++++ b/bsd/kern/pandora_hang.c
+@@ -24,6 +24,8 @@
+ void pandora_hang_start(void);
+ /* iokit/Kernel/PandoraIOBusy.cpp: print every IOService whose busy count is not zero (k303). */
+ void pandora_iokit_busy_dump(unsigned int shot);
++/* iokit/Kernel/PandoraIOBusy.cpp: publish IONVRAM for the volatile IODTNVRAM (boot-arg pandora_nvram=1, k304). */
++void pandora_nvram_publish(void);
+ 
+ #define PH_BUF_SIZE     (512u << 10)
+ #define PH_LINE_BYTES   64u
+@@ -221,6 +223,7 @@ ph_thread(__unused void *param, __unused wait_result_t wr)
+ void
+ pandora_hang_start(void)
+ {
++	pandora_nvram_publish();
+ 	if (!PE_parse_boot_argn("pandora_hang", ph_names, sizeof(ph_names)) || ph_names[0] == '\0') {
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/PandoraIOBusy.cpp b/iokit/Kernel/PandoraIOBusy.cpp
+index 9bf938e..1eaac9b 100755
+--- a/iokit/Kernel/PandoraIOBusy.cpp
++++ b/iokit/Kernel/PandoraIOBusy.cpp
+@@ -9,10 +9,46 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IORegistryEntry.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IONVRAM.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <pexpert/pexpert.h>
+ 
+ #define PANDORA_IOBUSY_MAX_LINES 160u
+ 
+ extern "C" void pandora_iokit_busy_dump(unsigned int shot);
++extern "C" void pandora_nvram_publish(void);
++
++/*
++ * k304 (boot-arg pandora_nvram=1; iOS 16 0258 / Xiaomi 17 Ultra 0397): AppleImage4 matches /defaults and its start
++ * waits forever (waitForMatchingService, timeout -1) for the IONVRAM resource and then for IODTNVRAM. IODTNVRAM is
++ * already set up on /options ("NVRAM size is 8192 bytes"), but IONVRAM is only published by registerNVRAMController,
++ * which needs a flash controller this port does not have, so /defaults stayed busy, IOKit never went quiet and
++ * Settings waited out configd's quiet timeout (k302a stackshots, k303a busy dump). Publish only when the IODTNVRAM
++ * really exists; it stays volatile (no controller), nothing is written to the phone.
++ */
++extern "C" void
++pandora_nvram_publish(void)
++{
++	unsigned int on = 0;
++	if (!PE_parse_boot_argn("pandora_nvram", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
++	IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, options);
++	if (nvram == NULL) {
++		IOLog("PANDORA NVRAM: no IODTNVRAM on /options, IONVRAM not published\n");
++		OSSafeReleaseNULL(options);
++		return;
++	}
++	bool registered = (nvram->getState() & kIOServiceRegisteredState) != 0;
++	if (!registered) {
++		nvram->registerService();
++	}
++	IOService::publishResource("IONVRAM");
++	IOLog("PANDORA NVRAM: IONVRAM published (volatile, no flash controller); IODTNVRAM %s\n",
++	    registered ? "was registered" : "registered now");
++	options->release();
++}
+ 
+ extern "C" void
+ pandora_iokit_busy_dump(unsigned int shot)
