@@ -85,3 +85,4 @@
 2026-12-20T20:33:52Z device 778e98a (k303 iokit busy dump)
 2026-12-20T20:46:54Z device d497f70 (k304 nvram publish)
 2026-12-20T20:48:33Z device 01baad3 (k304 batch: nvram publish + netstack)
+2026-12-20T21:02:32Z device d697473 (k305 nvram match)
