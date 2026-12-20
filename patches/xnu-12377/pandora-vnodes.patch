@@ -1,0 +1,16 @@
+# Pandora k291: CONFIG_VNODES 1024 (BCM2837 'xsmall', a 1 GB Raspberry Pi) -> 65536. desiredvnodes was 1024 on a 12 GB phone:
+# constant vnode jetsam (thousands of kills from ~55 s; k290a cpus=6 never reached SpringBoard) and files re-read all the time.
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index b167496..4d65bd5 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -117,7 +117,8 @@ options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
+ options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
+ options		ALTERNATE_DEBUGGER	# <alternate_debugger>
+ 
+-options   CONFIG_VNODES=1024		# <xsmall>
++# Pandora: a 12 GB phone, not a 1 GB Pi; 1024 starved the vnode cache (constant vnode jetsam).
++options   CONFIG_VNODES=65536		# <xsmall>
+ 
+ options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
+ 

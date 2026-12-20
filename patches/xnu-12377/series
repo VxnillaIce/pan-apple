@@ -20,3 +20,4 @@ pandora-cpu-online.patch
 pandora-cpu-cores.patch
 pandora-log-panic-cpus.patch
 pandora-cpu-serial.patch
+pandora-vnodes.patch
