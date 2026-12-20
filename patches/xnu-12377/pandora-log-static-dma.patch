@@ -1,0 +1,57 @@
+# Pandora k286: the log driver's UFS DMA area is a page-checked static kernel buffer instead of kmem_alloc_contig, whose
+# mutex_pause sleep never ended before IOKit with cpus=2 (k285a). Falls back to kmem_alloc_contig if not contiguous. APSL-2.0.
+diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
+index da05395..9fbd788 100644
+--- a/osfmk/arm64/pandora_log.c
++++ b/osfmk/arm64/pandora_log.c
+@@ -94,6 +94,28 @@ static struct {
+ 	uint64_t part_first, part_blocks;       /* "userdata", in 4 KiB device blocks */
+ } pu;
+ 
++/*
++ * The DMA area lives in the kernel image (k286). kmem_alloc_contig scans the page lists and yields with mutex_pause,
++ * a timed sleep; with cpus=2 that sleep never ended before IOKit (k285a: the boot stopped inside kmem_alloc_contig).
++ * The static kernel region is physically contiguous; pl_static_dma_ok() checks every page before it is used.
++ */
++static uint8_t pl_dma_static[DMA_SIZE] __attribute__((aligned(16384)));
++
++static uint64_t
++pl_static_dma_ok(void)
++{
++	uint64_t pa = kvtophys((vm_offset_t)pl_dma_static);
++	if (!pa) {
++		return 0;
++	}
++	for (vm_offset_t off = PAGE_SIZE; off < DMA_SIZE; off += PAGE_SIZE) {
++		if (kvtophys((vm_offset_t)pl_dma_static + off) != pa + off) {
++			return 0;
++		}
++	}
++	return pa;
++}
++
+ #define PL_MAX_EXTENTS 64
+ static struct { uint64_t file, part, count; } pl_ext[PL_MAX_EXTENTS];
+ static unsigned pl_next;
+@@ -850,11 +872,16 @@ pandora_log_init(void)
+ 	/* k285 trace: which step of the init hangs with cpus=2 (k284a stopped after "BOOTSTEP pandora_log_init"). */
+ 	printf("PANDORA LOG: init: map UFS 0x%llx+0x%llx\n", reg[0], reg[1]);
+ 	pu.regs = ml_io_map(reg[0], reg[1]);
+-	printf("PANDORA LOG: init: contiguous DMA alloc 0x%x\n", (unsigned)DMA_SIZE);
+-	if (kmem_alloc_contig(kernel_map, &pu.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+-	    KMA_DATA_SHARED | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("PANDORA LOG: no contiguous DMA memory\n");
+-		return;
++	if (pl_static_dma_ok()) {
++		pu.dma = (vm_offset_t)pl_dma_static;
++		printf("PANDORA LOG: init: static DMA area 0x%x\n", (unsigned)DMA_SIZE);
++	} else {
++		printf("PANDORA LOG: init: static DMA area not contiguous; contiguous DMA alloc 0x%x\n", (unsigned)DMA_SIZE);
++		if (kmem_alloc_contig(kernel_map, &pu.dma, DMA_SIZE, PAGE_MASK, 0, 0,
++		    KMA_DATA_SHARED | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			printf("PANDORA LOG: no contiguous DMA memory\n");
++			return;
++		}
+ 	}
+ 	printf("PANDORA LOG: init: DMA at %p\n", (void *)pu.dma);
+ 	pu.dma_pa = kvtophys(pu.dma);
