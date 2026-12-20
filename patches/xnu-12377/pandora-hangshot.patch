@@ -1,0 +1,180 @@
+Pandora hang reporter (k302 diagnostic, look-only): boot-arg pandora_hang=NAME[,NAME] takes kcdata stackshots of
+those processes (wait owners, user/kernel frames, load info) at 20/60/150 s and prints them as hex for offline decoding.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6..866b231 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -407,6 +407,7 @@ bsd/kern/kern_event.c			standard
+ bsd/kern/kern_control.c			optional networking bound-checks
+ bsd/kern/kern_exec.c			standard
+ bsd/kern/kern_exit.c			standard
++bsd/kern/pandora_hang.c			standard
+ bsd/kern/kern_ktrace.c			standard
+ bsd/kern/kern_lockf.c			standard
+ bsd/kern/kern_fork.c			standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 52e4188..531da9a 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1231,6 +1231,12 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling siginit\n");
+ 	siginit(kernproc);
+ 
++	/* Pandora hang reporter, look-only (boot-arg pandora_hang=NAME[,NAME]): bsd/kern/pandora_hang.c. */
++	{
++		extern void pandora_hang_start(void);
++		pandora_hang_start();
++	}
++
+ 	bsd_init_kprintf("calling bsd_utaskbootstrap\n");
+ 	bsd_utaskbootstrap();
+ 
+diff --git a/bsd/kern/pandora_hang.c b/bsd/kern/pandora_hang.c
+new file mode 100755
+index 0000000..3e4e2a1
+--- /dev/null
++++ b/bsd/kern/pandora_hang.c
+@@ -0,0 +1,142 @@
++/*
++ * Pandora hang reporter (look-only diagnostic; off unless boot-arg pandora_hang=NAME[,NAME...]).
++ *
++ * Settings (Preferences) takes 4-5 minutes to become usable on the iOS 27 port and userland logs do not reach the
++ * kernel console. For each process whose name is listed, this thread takes a kcdata stackshot of that one pid
++ * (stack_snapshot_from_kernel, the spindump path: thread wait info with the owning pid, user and kernel frames, image
++ * load info) at 20 s, 60 s and 150 s after it is first seen, and prints the raw kcdata in hex lines
++ * "PANDORA HANGSHOT <shot> <offset>: <hex>" for offline decoding. Nothing is changed in the target.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc_internal.h>
++#include <kern/debug.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <pexpert/pexpert.h>
++
++void pandora_hang_start(void);
++
++#define PH_BUF_SIZE     (512u << 10)
++#define PH_LINE_BYTES   64u
++#define PH_MAX_SHOTS    9u
++#define PH_PERIOD_S     10u
++
++static char ph_names[128];
++static int ph_found_pid;
++static const uint32_t ph_ages[] = { 20, 60, 150 };
++
++static bool
++ph_name_listed(const char *name)
++{
++	const char *p = ph_names;
++	while (*p != '\0') {
++		size_t n = 0;
++		while (p[n] != '\0' && p[n] != ',') {
++			n++;
++		}
++		if (n > 0 && strncmp(p, name, n) == 0 && name[n] == '\0') {
++			return true;
++		}
++		p += n;
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return false;
++}
++
++static int
++ph_filter(proc_t p, __unused void *arg)
++{
++	return ph_name_listed(proc_best_name(p)) ? 1 : 0;
++}
++
++static int
++ph_callout(proc_t p, __unused void *arg)
++{
++	ph_found_pid = proc_pid(p);
++	return PROC_RETURNED;
++}
++
++static void
++ph_dump(uint32_t shot, int pid, const uint8_t *buf, uint32_t bytes)
++{
++	static const char hexdig[] = "0123456789abcdef";
++	char line[2 * PH_LINE_BYTES + 1];
++	for (uint32_t off = 0; off < bytes; off += PH_LINE_BYTES) {
++		uint32_t n = bytes - off < PH_LINE_BYTES ? bytes - off : PH_LINE_BYTES;
++		for (uint32_t i = 0; i < n; i++) {
++			line[2 * i] = hexdig[buf[off + i] >> 4];
++			line[2 * i + 1] = hexdig[buf[off + i] & 0xf];
++		}
++		line[2 * n] = '\0';
++		printf("PANDORA HANGSHOT %u %06x: %s\n", shot, off, line);
++		/* pace the console: about 32 KB of kcdata a second */
++		delay(2000);
++	}
++	printf("PANDORA HANGSHOT %u end: pid %d, %u bytes\n", shot, pid, bytes);
++}
++
++static void
++ph_thread(__unused void *param, __unused wait_result_t wr)
++{
++	int pid = 0;
++	uint64_t seen_ns = 0;
++	uint32_t taken_for_pid = 0, shots = 0;
++
++	while (shots < PH_MAX_SHOTS) {
++		delay_for_interval(PH_PERIOD_S, (uint32_t)NSEC_PER_SEC);
++		ph_found_pid = 0;
++		proc_iterate(PROC_ALLPROCLIST, ph_callout, NULL, ph_filter, NULL);
++		uint64_t now_ns;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++		if (ph_found_pid == 0) {
++			continue;
++		}
++		if (ph_found_pid != pid) {
++			pid = ph_found_pid;
++			seen_ns = now_ns;
++			taken_for_pid = 0;
++			printf("PANDORA HANG: watching pid %d (list %s)\n", pid, ph_names);
++			continue;
++		}
++		if (taken_for_pid >= sizeof(ph_ages) / sizeof(ph_ages[0]) ||
++		    now_ns - seen_ns < (uint64_t)ph_ages[taken_for_pid] * NSEC_PER_SEC) {
++			continue;
++		}
++		taken_for_pid++;
++		shots++;
++		uint8_t *buf = kalloc_data(PH_BUF_SIZE, Z_WAITOK | Z_ZERO);
++		if (buf == NULL) {
++			printf("PANDORA HANG: no %u-byte buffer\n", PH_BUF_SIZE);
++			continue;
++		}
++		unsigned bytes = 0;
++		uint64_t flags = STACKSHOT_KCDATA_FORMAT | STACKSHOT_THREAD_WAITINFO | STACKSHOT_SAVE_LOADINFO |
++		    STACKSHOT_TRYLOCK | STACKSHOT_NO_IO_STATS;
++		kern_return_t kr = stack_snapshot_from_kernel(pid, buf, PH_BUF_SIZE, flags, 0, 0, &bytes);
++		printf("PANDORA HANG: shot %u pid %d age %llu s: kr %d, %u bytes\n", shots, pid,
++		    (now_ns - seen_ns) / NSEC_PER_SEC, kr, bytes);
++		if (kr == KERN_SUCCESS && bytes > 0 && bytes <= PH_BUF_SIZE) {
++			ph_dump(shots, pid, buf, bytes);
++		}
++		kfree_data(buf, PH_BUF_SIZE);
++	}
++	printf("PANDORA HANG: %u shots taken, reporter done\n", shots);
++}
++
++void
++pandora_hang_start(void)
++{
++	if (!PE_parse_boot_argn("pandora_hang", ph_names, sizeof(ph_names)) || ph_names[0] == '\0') {
++		return;
++	}
++	thread_t thread = THREAD_NULL;
++	kern_return_t kr = kernel_thread_start(ph_thread, NULL, &thread);
++	printf("PANDORA HANG: reporter for \"%s\" %s\n", ph_names, kr == KERN_SUCCESS ? "started" : "FAILED to start");
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
