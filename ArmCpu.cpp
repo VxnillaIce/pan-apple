@@ -22,6 +22,7 @@ extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), 
 extern "C" void thread_deallocate (thread_t);
 extern "C" thread_t current_thread (void);
 extern "C" kern_return_t thread_terminate (thread_t);
+extern "C" uint64_t mach_absolute_time (void);
 
 extern "C" {
 volatile uint32_t armcpu_registered = 0;
