@@ -28,3 +28,4 @@ pandora-dpu-fill.patch
 pandora-execswap.patch
 pandora-usb-probe.patch
 pandora-usb-serial.patch
+pandora-exitlog.patch

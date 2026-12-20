@@ -1,0 +1,56 @@
+# Pandora k301 (FairPlay diagnosis): the k298b exit log also for named Apple daemons. Boot-arg
+# pandora_exitlog=NAME[,NAME...] (up to 4, matched against proc_best_name): status, signal and the exit reason's
+# namespace, code and flags of each exit (first 32, then every 100th), to see why fairplayd.H2 is relaunched every 10 s. Logging only. APSL-2.0, as xnu.
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b557fac..fbde620 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1647,14 +1647,43 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
+-	/* Pandora k298b: how a program run by pandora_execswap ends (its launchd job restarts it every 10 s in k298a). */
+-	if (strncmp(proc_best_name(p), "pandora_", 8) == 0) {
++	/*
++	 * Pandora k298b: how a program run by pandora_execswap ends (its launchd job restarts it every 10 s in k298a).
++	 * k301: also the programs named in boot-arg pandora_exitlog (comma separated, up to 4).
++	 */
++	static char pandora_exitlog[128];
++	static int pandora_exitlog_state;    /* 0 unread, 1 read */
++	if (!__atomic_load_n(&pandora_exitlog_state, __ATOMIC_ACQUIRE)) {
++		if (!PE_parse_boot_argn("pandora_exitlog", pandora_exitlog, sizeof(pandora_exitlog))) {
++			pandora_exitlog[0] = 0;
++		}
++		__atomic_store_n(&pandora_exitlog_state, 1, __ATOMIC_RELEASE);
++	}
++	bool pandora_logged = strncmp(proc_best_name(p), "pandora_", 8) == 0;
++	if (!pandora_logged && pandora_exitlog[0]) {
++		const char *name = proc_best_name(p);
++		size_t len = strlen(name);
++		const char *at = pandora_exitlog;
++		for (int i = 0; i < 4 && *at && !pandora_logged; i++) {
++			size_t n = 0;
++			while (at[n] && at[n] != ',') {
++				n++;
++			}
++			pandora_logged = n == len && strncmp(at, name, n) == 0;
++			if (!at[n]) {
++				break;
++			}
++			at += n + 1;
++		}
++	}
++	if (pandora_logged) {
+ 		static uint32_t pandora_swapped_exits;
+ 		uint32_t n = __atomic_add_fetch(&pandora_swapped_exits, 1U, __ATOMIC_RELAXED);
+-		if (n <= 16 || n % 100 == 0) {
+-			printf("PANDORA EXECSWAP: %s[%d] exits, status %#x (exit %d, signal %d), reason ns %u code %#llx, exit %u\n",
++		if (n <= 32 || n % 100 == 0) {
++			printf("PANDORA EXIT: %s[%d] exits, status %#x (exit %d, signal %d), reason ns %u code %#llx flags %#llx, exit %u\n",
+ 			    proc_best_name(p), proc_getpid(p), rv, (rv >> 8) & 0xff, rv & 0x7f,
+-			    exit_reason ? exit_reason->osr_namespace : 0, exit_reason ? exit_reason->osr_code : 0ULL, n);
++			    exit_reason ? exit_reason->osr_namespace : 0, exit_reason ? exit_reason->osr_code : 0ULL,
++			    exit_reason ? (unsigned long long)exit_reason->osr_flags : 0ULL, n);
+ 		}
+ 	}
+ 
