@@ -62,3 +62,4 @@
 2026-12-20T12:15:33Z device bd248d8 (k290 serialized secondary start, ArmCpu fork 2e22e3b)
 2026-12-20T12:29:13Z device ae5ced0 (k291 vnode cap 65536)
 2026-12-20T12:51:03Z device 5628f44 (k292 DSU Data store)
+2026-12-20T12:56:47Z device e18351c (k292 DSU Data store, build fix)
