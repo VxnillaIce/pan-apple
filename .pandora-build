@@ -76,3 +76,4 @@
 2026-12-20T17:06:08Z device 0ea2c2e (k299c usb probe, files anchor)
 2026-12-20T17:15:16Z device c2fa45d (k299d usb probe, includes)
 2026-12-20T17:20:15Z device 27fe4e4 (k299e usb probe, pmap.h)
+2026-12-20T18:05:09Z device dc2ba45 (k300 usb serial)
