@@ -1,0 +1,42 @@
+# Pandora k295: the panic report adds, per core, the time since its last interrupt (ArmCpu armcpu_core_last_irq), its cpu_signal,
+# and its IPI SPI (1008+core) pending/active bits from the distributor (k293a: "Debugger synch pending on cpu 1").
+diff --git a/osfmk/arm64/pandora_log.c b/osfmk/arm64/pandora_log.c
+index a35ade6..fd066a6 100644
+--- a/osfmk/arm64/pandora_log.c
++++ b/osfmk/arm64/pandora_log.c
+@@ -30,6 +30,7 @@
+ #include <machine/machine_routines.h>
+ #include <machine/atomic.h>
+ #include <arm/caches_internal.h>
++#include <arm/cpu_data_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <pexpert/pexpert.h>
+@@ -972,6 +973,27 @@ pandora_log_panic(void)
+ 	printf("PANDORA DSU: at panic: writable %d, %llu blocks written, %llu syncs, write errors %llu, verify errors %llu\n",
+ 	    pi_writable, (unsigned long long)pandora_dsu_written_blocks, (unsigned long long)pandora_dsu_syncs,
+ 	    (unsigned long long)pandora_dsu_write_errors, (unsigned long long)pandora_dsu_verify_errors);
++	/* k295: per core, time since its last interrupt, its cpu_signal, and its IPI SPI (1008+core) pending/active in the
++	 * distributor (k293a: "Debugger synch pending on cpu 1" - a core that did not answer SIGPdebug within 1 s). */
++	{
++		extern volatile uint64_t armcpu_core_last_irq[8];
++		extern volatile uintptr_t armcpu_gicd_base;
++		uint64_t now = mach_absolute_time();
++		uint32_t pend = 0, act = 0;
++		if (armcpu_gicd_base) {
++			pend = *(volatile uint32_t *)(armcpu_gicd_base + 0x200 + (1008 / 32) * 4);
++			act = *(volatile uint32_t *)(armcpu_gicd_base + 0x300 + (1008 / 32) * 4);
++		}
++		for (unsigned c = 0; c < 8 && (int)c <= ml_get_max_cpu_number(); c++) {
++			cpu_data_t *cd = cpu_datap((int)c);
++			uint64_t ns = 0;
++			if (armcpu_core_last_irq[c] && now > armcpu_core_last_irq[c]) {
++				absolutetime_to_nanoseconds(now - armcpu_core_last_irq[c], &ns);
++			}
++			printf("PANDORA CPU: at panic: core %u last irq %llu us ago, cpu_signal %#x, ipi spi pending %u active %u"\n",
++			    c, ns / 1000, cd ? (unsigned)cd->cpu_signal : 0xffffffffu, (pend >> ((1008 % 32) + c)) & 1, (act >> ((1008 % 32) + c)) & 1);
++		}
++	}
+ 	/* k289: ArmCpu state at the panic (k288a/b: cpu 2 panicked in processor_cpu_reinit with SIGPdisabled already cleared). */
+ 	{
+ 		extern volatile uint32_t armcpu_smp_step[8], armcpu_smp_seen_mpidr[8], armcpu_smp_mpidr[8], armcpu_smp_fail[8];

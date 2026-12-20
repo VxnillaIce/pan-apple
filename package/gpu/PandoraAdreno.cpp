@@ -122,7 +122,20 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
     return kIOReturnSuccess;
   }
   if (type != kOpenType) {
-    IOLog("PANDORA GPU UC: open type %#x by %s refused (only 0x4147)\n", (unsigned)type, name);
+    // backboardd polls several AGX types ~10/s each (k292a2: 38,524 lines, most of the log): logged the first time per type,
+    // then every 1000th refusal of that type.
+    static struct { uint32_t type, count; } seen[16];
+    uint32_t n = 0;
+    for (unsigned i = 0; i < 16; i++) {
+      if (seen[i].type == (uint32_t)type || seen[i].count == 0) {
+        seen[i].type = (uint32_t)type;
+        n = __atomic_add_fetch(&seen[i].count, 1U, __ATOMIC_RELAXED);
+        break;
+      }
+    }
+    if (n <= 1 || n % 1000 == 0) {
+      IOLog("PANDORA GPU UC: open type %#x by %s refused (only 0x4147), %u times\n", (unsigned)type, name, n);
+    }
     return kIOReturnUnsupported;
   }
   const int c = pandora_gpu_open();
