@@ -90,3 +90,4 @@
 2026-12-21T03:53:21Z device 52c1c57 (k307 nomwl)
 2026-12-21T05:47:53Z device 66e63ea (k309 lockwords)
 2026-12-21T08:45:43Z device 3bd6264 (k310 ios-hyper-style exec-time library injection)
+2026-12-21T09:36:44Z device 927cab2 (k311 look-only IOKit log pandora_ioklog)
