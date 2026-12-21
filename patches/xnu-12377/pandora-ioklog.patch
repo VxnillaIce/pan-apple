@@ -1,0 +1,76 @@
+# Pandora k311 (LOOK-ONLY): boot-arg pandora_ioklog=NAME logs the IOKit a process whose name begins with NAME
+# reaches for -- the provider class it matches and the user-client class + external-method selector it calls -- so we
+# can see what fairplayd.H2 wants from IOKit before it exits(0). Two hooks in iokit/Kernel/IOUserClient.cpp. No behaviour change.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e3c0911..119c1be 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -46,6 +46,7 @@
+ #include <libkern/OSDebug.h>
+ #include <DriverKit/OSAction.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
+ #include <sys/code_signing.h>
+@@ -2811,6 +2812,28 @@ is_io_service_get_matching_services_bin(
+ }
+ 
+ 
++/*
++ * Pandora k311 (look-only): with boot-arg pandora_ioklog=NAME, is the current process one whose name begins with
++ * NAME? If so copy its name into out. Used to log the IOKit fairplayd.H2 reaches for before it exits. Changes nothing.
++ */
++static bool
++pandora_iok_watch(char *out, size_t n)
++{
++	static char want[32];
++	static int parsed;
++	if (!parsed) {
++		parsed = 1;
++		if (!PE_parse_boot_argn("pandora_ioklog", want, sizeof(want))) {
++			want[0] = '\0';
++		}
++	}
++	if (want[0] == '\0') {
++		return false;
++	}
++	proc_selfname(out, (int)n);
++	return strncmp(out, want, strlen(want)) == 0;
++}
++
+ static kern_return_t
+ internal_io_service_get_matching_service(
+ 	mach_port_t main_port,
+@@ -2831,6 +2854,15 @@ internal_io_service_get_matching_service(
+ 
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++		{
++			char pnm[32];
++			if (pandora_iok_watch(pnm, sizeof(pnm))) {
++				OSString * pc = OSDynamicCast(OSString, dict->getObject("IOProviderClass"));
++				OSString * nm = OSDynamicCast(OSString, dict->getObject("IONameMatch"));
++				IOLog("PANDORA IOKLOG: %s matches provider %s name %s\n", pnm,
++				    pc ? pc->getCStringNoCopy() : "?", nm ? nm->getCStringNoCopy() : "?");
++			}
++		}
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+ 	} else {
+@@ -5150,6 +5182,14 @@ is_io_connect_method
+ {
+ 	CHECK( IOUserClient, connection, client );
+ 
++	{
++		char pnm[32];
++		if (pandora_iok_watch(pnm, sizeof(pnm))) {
++			IOLog("PANDORA IOKLOG: %s connect %s selector %u scalars %u struct %u\n", pnm,
++			    client->getMetaClass()->getClassName(), selector, scalar_inputCnt, inband_inputCnt);
++		}
++	}
++
+ 	IOExternalMethodArguments args;
+ 	IOReturn ret;
+ 	IOMemoryDescriptor * inputMD  = NULL;
