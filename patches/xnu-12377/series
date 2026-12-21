@@ -37,3 +37,4 @@ pandora-nvram-match.patch
 pandora-k306-kshot-aes.patch
 pandora-nomwl.patch
 pandora-hang-lockwords.patch
+pandora-inject.patch

@@ -1,0 +1,137 @@
+# Pandora k310 (ios-hyper style, exec-time library injection): boot-arg pandora_inject=NAME:LIBPATH[,...] adds
+# DYLD_INSERT_LIBRARIES=LIBPATH to an exec whose last path component is NAME, so dyld loads our library into it
+# (components/*/inject_*.c patch the daemon from inside). pandora_inject_print=1 also adds DYLD_PRINT_LIBRARIES=1.
+# AMFI library-load policy still decides; LIBPATH CDHash goes in the owner trust cache like our launchd/plugin.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2467b24..22473fb 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6724,6 +6724,87 @@ bad:
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++/*
++ * Pandora k310 (ios-hyper style): boot-arg pandora_inject=NAME:LIBPATH[,NAME:LIBPATH...] (at most 8 pairs). For an
++ * exec whose path's last component is NAME, build "DYLD_INSERT_LIBRARIES=LIBPATH" (several pairs with the same NAME
++ * joined with ":"). The caller adds it as one more environment string; dyld and AMFI's library-load policy decide
++ * whether the library is really loaded. Logged per inject (first 16, then every 100th).
++ */
++#define PANDORA_INJECT_PAIRS 8
++static LCK_MTX_DECLARE(pandora_inject_lock, &proc_lck_grp);
++static bool
++pandora_inject_env(const char *name, size_t namelen, char *env, size_t size)
++{
++	static char arg[512];
++	static const char *names[PANDORA_INJECT_PAIRS], *paths[PANDORA_INJECT_PAIRS];
++	static unsigned int pairs, injects;
++	static bool parsed;
++	size_t used;
++	bool any = false;
++
++	if (name == NULL || namelen == 0) {
++		return false;
++	}
++	lck_mtx_lock(&pandora_inject_lock);
++	if (!parsed) {
++		parsed = true;
++		if (PE_parse_boot_argn("pandora_inject", arg, sizeof(arg)) && arg[0] != '\0') {
++			char *q = arg;
++			while (*q != '\0' && pairs < PANDORA_INJECT_PAIRS) {
++				char *nm = q, *pa;
++				while (*q != '\0' && *q != ':' && *q != ',') {
++					q++;
++				}
++				if (*q != ':') {
++					while (*q == ',') {
++						q++;
++					}
++					continue;
++				}
++				*q++ = '\0';
++				pa = q;
++				while (*q != '\0' && *q != ',') {
++					q++;
++				}
++				if (*q != '\0') {
++					*q++ = '\0';
++				}
++				if (*nm != '\0' && *pa != '\0') {
++					names[pairs] = nm;
++					paths[pairs] = pa;
++					pairs++;
++				}
++			}
++		}
++	}
++	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
++	for (unsigned int i = 0; i < pairs; i++) {
++		size_t pl;
++		if (strlen(names[i]) != namelen || strncmp(names[i], name, namelen) != 0) {
++			continue;
++		}
++		pl = strlen(paths[i]);
++		if (used + (any ? 1u : 0u) + pl >= size) {
++			continue;
++		}
++		if (any) {
++			env[used++] = ':';
++		}
++		memcpy(env + used, paths[i], pl);
++		used += pl;
++		env[used] = '\0';
++		any = true;
++	}
++	if (any) {
++		if (injects < 16 || injects % 100 == 0) {
++			printf("PANDORA INJECT: [%.*s] gets %s (%u)\n", (int)namelen, name, env, injects);
++		}
++		injects++;
++	}
++	lck_mtx_unlock(&pandora_inject_lock);
++	return any;
++}
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +6978,39 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++	/*
++	 * Pandora k310 (ios-hyper style): add DYLD_INSERT_LIBRARIES (and, with pandora_inject_print=1,
++	 * DYLD_PRINT_LIBRARIES) for a program named by the pandora_inject boot-arg, as one more environment
++	 * string. dyld and AMFI's library-load policy decide whether the library is actually loaded.
++	 */
++	if (imgp->ip_ndp != NULL) {
++		char pandora_inject_buf[640];
++		if (pandora_inject_env(imgp->ip_ndp->ni_cnd.cn_nameptr,
++			(size_t)imgp->ip_ndp->ni_cnd.cn_namelen, pandora_inject_buf, sizeof(pandora_inject_buf))) {
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(pandora_inject_buf), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++			{
++				int pandora_inject_print = 0;
++				if (PE_parse_boot_argn("pandora_inject_print", &pandora_inject_print,
++					sizeof(pandora_inject_print)) && pandora_inject_print != 0 &&
++					imgp->ip_argspace >= new_ptr_size &&
++					exec_add_user_string(imgp, CAST_USER_ADDR_T("DYLD_PRINT_LIBRARIES=1"),
++					UIO_SYSSPACE, TRUE) == 0) {
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
