@@ -1,0 +1,46 @@
+# Pandora k307: boot-arg pandora_nomwl=1 makes map_with_linking_np() fail, so dyld (24B156) links in-process and no dyld
+# pager is made. k306a-win2 stackshots: locationd and CommCenter threads asleep for good in vm_fault -> dyld_pager_data_request
+# -> vm_fault_page -> vm_page_sleep (busy source page).
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 81f1b66..7e82d85 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -104,6 +104,7 @@
+ #include <vm/vm_shared_region_internal.h>
+ 
+ #include <vm/vm_dyld_pager_internal.h>
++#include <pexpert/pexpert.h>
+ #include <vm/vm_protos_internal.h>
+ #include <vm/vm_compressor_info.h>         /* for c_segment_info */
+ #include <vm/vm_compressor_internal.h>
+@@ -2392,6 +2393,29 @@ map_with_linking_np(
+ 	int                             error;
+ 	kern_return_t                   kr = KERN_SUCCESS;
+ 
++	/*
++	 * Pandora k307 (boot-arg pandora_nomwl=1): refuse page-in linking. dyld then links in-process (its own
++	 * fallback), so no dyld pager is set up. On this port faults through the dyld pager left locationd and
++	 * CommCenter threads asleep on a busy source page for good (k306a-win2 stackshots).
++	 */
++	{
++		static int pandora_nomwl = -1;
++		static unsigned int pandora_nomwl_logged;
++		if (pandora_nomwl < 0) {
++			int v = 0;
++			pandora_nomwl = (PE_parse_boot_argn("pandora_nomwl", &v, sizeof(v)) && v != 0) ? 1 : 0;
++		}
++		if (pandora_nomwl == 1) {
++			if (pandora_nomwl_logged < 16 || pandora_nomwl_logged % 500 == 0) {
++				printf("PANDORA NOMWL: page-in linking refused for [%d(%s)] (%u), dyld links in-process\n",
++				    proc_getpid(p), p->p_comm, pandora_nomwl_logged);
++			}
++			pandora_nomwl_logged++;
++			kr = KERN_FAILURE;
++			goto done;
++		}
++	}
++
+ 	/*
+ 	 * Check if dyld has told us it finished with this call.
+ 	 */
