@@ -1,0 +1,181 @@
+# Pandora k309: the hang reporter names who holds ownerless user locks (look-only). After each pandora_hang shot,
+# every target thread tid + its mach thread self port name (TSD slot 3) and 64 bytes at each wait context with owner 0
+# (user lock / workloop sync wait). k308b/k308c: locationd silos held with no owner.
+
+diff --git a/bsd/kern/pandora_hang.c b/bsd/kern/pandora_hang.c
+index f376790..4049413 100755
+--- a/bsd/kern/pandora_hang.c
++++ b/bsd/kern/pandora_hang.c
+@@ -30,6 +30,9 @@ void pandora_nvram_publish(void);
+ void pandora_network_stack_start(void);
+ /* iokit/Kernel/PandoraIOBusy.cpp: IOAESAccelerator instance for AppleImage4 (boot-arg pandora_aes=1, k306). */
+ void pandora_aes_standin_try(void);
++/* osfmk/kern/bsd_kern.c (k309) */
++uint32_t pandora_task_thread_ports(task_t task, uint64_t *tids, uint32_t *ports, uint32_t max);
++kern_return_t pandora_task_read_user(task_t task, uint64_t addr, void *buf, vm_size_t len);
+ 
+ #define PH_BUF_SIZE     (512u << 10)
+ #define PH_LINE_BYTES   64u
+@@ -46,6 +49,11 @@ static const uint32_t ph_busy_at[] = { 30, 90, 180 };
+ static uint64_t ph_tids[PH_MAX_TIDS];
+ static uint32_t ph_ntids;
+ static uint32_t ph_shot;
++/* k309: contexts of waits with no owner (user lock 0x0a, workloop sync wait 0x10) */
++#define PH_MAX_CTX      16u
++static uint64_t ph_ctx[PH_MAX_CTX];
++static uint8_t ph_ctx_type[PH_MAX_CTX];
++static uint32_t ph_nctx;
+ 
+ static void
+ ph_add_tid(uint64_t v)
+@@ -67,6 +75,7 @@ ph_collect_owners(const uint8_t *buf, uint32_t bytes)
+ {
+ 	uint32_t off = 0;
+ 	ph_ntids = 0;
++	ph_nctx = 0;
+ 	while (off + 16 <= bytes) {
+ 		uint32_t type, size;
+ 		uint64_t flags;
+@@ -92,6 +101,25 @@ ph_collect_owners(const uint8_t *buf, uint32_t bytes)
+ 				memcpy(&v, buf + off + i * esz + field, sizeof(v));
+ 				ph_add_tid(v);
+ 			}
++			if (elem == STACKSHOT_KCTYPE_THREAD_WAITINFO && esz >= 25) {
++				for (uint32_t i = 0; i < count; i++) {
++					uint64_t owner, ctx;
++					uint8_t wtype = buf[off + i * esz + 24];
++					memcpy(&owner, buf + off + i * esz, sizeof(owner));
++					memcpy(&ctx, buf + off + i * esz + 16, sizeof(ctx));
++					if (owner == 0 && (wtype == 0x0a || wtype == 0x10) && ctx >= 0x100000000ULL &&
++					    ctx < 0x0000800000000000ULL && ph_nctx < PH_MAX_CTX) {
++						bool dup = false;
++						for (uint32_t j = 0; j < ph_nctx; j++) {
++							dup |= ph_ctx[j] == ctx;
++						}
++						if (!dup) {
++							ph_ctx_type[ph_nctx] = wtype;
++							ph_ctx[ph_nctx++] = ctx;
++						}
++					}
++				}
++			}
+ 		}
+ 		off += size;
+ 	}
+@@ -166,6 +194,50 @@ ph_dump(uint32_t shot, int pid, const uint8_t *buf, uint32_t bytes)
+ 	printf("PANDORA HANGSHOT %u end: pid %d, %u bytes\n", shot, pid, bytes);
+ }
+ 
++/*
++ * k309: who holds the ownerless locks. Every thread of the target: tid and its mach thread self port name (the
++ * owner value os_unfair_lock and libdispatch put in lock words); 64 bytes at every ownerless wait context.
++ */
++static void
++ph_lock_words(uint32_t shot, int pid)
++{
++	static uint64_t tids[64];
++	static uint32_t ports[64];
++	static const char hexdig[] = "0123456789abcdef";
++	proc_t p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return;
++	}
++	task_t task = proc_task(p);
++	if (task != TASK_NULL) {
++		task_reference(task);
++	}
++	proc_rele(p);
++	if (task == TASK_NULL) {
++		return;
++	}
++	uint32_t n = pandora_task_thread_ports(task, tids, ports, 64);
++	for (uint32_t i = 0; i < n; i++) {
++		printf("PANDORA HANG: shot %u thread %llu port 0x%x\n", shot, tids[i], ports[i]);
++	}
++	for (uint32_t i = 0; i < ph_nctx; i++) {
++		uint8_t w[64];
++		char line[2 * sizeof(w) + 1];
++		kern_return_t kr = pandora_task_read_user(task, ph_ctx[i], w, sizeof(w));
++		if (kr != KERN_SUCCESS) {
++			printf("PANDORA HANG: shot %u ctx 0x%llx type 0x%x: read kr %d\n", shot, ph_ctx[i], ph_ctx_type[i], kr);
++			continue;
++		}
++		for (uint32_t k = 0; k < sizeof(w); k++) {
++			line[2 * k] = hexdig[w[k] >> 4];
++			line[2 * k + 1] = hexdig[w[k] & 0xf];
++		}
++		line[2 * sizeof(w)] = '\0';
++		printf("PANDORA HANG: shot %u ctx 0x%llx type 0x%x: %s\n", shot, ph_ctx[i], ph_ctx_type[i], line);
++	}
++	task_deallocate(task);
++}
++
+ static void
+ ph_thread(__unused void *param, __unused wait_result_t wr)
+ {
+@@ -237,6 +309,8 @@ ph_thread(__unused void *param, __unused wait_result_t wr)
+ 			ph_collect_owners(buf, bytes);
+ 			printf("PANDORA HANG: shot %u has %u candidate owner tids\n", shots, ph_ntids);
+ 			proc_iterate(PROC_ALLPROCLIST, ph_resolve_callout, NULL, NULL, NULL);
++			printf("PANDORA HANG: shot %u has %u ownerless waits\n", shots, ph_nctx);
++			ph_lock_words(shots, pid);
+ 			ph_dump(shots, pid, buf, bytes);
+ 		}
+ 		kfree_data(buf, PH_BUF_SIZE);
+diff --git a/osfmk/kern/bsd_kern.c b/osfmk/kern/bsd_kern.c
+index 70bdafc..834db3e 100644
+--- a/osfmk/kern/bsd_kern.c
++++ b/osfmk/kern/bsd_kern.c
+@@ -1519,3 +1519,52 @@ kern_return_for_errno(int bsd_errno)
+ 		return KERN_FAILURE;
+ 	}
+ }
++
++/*
++ * Pandora k309 (hang reporter, bsd/kern/pandora_hang.c): per thread of a task, its thread id and the mach thread
++ * self port name userland stored in TSD slot 3 (_PTHREAD_TSD_SLOT_MACH_THREAD_SELF), which os_unfair_lock and
++ * libdispatch lock words carry as the owner. And a plain read of the task's user memory. Look-only.
++ */
++uint32_t pandora_task_thread_ports(task_t task, uint64_t *tids, uint32_t *ports, uint32_t max);
++kern_return_t pandora_task_read_user(task_t task, uint64_t addr, void *buf, vm_size_t len);
++
++kern_return_t
++pandora_task_read_user(task_t task, uint64_t addr, void *buf, vm_size_t len)
++{
++	vm_map_t map = get_task_map_reference(task);
++	if (map == VM_MAP_NULL) {
++		return KERN_FAILURE;
++	}
++	kern_return_t kr = vm_map_read_user(map, (vm_map_address_t)addr, buf, len);
++	vm_map_deallocate(map);
++	return kr;
++}
++
++uint32_t
++pandora_task_thread_ports(task_t task, uint64_t *tids, uint32_t *ports, uint32_t max)
++{
++	uint64_t tsd[64];
++	uint32_t n = 0;
++	thread_t thread;
++	if (max > 64) {
++		max = 64;
++	}
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		if (n >= max) {
++			break;
++		}
++		tids[n] = thread_tid(thread);
++		tsd[n] = (uint64_t)thread->machine.cthread_self;
++		n++;
++	}
++	task_unlock(task);
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t name = 0;
++		if (tsd[i] == 0 || pandora_task_read_user(task, tsd[i] + 3 * sizeof(uint64_t), &name, sizeof(name)) != KERN_SUCCESS) {
++			name = 0;
++		}
++		ports[i] = name;
++	}
++	return n;
++}
