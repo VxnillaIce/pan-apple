@@ -87,3 +87,4 @@
 2026-12-20T20:48:33Z device 01baad3 (k304 batch: nvram publish + netstack)
 2026-12-20T21:02:32Z device d697473 (k305 nvram match)
 2026-12-20T21:21:58Z device 53c7130 (k306 kshot + aes)
+2026-12-21T03:53:21Z device 52c1c57 (k307 nomwl)
