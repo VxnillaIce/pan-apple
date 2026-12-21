@@ -1,16 +1,35 @@
-# Data A Live
+# Data A Live (Halted the Development)
 
-在小米 17 Pro（代号 pandora，骁龙 8 Elite Gen 5，SM8850）上直接跑 iPhone X 的 iOS 16.7.16。内核是自己编译的苹果开源内核 xnu-8796，这台手机的硬件驱动以补丁的形式编进内核。项目以前叫 `ios-pandora`。
+> **Status (2026-12-21): Development is currently halted.**
+> Runs iOS 16.7.16 (iPhone X base, xnu-8796) and experimental iOS 27.2.1 (`24B156`, iPhone 11 system with iPhone 18 Pro identity, UniXNU / xnu-12377) directly on the Xiaomi 17 Pro (`pandora`, Snapdragon 8 Elite Gen 5, SM8850). Experimental; documentation is mostly in Chinese. Formerly `ios-pandora`.
 
-> Runs iPhone X's iOS 16.7.16 directly on the Xiaomi 17 Pro (pandora, SM8850) with a self-built xnu-8796 kernel. Experimental; the documentation is in Chinese. Formerly `ios-pandora`.
+在小米 17 Pro（代号 pandora，骁龙 8 Elite Gen 5，SM8850）上原生运行 iOS（包含已完成并保留的 iPhone X iOS 16.7.16 / xnu-8796，以及 2026-12-19 起推进的实验性 iOS 27.2.1 / UniXNU xnu-12377）。硬件驱动以补丁/内核模块形式编进内核。项目以前叫 `ios-pandora`。
 
-项目还在实验阶段，不适合日常使用。仓库里是内核补丁、驱动源码和工具，iOS 系统和手机固件用的是你自己的 IPSW 和手机。
+项目目前处于实验阶段且**已暂停开发（Halted the Development）**，不适合日常使用。仓库里只包含内核补丁、驱动源码、说明文档和工具，不包含苹果系统镜像或高通/小米固件。
 
-2026-10-30 起原作者停止开发，这个仓库只读归档。之后由 yechenan 在 [yechenan/data-a-live](https://github.com/yechenan/data-a-live) 继续。接手要看的说明在 [HANDOFF.md](HANDOFF.md)。
+2026-10-30 起原作者停止开发，原仓库只读归档（之后由 yechenan 在 [yechenan/data-a-live](https://github.com/yechenan/data-a-live) 继续，本仓库为进一步实验分支）。接手要看的说明在 [HANDOFF.md](HANDOFF.md)。
 
 ## 现在的状态
 
-截至 2026-10-28。
+截至 2026-12-21（按本地 `STATUS.md`、`docs/PANDORA_IOS27_PLAN.md` 和 `docs/PANDORA_FULL_DEVELOPMENT_PROMPT.md` 同步）。
+
+### 1. iOS 27.2.1（24B156，UniXNU / xnu-12377，实验分支 `unixnu/ios27` & `unixnu/device-pandora`）
+
+截至 2026-12-21（最新验证镜像 `k302a`）：
+
+| 部分 | 状态 |
+|---|---|
+| 启动与系统 | `fastboot boot` 内存临时启动，基于 iPhone 11 的 iOS 27.2.1（24B156）系统配合 iPhone 18 Pro 身份标识，可稳定进入全屏锁屏与主屏幕（`1206x2622`，`@3x`，120 Hz），0 panic |
+| 触摸、按键与背光 | 触摸、全面屏底部手势（`home-button-type 2`）、电源/音量键、背光调节（`PandoraBacklight`）均可用 |
+| GPU（Adreno 840）与显示 | GPU 驱动与 Metal 管线已打通（`pandora_gpu=15`, `pandora_gpu_metal=1`）；全屏显示可用（仍遗留屏幕中缝问题） |
+| CPU 与存储 | 6 核 SMP 与调频已启用（`cpus=6`, `pandora_cpu=2`）；已支持 64 GB DSU 数据存储（`pandora_data_store=2`） |
+| USB 调试日志 | 实时 USB 串口内核日志已打通（`pandora_usb=2`, `1209:316d`） |
+| KeyStore 与 FairPlay | 易失性 `PandoraKeyStore` 已启用；苹果原版 `FairPlayIOKit` 已完成 prelink（`k301a`），但 `fairplayd.H2` 与 `bluetoothd` 仍每 10 秒以 `exit(0)` 退出 |
+| 已知阻塞与未完成项 | 设置（`Preferences`）打开后需卡顿约 4–5 分钟才能滑动；`k302a` 已在 iOS 27 上首次成功抓取 3 份完整内核 stackshot（20 s / 60 s / 150 s），定位到主线程长时间阻塞在同步 Mach 端口接收（`kThreadWaitPortReceive`, port `23827`），尚未完成符号化与修复。屏幕中缝、定位服务、Wi-Fi、蓝牙、音频与蜂窝网络尚未移植到 iOS 27 |
+
+### 2. iOS 16.7.16（iPhone X，xnu-8796，保留回退版本 `k138`）
+
+截至 2026-12-14（已暂停并保留作为可工作回退版本）：
 
 | 部分 | 状态 |
 |---|---|
@@ -19,11 +38,15 @@
 | 触摸、电源键、音量键、亮度 | 能用 |
 | 画面（Adreno 840） | 整个系统界面由 GPU 合成。GPU 内核驱动是自己写的，Vulkan 用 Mesa 的 Turnip，Metal 用 UniXNU 的 NativeMetal 插件加我们改过的 metal2vulkan 翻译层。显示控制器直接读 GPU 画好的图。120 Hz 屏上滑动平均约 110 帧 |
 | CPU | 8 个核都用上，按负载调频，空闲的核会休眠 |
-| 温度 | 现在只按芯片温度降频（核心到 105 ℃ 才开始），用几分钟机身就很烫。安卓用 6 个板上热敏电阻和电池温度算出机身温度，从 35 ℃ 左右开始逐档降频。我们在照安卓的做法改 |
-| 电池 | 电量、电压、电流、温度和充电状态都读电量计的真实值，百分比按安卓的算法换算 |
-| 声音 | 音频 DSP 能启动并通信，固件从手机自己的分区读。两颗功放的固件能载进去，但喇叭那条数字音频线还没开起来，功放的 DSP 不运行，所以没有声音 |
-| USB | 目前只用来充电，数据功能还没做。正在做 USB 串口，用来实时看内核日志 |
-| Wi-Fi、蜂窝网络、相机、背屏 | 还没做。iOS 的相机要用 A11 的 ISP 和苹果的私有接口，很难接到高通的相机硬件上 |
+| 温度 | 现在只按芯片温度降频，机身轻载约 57–59 ℃ |
+| 电池与充电 | 电量、电压、电流、温度读电量计真实值。**充电已在 k138 修复**：通过向 SOCCP 写入 1500 mA 输入限流，PC 口输入电流提升至 1.26–1.49 A，锁屏可稳定充电 |
+| 声音 | 两个喇叭能出声（音频 DSP 加两颗 CS35L43 功放），蓝牙耳机能放音乐（A2DP，Safari YouTube 已验证）。听筒和麦克风还没做 |
+| USB | 苹果的复合 USB 设备（`05ac:12a8`）：电脑上能同时看到 Apple Mobile Device（usbmux、lockdownd、AFC）和一个 USB 串口实时看内核日志 |
+| Wi-Fi | 能用：WCN7860，能连有密码的 WPA2 网络，能上网 |
+| 蓝牙 | 能用：设置里能扫描、配对，蓝牙耳机能放音乐 |
+| 蜂窝网络 | 调制解调器能启动，能读 SIM 卡和 IMEI，但还不能注册网络，也没有移动数据（卡在 IPA 数据通道的初始化） |
+| 背屏 | 开机时关掉，不当屏幕用 |
+| 相机 | 还没做。iOS 的相机要用 A11 的 ISP 和苹果的私有接口，很难接到高通的相机硬件上 |
 | App Store 应用 | 大多打不开，这些应用要靠苹果芯片里的安全模块解密 |
 
 其他已知问题：
